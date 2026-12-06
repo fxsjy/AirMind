@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
         var temp: f32 = 0.0;
         var top_k: usize = 20;
         var top_p: f32 = 0.95;
-        var seed: u64 = 42;
+        var seed: u64 = 0; // 0 = auto fresh entropy seed when temp > 0; pass --seed <N> for reproducibility
         var debug_logits = false;
         var no_think = true;
         var profile_gpu = false;
@@ -339,11 +339,18 @@ pub fn main(init: std.process.Init) !void {
         var tok = try airmind.tokenizer.Tokenizer.fromGguf(gpa, &gguf_model);
         defer tok.deinit();
 
+        const eff_run_seed: u64 = if (seed != 0) seed else blk_rs: {
+            const ns: u64 = @bitCast(@as(i64, @truncate(Io.Clock.awake.now(io).nanoseconds)));
+            var z: u64 = ns ^ 0x9e3779b97f4a7c15;
+            z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+            z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+            break :blk_rs z ^ (z >> 31);
+        };
         var samp = airmind.sampler.Sampler.init(.{
             .temperature = temp,
             .top_k = top_k,
             .top_p = top_p,
-            .seed = seed,
+            .seed = eff_run_seed,
         });
 
         var formatted_buf: std.ArrayList(u8) = .empty;
@@ -708,8 +715,12 @@ pub fn main(init: std.process.Init) !void {
         var repeat_explicit = false;
         var presence_penalty: f32 = 0.0;
         var think_budget: usize = 0;
-        var seed: u64 = 42;
-        var no_think = true;
+        var seed: u64 = 0; // 0 = auto fresh entropy seed per turn/restart; pass --seed <N> for reproducibility
+        // Big-RAM Macs (>=36 GiB running full 4-bit IQ4 @ ~38 tok/s) default to Qwen4's native balanced `low` reasoning
+        // effort in interactive REPL (smart + fast, hidden behind a clean spinner, bounded to 384 think tok!).
+        // Smaller Macs (16 GiB) and HTTP `serve` default to `off` for minimal latency; `/think` cycles off/low/high anytime.
+        var effort: airmind.server.ReasoningEffort = if (!is_serve and host_prof.mem_gib >= 36) .low else .off;
+        var effort_explicit = false;
         var prefer_iq2: bool = (host_prof.mem_gib <= 18);
         var use_spec = host_prof.default_use_spec;
         var mtp_k: usize = 2;
@@ -763,9 +774,14 @@ pub fn main(init: std.process.Init) !void {
                 i += 1;
                 seed = try std.fmt.parseInt(u64, args[i], 10);
             } else if (std.mem.eql(u8, a, "--think")) {
-                no_think = false;
+                effort = .high;
+                effort_explicit = true;
+            } else if (std.mem.eql(u8, a, "--low-think")) {
+                effort = .low;
+                effort_explicit = true;
             } else if (std.mem.eql(u8, a, "--no-think")) {
-                no_think = true;
+                effort = .off;
+                effort_explicit = true;
             } else if (std.mem.eql(u8, a, "--spec")) {
                 use_spec = true;
             } else if (std.mem.eql(u8, a, "--no-spec")) {
@@ -794,7 +810,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--think-budget") and i + 1 < args.len) {
                 i += 1;
                 think_budget = try std.fmt.parseInt(usize, args[i], 10);
-                no_think = false;
+                if (!effort_explicit and effort == .off) effort = .low;
             } else if (std.mem.eql(u8, a, "--turbo")) {
                 turbo_mode = true;
             } else if (std.mem.eql(u8, a, "--no-turbo")) {
@@ -824,26 +840,28 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        // Apply clean anti-repetition sampling defaults for ALL models (IQ2 & IQ4, both REPL and HTTP serve)
-        // unless user explicitly passes `--temp` / `--spec` (HTTP clients can still override per request).
+        const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
+            std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
+        // Model-tuned sampling defaults:
+        // - 4-bit (IQ4 on 24GB/48GB+): lively & intelligent Qwen4 sweet spot (`temp=0.60, min_p=0.05, repeat_penalty=1.02`)
+        // - 2-bit (IQ2 on 16GB): tighter anti-noise guard (`temp=0.45, min_p=0.05, repeat_penalty=1.05`)
         if (!use_spec) {
             if (!min_p_explicit) min_p = 0.05;
-            if (!repeat_explicit) repeat_penalty = 1.05;
-            if (!temp_explicit) temp = 0.4;
-        } else {
-            const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
-                std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
-            if (is_iq2_model) {
-                if (!min_p_explicit) min_p = 0.05;
-                if (!repeat_explicit) repeat_penalty = 1.05;
-            }
-        }
-        if (deep_mode) {
-            no_think = false;
-            if (think_budget == 0) think_budget = 320;
-            if (!temp_explicit) temp = 0.6;
+            if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
+            if (!temp_explicit) temp = if (is_iq2_model) 0.45 else 0.60;
+        } else if (is_iq2_model) {
             if (!min_p_explicit) min_p = 0.05;
             if (!repeat_explicit) repeat_penalty = 1.05;
+        }
+        if (effort == .low and think_budget == 0) {
+            think_budget = 384;
+        }
+        if (deep_mode) {
+            effort = .high;
+            if (think_budget == 0) think_budget = 512;
+            if (!temp_explicit) temp = 0.60;
+            if (!min_p_explicit) min_p = 0.05;
+            if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
         }
 
         const t_boot0 = Io.Clock.awake.now(io);
@@ -879,7 +897,7 @@ pub fn main(init: std.process.Init) !void {
                 th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
                 if (use_gpu) "Metal GPU" else "CPU",
                 max_ctx,
-                if (no_think) "off" else "on",
+                effort.label(),
                 temp,
                 min_p,
                 th_err.cyan_b, th_err.reset,
@@ -899,7 +917,7 @@ pub fn main(init: std.process.Init) !void {
             "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, shards={d}\n",
             .{
                 host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
-                if (enable_mtp) "on" else "off", if (no_think) "off" else "on",
+                if (enable_mtp) "on" else "off", effort.label(),
                 model_paths.items.len,
             },
         );
@@ -938,9 +956,9 @@ pub fn main(init: std.process.Init) !void {
         if (is_serve) {
             session.enable_snapshots = true;
             session.model_fp = model_fp;
-            try airmind.server.runServe(gpa, io, &session, host, port, params, no_think, model_name);
+            try airmind.server.runServe(gpa, io, &session, host, port, params, effort == .off, model_name);
         } else {
-            try airmind.server.runRepl(gpa, io, &session, out, params, no_think, system_prompt, agent_mode, yolo_mode, model_fp);
+            try airmind.server.runRepl(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp);
         }
         return;
     }

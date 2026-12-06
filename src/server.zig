@@ -21,7 +21,7 @@ pub const GenParams = struct {
     presence_penalty: f32 = 0.0,
     repeat_last_n: usize = 64,
     think_budget: usize = 0, // 0 = unlimited; >0 cleanly closes </think> after N thinking tokens
-    seed: u64 = 42,
+    seed: u64 = 0, // 0 = auto fresh entropy seed per generation; non-zero = deterministic reproducible seed
     mtp_k: usize = 2,
     use_spec: bool = true,
     show_progress: bool = false,
@@ -150,17 +150,35 @@ fn writeJsonValue(w: *Io.Writer, val: std.json.Value) !void {
 }
 
 /// Format an array of ChatMessages (and optional OpenAI tool JSON specs) into official Qwen4 ChatML format.
-pub fn formatChatPromptWithTools(
+pub const ReasoningEffort = enum {
+    off,
+    low,
+    high,
+
+    pub fn label(self: ReasoningEffort) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .low => "low",
+            .high => "high",
+        };
+    }
+
+    pub fn fromNoThink(no_think: bool) ReasoningEffort {
+        return if (no_think) .off else .high;
+    }
+};
+
+pub fn formatChatPromptWithEffort(
     allocator: Allocator,
     messages: []const ChatMessage,
     tools_json: []const []const u8,
-    no_think: bool,
+    effort: ReasoningEffort,
 ) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
-    try buf.appendSlice(allocator, if (no_think) "off" else "high");
+    try buf.appendSlice(allocator, effort.label());
     try buf.appendSlice(allocator, ".");
     if (tools_json.len > 0) {
         try buf.appendSlice(allocator,
@@ -188,7 +206,7 @@ pub fn formatChatPromptWithTools(
             if (std.mem.startsWith(u8, trimmed, "<think>")) {
                 try buf.appendSlice(allocator, trimmed);
             } else if (std.mem.indexOf(u8, trimmed, "</think>") != null) {
-                // Generated in --think mode (prompt already had opening `<think>`): restore exact prefix!
+                // Generated in --think / low-think mode (prompt already had opening `<think>`): restore exact prefix!
                 try buf.appendSlice(allocator, "<think>");
                 try buf.appendSlice(allocator, trimmed);
             } else {
@@ -233,10 +251,19 @@ pub fn formatChatPromptWithTools(
         }
     }
     try buf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
-    if (no_think) {
+    if (effort == .off) {
         try buf.appendSlice(allocator, "</think>");
     }
     return buf.toOwnedSlice(allocator);
+}
+
+pub fn formatChatPromptWithTools(
+    allocator: Allocator,
+    messages: []const ChatMessage,
+    tools_json: []const []const u8,
+    no_think: bool,
+) ![]u8 {
+    return formatChatPromptWithEffort(allocator, messages, tools_json, ReasoningEffort.fromNoThink(no_think));
 }
 
 /// Format an array of ChatMessages into Qwen4 ChatML format.
@@ -542,6 +569,8 @@ pub const Session = struct {
     enable_snapshots: bool = false,
     /// Model weight fingerprint for automatic disk-persisted HTTP system+tools prefix caching.
     model_fp: u64 = 0,
+    /// Monotonic counter mixed with high-res clock nanoseconds to derive fresh per-turn random seeds when `params.seed == 0`.
+    rng_nonce: u64 = 0,
     saved_tokens: std.ArrayList(u32) = .empty,
     saved_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
     /// Pre-decode checkpoint saved right after any large (>=256 tok) prefill so even a 1-byte
@@ -893,6 +922,15 @@ pub const Session = struct {
             return stats;
         }
 
+        const eff_seed: u64 = if (params.seed != 0) params.seed else blk_seed: {
+            self.rng_nonce +%= 1;
+            const ns: u64 = @bitCast(@as(i64, @truncate(Io.Clock.awake.now(io).nanoseconds)));
+            var z: u64 = ns ^ (self.rng_nonce *% 0x9e3779b97f4a7c15) ^ @as(u64, @intFromPtr(self));
+            z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+            z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+            z = z ^ (z >> 31);
+            break :blk_seed if (z == 0) 1 else z;
+        };
         var samp = sampler.Sampler.init(.{
             .temperature = params.temperature,
             .top_k = params.top_k,
@@ -901,7 +939,7 @@ pub const Session = struct {
             .repeat_penalty = params.repeat_penalty,
             .presence_penalty = params.presence_penalty,
             .repeat_last_n = params.repeat_last_n,
-            .seed = params.seed,
+            .seed = eff_seed,
         });
         const greedy = samp.isPureGreedy();
 
@@ -2098,13 +2136,13 @@ pub fn runRepl(
     session: *Session,
     out: *Io.Writer,
     base_params: GenParams,
-    initial_no_think: bool,
+    initial_effort: ReasoningEffort,
     system_prompt: ?[]const u8,
     initial_agent_mode: bool,
     initial_yolo: bool,
     model_fp: u64,
 ) !void {
-    var no_think = initial_no_think;
+    var effort = initial_effort;
     var agent_mode = initial_agent_mode;
     var yolo_mode = initial_yolo;
     var history: std.ArrayList(ChatMessage) = .empty;
@@ -2141,10 +2179,10 @@ pub fn runRepl(
 
     // Pre-fill static system prompt + tools into GPU KV/GDN cache right at startup so the first "hello" replies instantly!
     if (agent_mode) {
-        const pre_prompt = try formatChatPromptWithTools(allocator, history.items, &agent.AGENT_TOOLS_JSON, no_think);
+        const pre_prompt = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
         defer allocator.free(pre_prompt);
         // Strip the trailing `<|im_start|>assistant\n<think>...` suffix so it stops cleanly right after system `<|im_end|>\n`!
-        const suffix = if (no_think) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+        const suffix = if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
         const static_prefix = if (std.mem.endsWith(u8, pre_prompt, suffix))
             pre_prompt[0 .. pre_prompt.len - suffix.len]
         else
@@ -2179,7 +2217,7 @@ pub fn runRepl(
         th.cyan_b, th.reset, th.dim,
         if (session.use_gpu) "metal" else "cpu",
         session.max_ctx,
-        if (no_think) "off" else "on",
+        effort.label(),
         if (agent_mode) "on" else "off",
         if (yolo_mode) "on" else "off",
         th.reset,
@@ -2237,9 +2275,9 @@ pub fn runRepl(
             freeChatHistory(allocator, &history);
             try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
             if (agent_mode) {
-                const pre_p = try formatChatPromptWithTools(allocator, history.items, &agent.AGENT_TOOLS_JSON, no_think);
+                const pre_p = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
                 defer allocator.free(pre_p);
-                const sfx = if (no_think) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+                const sfx = if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
                 const spref = if (std.mem.endsWith(u8, pre_p, sfx)) pre_p[0 .. pre_p.len - sfx.len] else pre_p;
                 const pids = try session.tok.encode(allocator, spref);
                 defer allocator.free(pids);
@@ -2250,8 +2288,15 @@ pub fn runRepl(
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/think")) {
-            no_think = !no_think;
-            try out.print("[thinking mode: {s}]\n", .{if (no_think) "off" else "on"});
+            effort = switch (effort) {
+                .off => .low,
+                .low => .high,
+                .high => .off,
+            };
+            try out.print("[thinking mode: {s}{s}]\n", .{
+                effort.label(),
+                if (effort == .low) " (balanced, max 384 think tok)" else "",
+            });
             try out.flush();
             continue;
         }
@@ -2314,7 +2359,7 @@ pub fn runRepl(
 
         while (step_idx < max_tool_steps) : (step_idx += 1) {
             const tools_slice: []const []const u8 = if (agent_mode) &agent.AGENT_TOOLS_JSON else &.{};
-            var prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+            var prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
             var prompt_ids = try session.tok.encode(allocator, prompt_str);
 
             // Hysteresis auto-compaction: trigger at 82% of max_ctx, compact down to <=55% so we don't thrash every turn!
@@ -2326,7 +2371,7 @@ pub fn runRepl(
                 _ = try compactHistoryStage(allocator, &history, false);
                 allocator.free(prompt_str);
                 allocator.free(prompt_ids);
-                prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+                prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                 prompt_ids = try session.tok.encode(allocator, prompt_str);
 
                 // Stage 2: drop oldest non-system turns until comfortable (<= low_target = 55% of max_ctx!)
@@ -2336,7 +2381,7 @@ pub fn runRepl(
                     if (freed == 0) break;
                     allocator.free(prompt_str);
                     allocator.free(prompt_ids);
-                    prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+                    prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                     prompt_ids = try session.tok.encode(allocator, prompt_str);
                 }
                 if (prompt_ids.len < before_toks) {
@@ -2360,6 +2405,9 @@ pub fn runRepl(
             var raw_reply: std.ArrayList(u8) = .empty;
             defer raw_reply.deinit(allocator);
             var streamed_len: usize = 0;
+            var printed_visible: bool = false;
+            var in_think: bool = (effort != .off);
+            var think_chunks: usize = 0;
             var in_tool_call: bool = false;
             var tc_start_pos: usize = 0;
             var tc_chunks: usize = 0;
@@ -2369,6 +2417,11 @@ pub fn runRepl(
             var repl_params = base_params;
             repl_params.show_progress = true;
             repl_params.check_interrupt = true;
+            if (effort == .low and repl_params.think_budget == 0) {
+                repl_params.think_budget = 384;
+            } else if (effort == .off) {
+                repl_params.think_budget = 0;
+            }
             if (boost_repeat_penalty) {
                 repl_params.repeat_penalty = @max(repl_params.repeat_penalty, @as(f32, 1.12));
             }
@@ -2380,11 +2433,24 @@ pub fn runRepl(
                 allocator: Allocator,
                 has_tools: bool,
                 streamed_len: *usize,
+                printed_visible: *bool,
+                in_think: *bool,
+                think_chunks: *usize,
                 in_tool_call: *bool,
                 tc_start_pos: *usize,
                 tc_chunks: *usize,
                 tc_spinner_shown: *bool,
                 t_start: *Io.Timestamp,
+
+                fn renderThinkSpinner(ctx: @This()) void {
+                    const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+                    const frame = frames[ctx.think_chunks.* % frames.len];
+                    const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.*.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
+                    std.debug.print("\r\x1b[2m{s} Thinking ({d} tok, {d:.1}s)...\x1b[0m\x1b[K", .{
+                        frame, ctx.think_chunks.*, elapsed_s,
+                    });
+                    ctx.tc_spinner_shown.* = true;
+                }
 
                 fn renderToolSpinner(ctx: @This()) void {
                     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -2407,9 +2473,36 @@ pub fn runRepl(
 
                 fn onChunk(ctx: @This(), chunk: []const u8) !void {
                     try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                    if (ctx.in_think.*) {
+                        ctx.think_chunks.* += 1;
+                        if (ctx.think_chunks.* == 1) {
+                            ctx.t_start.* = Io.Clock.awake.now(ctx.io);
+                        }
+                        const full_t = ctx.raw_reply.items;
+                        if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
+                            if (ctx.tc_spinner_shown.*) {
+                                std.debug.print("\r\x1b[K", .{});
+                                ctx.tc_spinner_shown.* = false;
+                            }
+                            ctx.in_think.* = false;
+                            var after = end_idx + "</think>".len;
+                            while (after < full_t.len and (full_t[after] == '\r' or full_t[after] == '\n')) : (after += 1) {}
+                            ctx.streamed_len.* = after;
+                        } else {
+                            if (ctx.think_chunks.* == 1 or (ctx.think_chunks.* % 3 == 0)) {
+                                ctx.renderThinkSpinner();
+                            }
+                            return;
+                        }
+                    }
                     if (!ctx.has_tools) {
-                        try ctx.out.writeAll(chunk);
-                        try ctx.out.flush();
+                        const tail_p = ctx.raw_reply.items[ctx.streamed_len.*..];
+                        if (tail_p.len > 0) {
+                            try ctx.out.writeAll(tail_p);
+                            try ctx.out.flush();
+                            ctx.streamed_len.* = ctx.raw_reply.items.len;
+                            ctx.printed_visible.* = true;
+                        }
                         return;
                     }
                     if (ctx.in_tool_call.*) {
@@ -2427,8 +2520,9 @@ pub fn runRepl(
                             try ctx.out.writeAll(tail[0..tc_rel]);
                             try ctx.out.flush();
                             ctx.streamed_len.* += tc_rel;
+                            ctx.printed_visible.* = true;
                         }
-                        if (ctx.streamed_len.* > 0 and ctx.raw_reply.items[ctx.streamed_len.* - 1] != '\n') {
+                        if (ctx.printed_visible.* and ctx.streamed_len.* > 0 and ctx.raw_reply.items[ctx.streamed_len.* - 1] != '\n') {
                             try ctx.out.writeAll("\n");
                             try ctx.out.flush();
                         }
@@ -2446,6 +2540,7 @@ pub fn runRepl(
                             try ctx.out.writeAll(tail[0..safe]);
                             try ctx.out.flush();
                             ctx.streamed_len.* += safe;
+                            ctx.printed_visible.* = true;
                         }
                     }
                 }
@@ -2458,6 +2553,9 @@ pub fn runRepl(
                 .allocator = allocator,
                 .has_tools = agent_mode,
                 .streamed_len = &streamed_len,
+                .printed_visible = &printed_visible,
+                .in_think = &in_think,
+                .think_chunks = &think_chunks,
                 .in_tool_call = &in_tool_call,
                 .tc_start_pos = &tc_start_pos,
                 .tc_chunks = &tc_chunks,
@@ -2528,7 +2626,9 @@ pub fn runRepl(
                         th.red_b, st.finish_reason, th.reset,
                     });
                 } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
-                    try out.writeAll(raw_reply.items[streamed_len..]);
+                    const rem = raw_reply.items[streamed_len..];
+                    const clean_rem = if (in_think) std.mem.trim(u8, rem, " \t\r\n") else rem;
+                    if (clean_rem.len > 0) try out.writeAll(clean_rem);
                 }
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
@@ -2561,7 +2661,7 @@ pub fn runRepl(
                 .tool_calls = tc_msgs,
             });
 
-            if (streamed_len > 0) try out.writeAll("\n");
+            if (printed_visible) try out.writeAll("\n");
 
             // Execute each tool call and append `role: "tool"` result
             var interrupted_in_tools = false;
@@ -2620,9 +2720,10 @@ pub fn runRepl(
                         try out.writeAll("\n");
                     }
                     try out.flush();
-                    // Prevent runaway 10+ file read loops on open-ended "summarize repo" prompts
+                    // Prevent runaway read loops (tighter on 12K 16GB Macs, roomier on 64K 48GB Macs)
                     const is_last_tc = (tc_i + 1 == parsed_reply.tool_calls.len);
-                    const tool_content = if (is_last_tc and readonly_calls >= 5 and !agent.isMutatingTool(tc.name))
+                    const readonly_cap: usize = if (session.max_ctx >= 32768) 8 else 5;
+                    const tool_content = if (is_last_tc and readonly_calls >= readonly_cap and !agent.isMutatingTool(tc.name))
                         try std.fmt.allocPrint(allocator, "{s}\n\n[Note: You have already read {d} items in this turn. Synthesize your answer directly now without calling read_file again unless strictly necessary.]", .{ res.output, readonly_calls })
                     else
                         try allocator.dupe(u8, res.output);
@@ -3380,6 +3481,7 @@ fn handleAnthropicMessages(
     params.temperature = jsonFloat(obj, "temperature", base_params.temperature);
     params.top_p = jsonFloat(obj, "top_p", base_params.top_p);
     params.top_k = jsonUsize(obj, "top_k", base_params.top_k);
+    params.seed = @intCast(jsonUsize(obj, "seed", @intCast(base_params.seed)));
     const stream_mode = jsonBool(obj, "stream", false);
 
     var no_think = default_no_think;

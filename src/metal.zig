@@ -1273,8 +1273,11 @@ pub const MetalEngine = struct {
         ple_conv_hist: []u8,
         gdn_conv_hist: []u8,
         gdn_ssm_state: []u8,
-        kv_k: []u8, // compact: only [n_qsa_layers][pos][kv_dim] f16!
+        kv_k: []u8, // compact Q8_0: [n_qsa_layers][pos][kv_row_bytes]
         kv_v: []u8,
+        mtp_kv_k: []u8 = &.{}, // optional blk.40 MTP Q8_0 KV: [pos][kv_row_bytes]
+        mtp_kv_v: []u8 = &.{},
+        mtp_h: []u8 = &.{}, // optional blk.40 last trunk residual [hc_dim * 4]
 
         pub fn deinit(self: *StateSnapshot, allocator: Allocator) void {
             allocator.free(self.tok_history);
@@ -1283,14 +1286,17 @@ pub const MetalEngine = struct {
             allocator.free(self.gdn_ssm_state);
             allocator.free(self.kv_k);
             allocator.free(self.kv_v);
+            if (self.mtp_kv_k.len > 0) allocator.free(self.mtp_kv_k);
+            if (self.mtp_kv_v.len > 0) allocator.free(self.mtp_kv_v);
+            if (self.mtp_h.len > 0) allocator.free(self.mtp_h);
         }
 
-        const DISK_MAGIC = "AMSN0002"; // Q8_0 packed KV snapshot format
+        const DISK_MAGIC = "AMSN0003"; // Q8_0 KV + optional blk.40 MTP KV/H snapshot format
 
         pub fn writeToFile(self: *const StateSnapshot, io: std.Io, path: []const u8, fingerprint: u64) !void {
             var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
             defer file.close(io);
-            var hdr: [8 + 6 * 8]u8 = undefined;
+            var hdr: [8 + 8 * 8]u8 = undefined;
             @memcpy(hdr[0..8], DISK_MAGIC);
             std.mem.writeInt(u64, hdr[8..16], fingerprint, .little);
             std.mem.writeInt(u64, hdr[16..24], @intCast(self.pos), .little);
@@ -1298,6 +1304,8 @@ pub const MetalEngine = struct {
             std.mem.writeInt(u64, hdr[32..40], @intCast(self.gdn_conv_hist.len), .little);
             std.mem.writeInt(u64, hdr[40..48], @intCast(self.gdn_ssm_state.len), .little);
             std.mem.writeInt(u64, hdr[48..56], @intCast(self.kv_k.len), .little);
+            std.mem.writeInt(u64, hdr[56..64], @intCast(self.mtp_kv_k.len), .little);
+            std.mem.writeInt(u64, hdr[64..72], @intCast(self.mtp_h.len), .little);
             try file.writeStreamingAll(io, &hdr);
             try file.writeStreamingAll(io, std.mem.sliceAsBytes(self.tok_history));
             try file.writeStreamingAll(io, self.ple_conv_hist);
@@ -1305,12 +1313,19 @@ pub const MetalEngine = struct {
             try file.writeStreamingAll(io, self.gdn_ssm_state);
             try file.writeStreamingAll(io, self.kv_k);
             try file.writeStreamingAll(io, self.kv_v);
+            if (self.mtp_kv_k.len > 0) {
+                try file.writeStreamingAll(io, self.mtp_kv_k);
+                try file.writeStreamingAll(io, self.mtp_kv_v);
+            }
+            if (self.mtp_h.len > 0) {
+                try file.writeStreamingAll(io, self.mtp_h);
+            }
         }
 
         pub fn readFromFile(allocator: Allocator, io: std.Io, path: []const u8, expected_fp: u64, max_ctx: usize) !?StateSnapshot {
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
             defer file.close(io);
-            var hdr: [8 + 6 * 8]u8 = undefined;
+            var hdr: [8 + 8 * 8]u8 = undefined;
             const hn = file.readPositionalAll(io, &hdr, 0) catch return null;
             if (hn != hdr.len or !std.mem.eql(u8, hdr[0..8], DISK_MAGIC)) return null;
             const fp = std.mem.readInt(u64, hdr[8..16], .little);
@@ -1321,6 +1336,8 @@ pub const MetalEngine = struct {
             const gdn_conv_len: usize = @intCast(std.mem.readInt(u64, hdr[32..40], .little));
             const gdn_ssm_len: usize = @intCast(std.mem.readInt(u64, hdr[40..48], .little));
             const kv_len: usize = @intCast(std.mem.readInt(u64, hdr[48..56], .little));
+            const mtp_kv_len: usize = @intCast(std.mem.readInt(u64, hdr[56..64], .little));
+            const mtp_h_len: usize = @intCast(std.mem.readInt(u64, hdr[64..72], .little));
 
             const tok_hist = try allocator.alloc(u32, pos);
             errdefer allocator.free(tok_hist);
@@ -1334,6 +1351,12 @@ pub const MetalEngine = struct {
             errdefer allocator.free(kv_k);
             const kv_v = try allocator.alloc(u8, kv_len);
             errdefer allocator.free(kv_v);
+            const mtp_kv_k: []u8 = if (mtp_kv_len > 0) try allocator.alloc(u8, mtp_kv_len) else &.{};
+            errdefer if (mtp_kv_k.len > 0) allocator.free(mtp_kv_k);
+            const mtp_kv_v: []u8 = if (mtp_kv_len > 0) try allocator.alloc(u8, mtp_kv_len) else &.{};
+            errdefer if (mtp_kv_v.len > 0) allocator.free(mtp_kv_v);
+            const mtp_h: []u8 = if (mtp_h_len > 0) try allocator.alloc(u8, mtp_h_len) else &.{};
+            errdefer if (mtp_h.len > 0) allocator.free(mtp_h);
 
             var off: u64 = hdr.len;
             const tok_bytes = std.mem.sliceAsBytes(tok_hist);
@@ -1348,6 +1371,16 @@ pub const MetalEngine = struct {
             if ((try file.readPositionalAll(io, kv_k, off)) != kv_k.len) return null;
             off += kv_k.len;
             if ((try file.readPositionalAll(io, kv_v, off)) != kv_v.len) return null;
+            off += kv_v.len;
+            if (mtp_kv_len > 0) {
+                if ((try file.readPositionalAll(io, mtp_kv_k, off)) != mtp_kv_len) return null;
+                off += mtp_kv_len;
+                if ((try file.readPositionalAll(io, mtp_kv_v, off)) != mtp_kv_len) return null;
+                off += mtp_kv_len;
+            }
+            if (mtp_h_len > 0) {
+                if ((try file.readPositionalAll(io, mtp_h, off)) != mtp_h_len) return null;
+            }
 
             return .{
                 .pos = pos,
@@ -1357,6 +1390,9 @@ pub const MetalEngine = struct {
                 .gdn_ssm_state = gdn_ssm,
                 .kv_k = kv_k,
                 .kv_v = kv_v,
+                .mtp_kv_k = mtp_kv_k,
+                .mtp_kv_v = mtp_kv_v,
+                .mtp_h = mtp_h,
             };
         }
     };
@@ -1390,6 +1426,16 @@ pub const MetalEngine = struct {
         const kv_v = try allocator.alloc(u8, kv_total_bytes);
         errdefer allocator.free(kv_v);
 
+        const has_mtp = (self.mtp != null);
+        const mtp_kv_bytes: usize = if (has_mtp) kv_layer_active_bytes else 0;
+        const mtp_h_bytes: usize = if (has_mtp) hc_dim * 4 else 0;
+        const mtp_kv_k: []u8 = if (mtp_kv_bytes > 0) try allocator.alloc(u8, mtp_kv_bytes) else &.{};
+        errdefer if (mtp_kv_k.len > 0) allocator.free(mtp_kv_k);
+        const mtp_kv_v: []u8 = if (mtp_kv_bytes > 0) try allocator.alloc(u8, mtp_kv_bytes) else &.{};
+        errdefer if (mtp_kv_v.len > 0) allocator.free(mtp_kv_v);
+        const mtp_h: []u8 = if (mtp_h_bytes > 0) try allocator.alloc(u8, mtp_h_bytes) else &.{};
+        errdefer if (mtp_h.len > 0) allocator.free(mtp_h);
+
         const b = self.bank;
         @memcpy(ple_buf, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_ple_conv_hist[b])))[0..ple_bytes]);
         @memcpy(gdn_conv, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_conv_hist[b])))[0..gdn_conv_bytes]);
@@ -1403,6 +1449,13 @@ pub const MetalEngine = struct {
                 @memcpy(kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_k[ql * layer_stride ..][0..kv_layer_active_bytes]);
                 @memcpy(kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_v[ql * layer_stride ..][0..kv_layer_active_bytes]);
             }
+            if (mtp_kv_bytes > 0) {
+                @memcpy(mtp_kv_k, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..mtp_kv_bytes]);
+                @memcpy(mtp_kv_v, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..mtp_kv_bytes]);
+            }
+        }
+        if (mtp_h_bytes > 0) {
+            @memcpy(mtp_h, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_h)))[0..mtp_h_bytes]);
         }
 
         return .{
@@ -1413,6 +1466,9 @@ pub const MetalEngine = struct {
             .gdn_ssm_state = gdn_ssm,
             .kv_k = kv_k,
             .kv_v = kv_v,
+            .mtp_kv_k = mtp_kv_k,
+            .mtp_kv_v = mtp_kv_v,
+            .mtp_h = mtp_h,
         };
     }
 
@@ -1437,6 +1493,13 @@ pub const MetalEngine = struct {
                 @memcpy(dst_k[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
                 @memcpy(dst_v[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
             }
+            if (self.mtp != null and snap.mtp_kv_k.len == kv_layer_active_bytes) {
+                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..kv_layer_active_bytes], snap.mtp_kv_k);
+                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..kv_layer_active_bytes], snap.mtp_kv_v);
+            }
+        }
+        if (self.mtp != null and snap.mtp_h.len > 0) {
+            @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_h)))[0..snap.mtp_h.len], snap.mtp_h);
         }
     }
 

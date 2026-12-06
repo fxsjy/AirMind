@@ -523,10 +523,12 @@ pub const Session = struct {
         self.reset();
         const t0 = Io.Clock.awake.now(io);
 
-        // Compute exact 64-bit cache key over (model_fp, cfg dims, prefix_ids)
+        // Compute exact 64-bit cache key over (model_fp, cfg dims, mtp flag, prefix_ids)
         var hasher = std.hash.Wyhash.init(model_fp);
         hasher.update(std.mem.asBytes(&self.cfg.n_layer));
         hasher.update(std.mem.asBytes(&self.cfg.n_embd));
+        const has_mtp_flag: u8 = if (builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.mtp != null) 1 else 0;
+        hasher.update(&.{has_mtp_flag});
         hasher.update(std.mem.sliceAsBytes(prefix_ids));
         const fp = hasher.final();
 
@@ -536,13 +538,15 @@ pub const Session = struct {
         if (builtin.os.tag == .macos and self.use_gpu) {
             const eng = &self.gpu_eng.?;
             const has_loop = (eng.loop != null);
+            const mtp_active = (!has_loop and eng.mtp != null);
 
-            // Fast path: restore pre-warmed KV+GDN snapshot from disk (~40 ms!)
+            // Fast path: restore pre-warmed KV+GDN(+MTP) snapshot from disk (~15-50 ms!)
             if (!has_loop) {
                 if (try metal.MetalEngine.StateSnapshot.readFromFile(self.allocator, io, cache_path, fp, self.max_ctx)) |snap_val| {
                     var snap = snap_val;
                     defer snap.deinit(self.allocator);
-                    if (snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
+                    const mtp_ok = !mtp_active or (snap.mtp_kv_k.len > 0 and snap.mtp_h.len > 0);
+                    if (mtp_ok and snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
                         eng.restoreSnapshot(&snap);
                         self.fed_tokens.clearRetainingCapacity();
                         try self.fed_tokens.appendSlice(self.allocator, prefix_ids);
@@ -558,11 +562,17 @@ pub const Session = struct {
                 const chunk = @min(max_chunk, prefix_ids.len - p_off);
                 if (chunk == 1) {
                     _ = try eng.forwardToken(prefix_ids[p_off], false, false);
+                    if (mtp_active) {
+                        if (p_off > 0) _ = eng.mtpFeedKv(prefix_ids[p_off], 0, p_off - 1);
+                        eng.saveTrunkH(0);
+                    }
                 } else if (!has_loop and chunk <= metal.MAX_BATCH) {
                     _ = try eng.forwardBatch(prefix_ids[p_off .. p_off + chunk], .none);
+                    if (mtp_active) _ = eng.mtpFeedKvBatch(prefix_ids[p_off .. p_off + chunk], p_off);
                     eng.commitBatch(chunk);
                 } else {
                     _ = try eng.forwardPrefillChunk(prefix_ids[p_off .. p_off + chunk], false);
+                    if (mtp_active) _ = eng.mtpFeedKvBatch(prefix_ids[p_off .. p_off + chunk], p_off);
                 }
                 try self.fed_tokens.appendSlice(self.allocator, prefix_ids[p_off .. p_off + chunk]);
                 p_off += chunk;

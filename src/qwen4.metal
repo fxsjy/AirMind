@@ -4052,16 +4052,16 @@ inline void dequant16_to_reg(
         uchar sl = b[4 + (ib >> 1)];
         int ls = int((ib & 1) ? (sl >> 4) : (sl & 0x0F)) | int(((scales_h >> (2 * ib)) & 3) << 4);
         half dl = half(d * float(ls - 32));
-        device const uchar *qs = b + 8 + ib * 16;
+        device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(b + 8 + ib * 16);
         if (half16 == 0) {
             for (uint g = 0; g < 4; ++g) {
-                uchar q0 = qs[g*4+0], q1 = qs[g*4+1], q2 = qs[g*4+2], q3 = qs[g*4+3];
-                dst4[g] = half4(tbl.kvalues_iq4nl[q0 & 0x0F], tbl.kvalues_iq4nl[q1 & 0x0F], tbl.kvalues_iq4nl[q2 & 0x0F], tbl.kvalues_iq4nl[q3 & 0x0F]) * dl;
+                uchar4 q = qs4[g];
+                dst4[g] = half4(tbl.kvalues_iq4nl[q.x & 0x0F], tbl.kvalues_iq4nl[q.y & 0x0F], tbl.kvalues_iq4nl[q.z & 0x0F], tbl.kvalues_iq4nl[q.w & 0x0F]) * dl;
             }
         } else {
             for (uint g = 0; g < 4; ++g) {
-                uchar q0 = qs[g*4+0], q1 = qs[g*4+1], q2 = qs[g*4+2], q3 = qs[g*4+3];
-                dst4[g] = half4(tbl.kvalues_iq4nl[q0 >> 4], tbl.kvalues_iq4nl[q1 >> 4], tbl.kvalues_iq4nl[q2 >> 4], tbl.kvalues_iq4nl[q3 >> 4]) * dl;
+                uchar4 q = qs4[g];
+                dst4[g] = half4(tbl.kvalues_iq4nl[q.x >> 4], tbl.kvalues_iq4nl[q.y >> 4], tbl.kvalues_iq4nl[q.z >> 4], tbl.kvalues_iq4nl[q.w >> 4]) * dl;
             }
         }
     }
@@ -4708,12 +4708,12 @@ inline void sub32_multi_tok(
         uchar sl = blk[4 + (ib >> 1)];
         int ls = int((ib & 1) ? (sl >> 4) : (sl & 0x0F)) | int(((scales_h >> (2 * ib)) & 3) << 4);
         float dl = d * float(ls - 32);
-        device const uchar *qs = blk + 8 + ib * 16;
+        device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(blk + 8 + ib * 16);
         float loc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         for (uint g = 0; g < 4; ++g) {
-            uchar q0 = qs[g*4+0], q1 = qs[g*4+1], q2 = qs[g*4+2], q3 = qs[g*4+3];
-            float4 lo = float4(tbl.kvalues_iq4nl[q0 & 0x0F], tbl.kvalues_iq4nl[q1 & 0x0F], tbl.kvalues_iq4nl[q2 & 0x0F], tbl.kvalues_iq4nl[q3 & 0x0F]);
-            float4 hi = float4(tbl.kvalues_iq4nl[q0 >> 4],   tbl.kvalues_iq4nl[q1 >> 4],   tbl.kvalues_iq4nl[q2 >> 4],   tbl.kvalues_iq4nl[q3 >> 4]);
+            uchar4 q = qs4[g];
+            float4 lo = float4(tbl.kvalues_iq4nl[q.x & 0x0F], tbl.kvalues_iq4nl[q.y & 0x0F], tbl.kvalues_iq4nl[q.z & 0x0F], tbl.kvalues_iq4nl[q.w & 0x0F]);
+            float4 hi = float4(tbl.kvalues_iq4nl[q.x >> 4],   tbl.kvalues_iq4nl[q.y >> 4],   tbl.kvalues_iq4nl[q.z >> 4],   tbl.kvalues_iq4nl[q.w >> 4]);
             for (uint ci = 0; ci < cr; ++ci) {
                 device const float4 *x4 = (device const float4 *)(X + tok_idxs[ci] * x_stride + x_off);
                 loc[ci] += dot(lo, x4[g]) + dot(hi, x4[g + 4]);

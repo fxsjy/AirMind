@@ -553,10 +553,10 @@ pub const Session = struct {
         return user_pos;
     }
 
-    /// Ensure a static system+tools prefix is loaded into GPU KV/GDN cache (restoring from disk in ~60 ms if cached,
-    /// or prefilling + persisting to `/tmp/airmind_serve_<hash>.zqs` on the very first miss).
-    /// Returns true if the prefix was restored from disk.
-    pub fn ensureServePrefixCached(self: *Session, io: Io, prompt_str: []const u8) !bool {
+    /// Ensure a static system+tools prefix is loaded into GPU KV/GDN cache (restoring from disk in ~50 ms if cached,
+    /// or prefilling + persisting to `/tmp/airmind_prefix_<hash>.zqs` on the very first miss).
+    /// Handles BOTH server cold starts AND closing/reopening `fx` (new session diverging from previous conversation)!
+    pub fn ensureServePrefixCached(self: *Session, io: Io, prompt_str: []const u8, full_prompt_ids: []const u32) !bool {
         if (builtin.os.tag != .macos or !self.use_gpu or self.model_fp == 0) return false;
         const cut = findStaticSystemPrefixEnd(prompt_str) orelse return false;
         if (cut < 1024) return false; // only worth disk-caching substantial system+tool prompts (~500+ tok)
@@ -564,27 +564,29 @@ pub const Session = struct {
         const prefix_ids = try self.tok.encode(self.allocator, prompt_str[0..cut]);
         defer self.allocator.free(prefix_ids);
         if (prefix_ids.len < 512 or prefix_ids.len + 16 >= self.max_ctx) return false;
+        if (full_prompt_ids.len <= prefix_ids.len or !std.mem.eql(u32, full_prompt_ids[0..prefix_ids.len], prefix_ids)) return false;
 
-        // Already resident in active GPU KV/GDN cache? Zero work!
-        if (self.fed_tokens.items.len >= prefix_ids.len and
-            std.mem.eql(u32, self.fed_tokens.items[0..prefix_ids.len], prefix_ids))
-        {
-            return false;
-        }
-        // Already resident in our fast in-RAM saved_snap or prompt_snap? Let Session.generate restore it in ~2 ms!
-        if (self.saved_tokens.items.len >= prefix_ids.len and
-            std.mem.eql(u32, self.saved_tokens.items[0..prefix_ids.len], prefix_ids))
-        {
-            return false;
-        }
-        if (self.prompt_tokens_snap.items.len >= prefix_ids.len and
-            std.mem.eql(u32, self.prompt_tokens_snap.items[0..prefix_ids.len], prefix_ids))
-        {
-            return false;
-        }
+        // Only skip restoring the static prefix if `Session.generate` will ACTUALLY reuse an active/saved/prompt slot
+        // whose ENTIRE token sequence is a strict prefix of `full_prompt_ids` (and is at least as long as `prefix_ids`)!
+        const active_will_reuse = (self.fed_tokens.items.len >= prefix_ids.len) and
+            (self.fed_tokens.items.len < full_prompt_ids.len) and
+            std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
+        if (active_will_reuse) return false;
 
-        // Cold start or new client session -> try disk snapshot (or prefill & save once for instant future launches!)
-        // First preserve any existing long active conversation in `saved_snap` before resetting for disk restore.
+        const saved_will_reuse = (self.saved_snap != null) and
+            (self.saved_tokens.items.len >= prefix_ids.len) and
+            (self.saved_tokens.items.len < full_prompt_ids.len) and
+            std.mem.eql(u32, self.saved_tokens.items, full_prompt_ids[0..self.saved_tokens.items.len]);
+        if (saved_will_reuse) return false;
+
+        const prompt_will_reuse = (self.prompt_snap != null) and
+            (self.prompt_tokens_snap.items.len >= prefix_ids.len) and
+            (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
+            std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
+        if (prompt_will_reuse) return false;
+
+        // Cold start OR new client session after closing/reopening `fx`!
+        // Preserve any existing long active conversation in `saved_snap` before restoring the static prefix.
         if (self.enable_snapshots and self.fed_tokens.items.len > self.saved_tokens.items.len and self.fed_tokens.items.len >= 512) {
             if (self.gpu_eng.?.saveSnapshot(self.allocator)) |snap| {
                 if (self.saved_snap) |*old| old.deinit(self.allocator);
@@ -2746,7 +2748,7 @@ fn handleConnection(
         // Auto-restore (or persist once) static system+tools prefix cache so even the VERY FIRST `hello`
         // after restarting `airmind serve` or opening a new `fx` session responds in ~1s!
         if (is_chat) {
-            _ = session.ensureServePrefixCached(io, prompt_str) catch {};
+            _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
         }
 
         const created: i64 = 1765000000 + @as(i64, @intCast(req_id));

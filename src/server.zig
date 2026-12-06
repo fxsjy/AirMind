@@ -446,6 +446,84 @@ pub fn hasDegenerateRepeatLoop(tokens: []const u32) bool {
     return false;
 }
 
+/// UTF-8-safe head+tail truncation for oversized HTTP `role: "tool"` / `role: "user"` payloads (keeps 25% head + 75% tail
+/// so time-series JSONs like CoinGecko `market_chart` preserve schema at the start and the most recent entries at the end!).
+fn headTailTruncateUtf8(allocator: Allocator, text: []const u8, target_bytes: usize) ![]u8 {
+    if (text.len <= target_bytes or target_bytes < 256) return allocator.dupe(u8, text);
+    const keep_head_raw = target_bytes / 4;
+    const keep_tail_raw = target_bytes - keep_head_raw;
+    const keep_head = validUtf8PrefixLen(text[0..@min(keep_head_raw, text.len)]);
+    var tail_start = text.len - @min(keep_tail_raw, text.len);
+    // Advance tail_start to a valid UTF-8 leading byte (skip continuation bytes 10xxxxxx)
+    while (tail_start < text.len and (text[tail_start] & 0xC0) == 0x80) : (tail_start += 1) {}
+    if (tail_start <= keep_head) return allocator.dupe(u8, text);
+    const dropped = tail_start - keep_head;
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n... [truncated {d} middle bytes by AirMind server to fit context window; kept start + most recent tail] ...\n{s}",
+        .{ text[0..keep_head], dropped, text[tail_start..] },
+    );
+}
+
+const FittedHttpPrompt = struct { prompt_str: []u8, prompt_ids: []u32, orig_tokens: usize };
+
+/// Automatically shrink oversized `role: "tool"` (and if still needed, long `user`) messages in-place when an HTTP
+/// request would otherwise fail with HTTP 400 `Prompt exceeds context window`.
+fn fitHttpChatPromptToCtx(
+    allocator: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    msgs: []ChatMessage,
+    tools_json: []const []const u8,
+    no_think: bool,
+    max_ctx: usize,
+) !FittedHttpPrompt {
+    var prompt_str = try formatChatPromptWithTools(allocator, msgs, tools_json, no_think);
+    errdefer allocator.free(prompt_str);
+    var prompt_ids = try tok.encode(allocator, prompt_str);
+    errdefer allocator.free(prompt_ids);
+    const orig_tokens = prompt_ids.len;
+
+    const safe_limit: usize = if (max_ctx > 512) max_ctx - 384 else max_ctx;
+    if (prompt_ids.len <= safe_limit) {
+        return .{ .prompt_str = prompt_str, .prompt_ids = prompt_ids, .orig_tokens = orig_tokens };
+    }
+
+    var pass: usize = 0;
+    while (prompt_ids.len > safe_limit and pass < 6) : (pass += 1) {
+        // Find the largest trimmable message (prefer `role == "tool"` first, then non-system `user`)
+        var best_idx: ?usize = null;
+        var best_len: usize = 1024;
+        for (msgs, 0..) |m, idx| {
+            const is_tool = std.mem.eql(u8, m.role, "tool");
+            const is_user = std.mem.eql(u8, m.role, "user");
+            if ((pass < 4 and is_tool) or (pass >= 4 and (is_tool or is_user))) {
+                if (m.content.len > best_len) {
+                    best_len = m.content.len;
+                    best_idx = idx;
+                }
+            }
+        }
+        const bi = best_idx orelse break;
+        const excess_tok = prompt_ids.len - safe_limit;
+        // Estimate this message's byte-to-token ratio proportionally so we keep as much recent tail as fits!
+        const est_msg_tok = @max(@as(usize, 1), (best_len * prompt_ids.len) / @max(@as(usize, 1), prompt_str.len));
+        const target_bytes = if (est_msg_tok > excess_tok + 128)
+            @max(@as(usize, 1024), (best_len * (est_msg_tok - excess_tok)) / est_msg_tok)
+        else
+            @max(@as(usize, 1024), best_len / 4);
+        const shrunk = try headTailTruncateUtf8(allocator, msgs[bi].content, target_bytes);
+        allocator.free(msgs[bi].content);
+        msgs[bi].content = shrunk;
+
+        allocator.free(prompt_str);
+        allocator.free(prompt_ids);
+        prompt_str = try formatChatPromptWithTools(allocator, msgs, tools_json, no_think);
+        prompt_ids = try tok.encode(allocator, prompt_str);
+    }
+
+    return .{ .prompt_str = prompt_str, .prompt_ids = prompt_ids, .orig_tokens = orig_tokens };
+}
+
 /// Unified resident inference session with exact token-prefix KV/GDN state caching.
 pub const Session = struct {
     allocator: Allocator,
@@ -2637,7 +2715,7 @@ fn handleConnection(
         }
 
         var has_tools = false;
-        const prompt_str = if (is_chat) blk: {
+        const prompt_res = if (is_chat) blk: {
             const msgs_val = obj.get("messages") orelse {
                 try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Missing 'messages' field\",\"type\":\"invalid_request_error\"}}");
                 return;
@@ -2723,7 +2801,14 @@ fn handleConnection(
                     .tool_calls = try tcs.toOwnedSlice(allocator),
                 });
             }
-            break :blk try formatChatPromptWithTools(allocator, msgs.items, tools_list.items, no_think);
+            const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_list.items, no_think, session.max_ctx);
+            if (fitted.prompt_ids.len < fitted.orig_tokens) {
+                std.debug.print(
+                    "[airmind-serve] Auto-trimmed oversized tool/message payload: {d} -> {d}/{d} tok (kept head+tail)\n",
+                    .{ fitted.orig_tokens, fitted.prompt_ids.len, session.max_ctx },
+                );
+            }
+            break :blk fitted;
         } else blk: {
             const pv = obj.get("prompt") orelse {
                 try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Missing 'prompt' field\",\"type\":\"invalid_request_error\"}}");
@@ -2733,11 +2818,14 @@ fn handleConnection(
                 try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"'prompt' must be a string\",\"type\":\"invalid_request_error\"}}");
                 return;
             }
-            break :blk try allocator.dupe(u8, pv.string);
+            const ps = try allocator.dupe(u8, pv.string);
+            errdefer allocator.free(ps);
+            const pids = try session.tok.encode(allocator, ps);
+            break :blk FittedHttpPrompt{ .prompt_str = ps, .prompt_ids = pids, .orig_tokens = pids.len };
         };
+        const prompt_str = prompt_res.prompt_str;
+        const prompt_ids = prompt_res.prompt_ids;
         defer allocator.free(prompt_str);
-
-        const prompt_ids = try session.tok.encode(allocator, prompt_str);
         defer allocator.free(prompt_ids);
 
         if (prompt_ids.len >= session.max_ctx) {
@@ -3049,6 +3137,15 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     const fx_prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n<fx-turn-context>\ncwd: /tmp\n</fx-turn-context><|im_end|>\n<|im_start|>user\nhello<|im_end|>\n";
     const cut = Session.findStaticSystemPrefixEnd(fx_prompt).?;
     try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n", fx_prompt[0..cut]);
+
+    // Head+tail truncation preserves start schema AND most recent tail entries!
+    const mid_pad: [2000]u8 = @splat('x');
+    const huge = "HEADER_JSON:" ++ &mid_pad ++ ":LATEST_10MIN_46259";
+    const trimmed = try headTailTruncateUtf8(std.testing.allocator, huge, 400);
+    defer std.testing.allocator.free(trimmed);
+    try std.testing.expect(std.mem.startsWith(u8, trimmed, "HEADER_JSON:"));
+    try std.testing.expect(std.mem.endsWith(u8, trimmed, ":LATEST_10MIN_46259"));
+    try std.testing.expect(std.mem.indexOf(u8, trimmed, "truncated") != null);
 
     // Degenerate repeat loop detection (4x consecutive 5-token pattern)
     const loop_toks = [_]u32{ 1, 2, 3, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50 };

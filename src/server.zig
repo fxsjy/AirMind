@@ -26,8 +26,20 @@ pub const GenParams = struct {
     mtp_k: usize = 2,
     use_spec: bool = true,
     show_progress: bool = false,
+    check_interrupt: bool = false,
     stop_seqs: []const []const u8 = &.{},
 };
+
+// Async-signal-safe Ctrl-C (SIGINT) flag for interrupting active REPL generation without exiting!
+var g_repl_interrupted = std.atomic.Value(bool).init(false);
+
+fn handleReplSigint(_: std.posix.SIG) callconv(.c) void {
+    g_repl_interrupted.store(true, .release);
+}
+
+fn isReplInterrupted() bool {
+    return g_repl_interrupted.load(.acquire);
+}
 
 pub const GenStats = struct {
     prompt_tokens: usize = 0,
@@ -805,6 +817,11 @@ pub const Session = struct {
             const max_chunk = if (!has_loop and new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < new_prompt.len) {
+                if (params.check_interrupt and isReplInterrupted()) {
+                    if (show_pre_prog) std.debug.print("\r\x1b[K", .{});
+                    stats.finish_reason = "interrupted";
+                    return stats;
+                }
                 if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);
                 const chunk = @min(max_chunk, new_prompt.len - p_off);
                 const is_last = (p_off + chunk == new_prompt.len);
@@ -876,6 +893,10 @@ pub const Session = struct {
             var stopped_by_seq = false;
 
             while (gen_count < max_gen) {
+                if (params.check_interrupt and isReplInterrupted()) {
+                    stats.finish_reason = "interrupted";
+                    break;
+                }
                 if (cur_tok == self.tok.eos_id or (self.tok.im_end_id != null and cur_tok == self.tok.im_end_id.?)) {
                     stats.finish_reason = "stop";
                     break;
@@ -1087,6 +1108,10 @@ pub const Session = struct {
             const t0 = Io.Clock.awake.now(io);
             var logits: []const f32 = &.{};
             for (new_prompt, 0..) |tid, idx| {
+                if (params.check_interrupt and isReplInterrupted()) {
+                    stats.finish_reason = "interrupted";
+                    return stats;
+                }
                 const is_last = (idx + 1 == new_prompt.len);
                 logits = try qwen4.forwardToken(weights, state, pool, tid, is_last);
                 try self.fed_tokens.append(self.allocator, tid);
@@ -1100,6 +1125,10 @@ pub const Session = struct {
             var stopped_by_seq = false;
 
             while (gen_count < max_gen) {
+                if (params.check_interrupt and isReplInterrupted()) {
+                    stats.finish_reason = "interrupted";
+                    break;
+                }
                 if (cur_tok == self.tok.eos_id or (self.tok.im_end_id != null and cur_tok == self.tok.im_end_id.?)) {
                     stats.finish_reason = "stop";
                     break;
@@ -1712,6 +1741,20 @@ pub fn runRepl(
         history.deinit(allocator);
     }
 
+    // Install SIGINT handler so Ctrl-C interrupts active generation/prefill/tool loops without exiting the REPL!
+    var old_sigint: std.posix.Sigaction = undefined;
+    if (builtin.os.tag != .windows) {
+        const sa = std.posix.Sigaction{
+            .handler = .{ .handler = handleReplSigint },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &sa, &old_sigint);
+    }
+    defer if (builtin.os.tag != .windows) {
+        std.posix.sigaction(std.posix.SIG.INT, &old_sigint, null);
+    };
+
     const resetSystemPrompt = struct {
         fn init(alloc: Allocator, hist: *std.ArrayList(ChatMessage), sp: ?[]const u8, is_agent: bool) !void {
             if (is_agent) {
@@ -1758,7 +1801,7 @@ pub fn runRepl(
         \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
         \\{s}Workspace:{s} {s}
         \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit{s}
+        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit (Ctrl-C: interrupt, Ctrl-D: quit){s}
         \\
     , .{
         th.cyan_b, th.reset, th.dim,
@@ -1886,6 +1929,10 @@ pub fn runRepl(
 
         try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, trimmed) });
 
+        var repl_params_turn_reset = false;
+        _ = &repl_params_turn_reset;
+        g_repl_interrupted.store(false, .release);
+
         const max_tool_steps: usize = if (agent_mode) 12 else 1;
         var step_idx: usize = 0;
         var total_tool_calls: usize = 0;
@@ -1949,6 +1996,7 @@ pub fn runRepl(
 
             var repl_params = base_params;
             repl_params.show_progress = true;
+            repl_params.check_interrupt = true;
             if (boost_repeat_penalty) {
                 repl_params.repeat_penalty = @max(repl_params.repeat_penalty, @as(f32, 1.12));
             }
@@ -2049,6 +2097,25 @@ pub fn runRepl(
             }
             last_stats = st;
 
+            if (std.mem.eql(u8, st.finish_reason, "interrupted") or isReplInterrupted()) {
+                g_repl_interrupted.store(false, .release);
+                if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                    try out.writeAll(raw_reply.items[streamed_len..]);
+                }
+                const partial_vis = if (in_tool_call)
+                    std.mem.trim(u8, raw_reply.items[0..@min(tc_start_pos, raw_reply.items.len)], " \t\r\n")
+                else
+                    std.mem.trim(u8, raw_reply.items, " \t\r\n");
+                const saved_reply = if (partial_vis.len > 0)
+                    try std.fmt.allocPrint(allocator, "{s}\n[interrupted by user]", .{partial_vis})
+                else
+                    try allocator.dupe(u8, "[interrupted by user]");
+                try history.append(allocator, .{ .role = "assistant", .content = saved_reply });
+                try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
+                try out.flush();
+                break;
+            }
+
             if (!agent_mode) {
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
@@ -2125,7 +2192,12 @@ pub fn runRepl(
             if (streamed_len > 0) try out.writeAll("\n");
 
             // Execute each tool call and append `role: "tool"` result
+            var interrupted_in_tools = false;
             for (parsed_reply.tool_calls, 0..) |tc, tc_i| {
+                if (isReplInterrupted()) {
+                    interrupted_in_tools = true;
+                    break;
+                }
                 total_tool_calls += 1;
                 if (!agent.isMutatingTool(tc.name)) readonly_calls += 1;
                 const preview = try agent.formatToolPreview(allocator, tc.name, tc.arguments_json);
@@ -2187,6 +2259,12 @@ pub fn runRepl(
                         .content = tool_content,
                     });
                 }
+            }
+            if (interrupted_in_tools or isReplInterrupted()) {
+                g_repl_interrupted.store(false, .release);
+                try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
+                try out.flush();
+                break;
             }
         }
     }

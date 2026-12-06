@@ -3216,7 +3216,29 @@ fn handleAnthropicMessages(
     }
 
     if (obj.get("system")) |sysv| {
-        const sys_text = try extractMessageContent(allocator, sysv);
+        // Strip Anthropic's internal `x-anthropic-billing-header:` blocks (they carry per-session `cch=` hashes
+        // that would bust the 8,000+ token prefix cache across Claude Code restarts without adding any instructions!).
+        const sys_text = switch (sysv) {
+            .string => |s| if (std.mem.startsWith(u8, std.mem.trimStart(u8, s, " \t\r\n"), "x-anthropic-billing-header:"))
+                try allocator.dupe(u8, "")
+            else
+                try allocator.dupe(u8, s),
+            .array => |arr| blk_sys: {
+                var sb: std.ArrayList(u8) = .empty;
+                errdefer sb.deinit(allocator);
+                for (arr.items) |blk| {
+                    if (blk != .object) continue;
+                    const tv = blk.object.get("text") orelse continue;
+                    if (tv != .string) continue;
+                    const trimmed_s = std.mem.trimStart(u8, tv.string, " \t\r\n");
+                    if (std.mem.startsWith(u8, trimmed_s, "x-anthropic-billing-header:")) continue;
+                    if (sb.items.len > 0) try sb.appendSlice(allocator, "\n\n");
+                    try sb.appendSlice(allocator, tv.string);
+                }
+                break :blk_sys try sb.toOwnedSlice(allocator);
+            },
+            else => try allocator.dupe(u8, ""),
+        };
         if (sys_text.len > 0) {
             try msgs.append(allocator, .{ .role = "system", .content = sys_text });
         } else {
@@ -3303,9 +3325,25 @@ fn handleAnthropicMessages(
                 }
             }
             if (text_buf.items.len > 0) {
-                try msgs.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, text_buf.items) });
+                try msgs.append(allocator, .{ .role = role, .content = try allocator.dupe(u8, text_buf.items) });
             }
         }
+    }
+
+    // Claude Code v2.1+ places a ~9.6 KB static `role: "system"` (`# Environment`) block AFTER the first `user` message.
+    // Hoist that leading static `system` message directly before the first `user` message (consistent across Turn 1, 2, 3+
+    // and across restarts!) so BOTH tools+system AND `# Environment` (~8,400+ tok) get disk-cached for instant cold starts!
+    if (msgs.items.len >= 3 and
+        std.mem.eql(u8, msgs.items[0].role, "system") and
+        std.mem.eql(u8, msgs.items[1].role, "user") and
+        std.mem.eql(u8, msgs.items[2].role, "system"))
+    {
+        std.mem.swap(ChatMessage, &msgs.items[1], &msgs.items[2]);
+    } else if (msgs.items.len >= 2 and
+        std.mem.eql(u8, msgs.items[0].role, "user") and
+        std.mem.eql(u8, msgs.items[1].role, "system"))
+    {
+        std.mem.swap(ChatMessage, &msgs.items[0], &msgs.items[1]);
     }
 
     if (count_only) {

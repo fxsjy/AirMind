@@ -395,6 +395,24 @@ pub const TURBO_CALIB_TEXT =
     "Math: 100 = 12 * 8 + 4, 7^2 = 49 = 10 mod 13, 7^4 = 100 = 9 mod 13. Final answer: 401 and 9.\n" ++
     "中文说明：在 Apple M4 统一内存架构下，通过硬件 simdgroup_matrix 矩阵乘、热点专家常驻缓存与投机解码，可以大幅提升本地大模型推理吞吐与代码生成效率。<|im_end|>\n";
 
+/// Detects degenerate verbatim token loops (e.g. a 4..32 token pattern repeating 4x consecutively),
+/// preventing 2-bit models from burning 3,072 tokens in an infinite loop on dense SVG/HTML.
+pub fn hasDegenerateRepeatLoop(tokens: []const u32) bool {
+    const n = tokens.len;
+    var period: usize = 4;
+    while (period <= 32) : (period += 1) {
+        if (n < period * 4) break;
+        const tail = tokens[n - period .. n];
+        if (std.mem.eql(u32, tail, tokens[n - period * 2 .. n - period]) and
+            std.mem.eql(u32, tail, tokens[n - period * 3 .. n - period * 2]) and
+            std.mem.eql(u32, tail, tokens[n - period * 4 .. n - period * 3]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Unified resident inference session with exact token-prefix KV/GDN state caching.
 pub const Session = struct {
     allocator: Allocator,
@@ -862,6 +880,10 @@ pub const Session = struct {
 
                 if (gen_count >= max_gen) {
                     stats.finish_reason = "length";
+                    break;
+                }
+                if (gen_count >= 64 and (gen_count % 8 == 0) and hasDegenerateRepeatLoop(gen_tokens.items)) {
+                    stats.finish_reason = "repeat_loop";
                     break;
                 }
 
@@ -1829,6 +1851,8 @@ pub fn runRepl(
         const max_tool_steps: usize = if (agent_mode) 12 else 1;
         var step_idx: usize = 0;
         var total_tool_calls: usize = 0;
+        var retry_used: usize = 0;
+        var boost_repeat_penalty = false;
 
         while (step_idx < max_tool_steps) : (step_idx += 1) {
             const tools_slice: []const []const u8 = if (agent_mode) &agent.AGENT_TOOLS_JSON else &.{};
@@ -1882,10 +1906,13 @@ pub fn runRepl(
             var tc_start_pos: usize = 0;
             var tc_chunks: usize = 0;
             var tc_spinner_shown: bool = false;
-            const t_gen_start = Io.Clock.awake.now(io);
+            var t_tc_start = Io.Clock.awake.now(io);
 
             var repl_params = base_params;
             repl_params.show_progress = true;
+            if (boost_repeat_penalty) {
+                repl_params.repeat_penalty = @max(repl_params.repeat_penalty, @as(f32, 1.12));
+            }
 
             const ReplCb = struct {
                 out: *Io.Writer,
@@ -1898,7 +1925,7 @@ pub fn runRepl(
                 tc_start_pos: *usize,
                 tc_chunks: *usize,
                 tc_spinner_shown: *bool,
-                t_start: Io.Timestamp,
+                t_start: *Io.Timestamp,
 
                 fn renderToolSpinner(ctx: @This()) void {
                     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -1912,7 +1939,7 @@ pub fn runRepl(
                         }
                     }
                     const n_lines = std.mem.count(u8, tc_slice, "\n");
-                    const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
+                    const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.*.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
                     std.debug.print("\r\x1b[2m{s} Preparing {s} ({d} bytes, {d} lines, {d:.1}s)...\x1b[0m\x1b[K", .{
                         frame, fn_name, tc_slice.len, n_lines, elapsed_s,
                     });
@@ -1948,6 +1975,7 @@ pub fn runRepl(
                         ctx.in_tool_call.* = true;
                         ctx.tc_start_pos.* = ctx.streamed_len.*;
                         ctx.tc_chunks.* = 1;
+                        ctx.t_start.* = Io.Clock.awake.now(ctx.io);
                         ctx.renderToolSpinner();
                         return;
                     }
@@ -1974,7 +2002,7 @@ pub fn runRepl(
                 .tc_start_pos = &tc_start_pos,
                 .tc_chunks = &tc_chunks,
                 .tc_spinner_shown = &tc_spinner_shown,
-                .t_start = t_gen_start,
+                .t_start = &t_tc_start,
             }, ReplCb.onChunk);
             if (tc_spinner_shown) {
                 std.debug.print("\r\x1b[K", .{});
@@ -1996,20 +2024,29 @@ pub fn runRepl(
             defer parsed_reply.deinit(allocator);
 
             if (parsed_reply.tool_calls.len == 0) {
-                if (parsed_reply.truncated_tool_call and step_idx + 1 < max_tool_steps) {
-                    try out.print("\n{s}[retry] tool_call exceeded max_tokens ({d}); asking model for a more concise version...{s}\n", .{
-                        th.gold_b, base_params.max_tokens, th.reset,
+                const hit_repeat = std.mem.eql(u8, st.finish_reason, "repeat_loop");
+                if ((parsed_reply.truncated_tool_call or hit_repeat) and retry_used < 1 and step_idx + 1 < max_tool_steps) {
+                    retry_used += 1;
+                    boost_repeat_penalty = true;
+                    try out.print("\n{s}[retry] {s}; retrying once with a concise version (repeat_penalty=1.12)...{s}\n", .{
+                        th.gold_b,
+                        if (hit_repeat) "detected repetition loop" else "tool_call exceeded max_tokens",
+                        th.reset,
                     });
                     try out.flush();
                     try history.append(allocator, .{
+                        .role = "assistant",
+                        .content = try allocator.dupe(u8, "(previous draft was truncated or repetitive; rewriting concisely)"),
+                    });
+                    try history.append(allocator, .{
                         .role = "user",
-                        .content = try allocator.dupe(u8, "Your previous tool_call was truncated at max_tokens before closing </tool_call>. Rewrite it as a much more concise, compact single-file version (~80-110 lines, under 3.5 KB) so it fits cleanly inside one write_file call."),
+                        .content = try allocator.dupe(u8, "Please rewrite cleanly and concisely (~80-110 lines, under 3.5 KB, no repetitive SVG paths) so it completes in one write_file call."),
                     });
                     continue;
                 }
-                if (in_tool_call and std.mem.eql(u8, st.finish_reason, "length")) {
-                    try out.print("\n{s}[warning] tool_call truncated at max_tokens ({d}); retry with a higher -n or ask to split the file.{s}\n", .{
-                        th.red_b, base_params.max_tokens, th.reset,
+                if (in_tool_call and (std.mem.eql(u8, st.finish_reason, "length") or hit_repeat)) {
+                    try out.print("\n{s}[warning] tool_call stopped ({s}); try default mode or split the file into smaller steps.{s}\n", .{
+                        th.red_b, st.finish_reason, th.reset,
                     });
                 } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
                     try out.writeAll(raw_reply.items[streamed_len..]);
@@ -2813,6 +2850,12 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     defer tres.deinit(std.testing.allocator);
     try std.testing.expect(tres.truncated_tool_call);
     try std.testing.expectEqual(@as(usize, 0), tres.tool_calls.len);
+
+    // Degenerate repeat loop detection (4x consecutive 5-token pattern)
+    const loop_toks = [_]u32{ 1, 2, 3, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50 };
+    try std.testing.expect(hasDegenerateRepeatLoop(&loop_toks));
+    const clean_toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    try std.testing.expect(!hasDegenerateRepeatLoop(&clean_toks));
 }
 
 test "utf8PopLastCodepoint, utf8DisplayWidth, and cursor boundaries handle CJK + ASCII" {

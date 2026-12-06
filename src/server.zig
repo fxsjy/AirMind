@@ -460,8 +460,14 @@ pub const Session = struct {
         if (builtin.os.tag == .macos and s.use_gpu) {
             const has_loop = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
             const mtp_on = enable_mtp and !has_loop;
-            // Resident server/repl sizing: 256-tok chunk with MTP/Loop or 512-tok without.
-            const prefill_hint: usize = if (mtp_on or has_loop) @min(256, max_ctx) else @min(512, max_ctx);
+            // Big-RAM Macs (max_ctx >= 16K, i.e. 24GB/48GB+) use 1024-tok prefill chunks to amortize
+            // 19.1 GiB 4-bit MoE weights 4x better (even with MTP enabled!); 16 GiB Macs use 512-tok chunks.
+            const prefill_hint: usize = if (has_loop and !loop_cfg.prompt_split)
+                @min(metal.LOOP_PREFILL_CHUNK, max_ctx)
+            else if (max_ctx >= 16384)
+                @min(metal.PREFILL_CHUNK, max_ctx)
+            else
+                @min(@as(usize, 512), max_ctx);
             var eng = try metal.MetalEngine.init(allocator, model, cfg, max_ctx, mtp_on, prefill_hint, cache_mb_override);
             errdefer eng.deinit();
             if (has_loop) {
@@ -545,9 +551,7 @@ pub const Session = struct {
                 }
             }
 
-            const raw_chunk = if (!has_loop and prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
-            // Use 256-tok chunks when rendering progress bar so the bar updates smoothly every ~1-2s!
-            const max_chunk = if (show_progress) @min(raw_chunk, @as(usize, 256)) else raw_chunk;
+            const max_chunk = if (!has_loop and prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < prefix_ids.len) {
                 if (show_progress) printProgressBar("Warming up agent cache", p_off, prefix_ids.len, t0, io);
@@ -766,8 +770,7 @@ pub const Session = struct {
             const has_loop = (eng.loop != null);
             const use_mtp = !has_loop and greedy and params.use_spec and params.mtp_k > 0 and eng.mtp != null;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
-            const raw_chunk = if (!has_loop and new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
-            const max_chunk = if (show_pre_prog) @min(raw_chunk, @as(usize, 256)) else raw_chunk;
+            const max_chunk = if (!has_loop and new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < new_prompt.len) {
                 if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);

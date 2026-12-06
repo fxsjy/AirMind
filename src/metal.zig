@@ -278,7 +278,7 @@ const SiluMulParams = extern struct { n_ff: u32, M: u32 };
 const HcMeanParams = extern struct { n_embd: u32, M: u32 };
 
 pub const MAX_BATCH: usize = 4; // Speculative verify max batch (M <= 4)
-pub const PREFILL_CHUNK: usize = 512; // Matches llama.cpp ubatch=512 -> reads weights ONCE for long prompts!
+pub const PREFILL_CHUNK: usize = 1024; // Large chunk amortizes MoE 256-expert weight reads on 24GB/48GB+ Macs!
 
 const PipeKey = struct {
     kind: u8,

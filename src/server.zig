@@ -1539,14 +1539,74 @@ pub fn utf8DisplayWidth(slice: []const u8) usize {
     return cols;
 }
 
-fn getTerminalCols() usize {
+const TermSize = struct { rows: usize, cols: usize };
+
+fn getTerminalSize() TermSize {
     if (builtin.os.tag == .macos) {
         var ws: std.c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-        if (std.c.ioctl(1, std.c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0 and ws.col >= 20) {
-            return @intCast(ws.col);
+        if (std.c.ioctl(1, std.c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0) {
+            return .{
+                .rows = if (ws.row >= 6) @intCast(ws.row) else 24,
+                .cols = if (ws.col >= 20) @intCast(ws.col) else 80,
+            };
         }
     }
-    return 80;
+    return .{ .rows = 24, .cols = 80 };
+}
+
+const VisualPos = struct { row: usize, col: usize, deferred_wrap: bool };
+
+/// Exact VT100 visual cursor position tracker supporting explicit `\n`, ANSI CSI escapes,
+/// wide CJK/emoji characters, and deferred end-of-line wrapping.
+pub fn calcVisualPos(prompt_w: usize, text: []const u8, term_cols: usize) VisualPos {
+    const cols = @max(term_cols, 1);
+    var row: usize = if (prompt_w > 0) (prompt_w - 1) / cols else 0;
+    var col: usize = if (prompt_w > 0) ((prompt_w - 1) % cols) + 1 else 0;
+    var dw: bool = (prompt_w > 0 and col == cols);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            row += 1;
+            col = 0;
+            dw = false;
+            i += 1;
+            continue;
+        }
+        if (text[i] == 0x1B and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and !(text[i] >= '@' and text[i] <= '~')) : (i += 1) {}
+            if (i < text.len) i += 1;
+            continue;
+        }
+        const next = utf8NextBoundary(text, i);
+        const cp = std.unicode.utf8Decode(text[i..next]) catch {
+            if (dw or col + 1 > cols) {
+                row += 1;
+                col = 0;
+                dw = false;
+            }
+            col += 1;
+            if (col == cols) dw = true;
+            i = next;
+            continue;
+        };
+        const w = codepointDisplayWidth(cp);
+        if (w > 0) {
+            if (dw or col + w > cols) {
+                row += 1;
+                col = 0;
+                dw = false;
+            }
+            col += w;
+            if (col >= cols) {
+                col = cols;
+                dw = true;
+            }
+        }
+        i = next;
+    }
+    return .{ .row = row, .col = col, .deferred_wrap = dw };
 }
 
 fn readLineRaw(allocator: Allocator, stdin: *Io.Reader, line_buf: *std.ArrayList(u8)) !bool {
@@ -1567,6 +1627,8 @@ fn readLineRaw(allocator: Allocator, stdin: *Io.Reader, line_buf: *std.ArrayList
 }
 
 /// Full-featured single & multi-line wrapping UTF-8 / CJK redraw with exact cursor positioning!
+/// Automatically collapses oversized pastes (> terminal viewport height) into a clean preview
+/// with live tail editing so terminal scrollback is never corrupted.
 fn redrawInteractiveLine(
     out: *Io.Writer,
     prompt: []const u8,
@@ -1574,29 +1636,106 @@ fn redrawInteractiveLine(
     cursor: usize,
     prev_cursor_row: *usize,
 ) !void {
-    const term_cols = getTerminalCols();
+    const ts = getTerminalSize();
+    const term_cols = ts.cols;
+    const max_vis_rows: usize = @min(if (ts.rows > 4) ts.rows - 4 else 8, 14);
+
     // Move back up to the first row of our prompt
     if (prev_cursor_row.* > 0) {
         try out.print("\x1b[{d}A", .{prev_cursor_row.*});
     }
     // Clear from start of prompt row through all wrapped lines below
     try out.writeAll("\r\x1b[J");
-    try out.writeAll(prompt);
-    try out.writeAll(content);
 
     const prompt_w = utf8DisplayWidth(prompt);
-    const total_w = prompt_w + utf8DisplayWidth(content);
-    const cur_w = prompt_w + utf8DisplayWidth(content[0..@min(cursor, content.len)]);
+    const full_end = calcVisualPos(prompt_w, content, term_cols);
 
-    // If total_w is an exact multiple of term_cols (>0), terminal cursor sits at deferred wrap on end_row-1
-    const end_row: usize = if (total_w > 0 and total_w % term_cols == 0) (total_w / term_cols) - 1 else total_w / term_cols;
-    const cur_row: usize = cur_w / term_cols;
-    const cur_col: usize = cur_w % term_cols;
+    if (full_end.row <= max_vis_rows) {
+        try out.writeAll(prompt);
+        try out.writeAll(content);
 
-    if (end_row > cur_row) {
-        try out.print("\x1b[{d}A", .{end_row - cur_row});
-    } else if (cur_row > end_row) {
-        try out.print("\x1b[{d}B", .{cur_row - end_row});
+        const cur_pos = calcVisualPos(prompt_w, content[0..@min(cursor, content.len)], term_cols);
+        const end_row = full_end.row;
+        // When cursor sits at deferred wrap (col == term_cols) and there is still text ahead,
+        // or at end of buffer, place cursor on the exact physical row/col.
+        const cur_row = if (cur_pos.deferred_wrap and cursor < content.len) cur_pos.row + 1 else cur_pos.row;
+        const cur_col = if (cur_pos.deferred_wrap and cursor < content.len) 0 else if (cur_pos.deferred_wrap) term_cols - 1 else cur_pos.col;
+
+        if (end_row > cur_row) {
+            try out.print("\x1b[{d}A", .{end_row - cur_row});
+        } else if (cur_row > end_row) {
+            try out.print("\x1b[{d}B", .{cur_row - end_row});
+        }
+        try out.writeAll("\r");
+        if (cur_col > 0) {
+            try out.print("\x1b[{d}C", .{cur_col});
+        }
+        prev_cursor_row.* = cur_row;
+        try out.flush();
+        return;
+    }
+
+    // Viewport-safe compact preview for tall multi-line pastes (> max_vis_rows visual rows):
+    // show first line + dim paste summary + last 3 lines (so typing/backspacing at the end stays live!).
+    const total_lines = std.mem.count(u8, content, "\n") + 1;
+    const first_nl = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
+    var first_line = content[0..first_nl];
+    const max_first_bytes = @min(first_line.len, @max(term_cols -| (prompt_w + 4), 16));
+    var f_end: usize = 0;
+    while (f_end < max_first_bytes) {
+        const nxt = utf8NextBoundary(first_line, f_end);
+        if (nxt > max_first_bytes) break;
+        f_end = nxt;
+    }
+    first_line = first_line[0..f_end];
+
+    // Find start of last 3 lines (capped to ~3*term_cols bytes so tail never overflows viewport)
+    var tail_start: usize = content.len;
+    var tail_nl: usize = 0;
+    while (tail_start > 0) {
+        if (content[tail_start - 1] == '\n') {
+            tail_nl += 1;
+            if (tail_nl >= 3) break;
+        }
+        tail_start -= 1;
+    }
+    const max_tail_bytes = @max(term_cols * 2, 120);
+    if (content.len - tail_start > max_tail_bytes) {
+        var cut = content.len - max_tail_bytes;
+        while (cut < content.len and (content[cut] & 0xC0) == 0x80) : (cut += 1) {}
+        tail_start = cut;
+    }
+    const tail_slice = content[tail_start..];
+
+    var hdr_buf: [160]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "\n\x1b[38;5;242m  ... [{d} lines, {d} bytes pasted — Enter to send, Ctrl-C to clear] ...\x1b[0m\n",
+        .{ total_lines, content.len },
+    ) catch "\n  ... [pasted] ...\n";
+
+    try out.writeAll(prompt);
+    try out.writeAll(first_line);
+    if (f_end < first_nl) try out.writeAll("...");
+    try out.writeAll(hdr);
+    try out.writeAll(tail_slice);
+
+    // Compute exact rendered visual end row + cursor row inside tail_slice
+    const p1 = calcVisualPos(prompt_w, first_line, term_cols);
+    var prefix_rows = p1.row + 2; // 2 newlines inside `hdr`
+    _ = &prefix_rows;
+    const tail_end = calcVisualPos(0, tail_slice, term_cols);
+    const total_vis_end_row = prefix_rows + tail_end.row;
+
+    const vis_cur_off = if (cursor >= tail_start) cursor - tail_start else tail_slice.len;
+    const tail_cur = calcVisualPos(0, tail_slice[0..@min(vis_cur_off, tail_slice.len)], term_cols);
+    const cur_row = prefix_rows + (if (tail_cur.deferred_wrap and vis_cur_off < tail_slice.len) tail_cur.row + 1 else tail_cur.row);
+    const cur_col = if (tail_cur.deferred_wrap and vis_cur_off < tail_slice.len) 0 else if (tail_cur.deferred_wrap) term_cols - 1 else tail_cur.col;
+
+    if (total_vis_end_row > cur_row) {
+        try out.print("\x1b[{d}A", .{total_vis_end_row - cur_row});
+    } else if (cur_row > total_vis_end_row) {
+        try out.print("\x1b[{d}B", .{cur_row - total_vis_end_row});
     }
     try out.writeAll("\r");
     if (cur_col > 0) {
@@ -1645,6 +1784,15 @@ fn readLineInteractive(
     };
     defer std.posix.tcsetattr(0, .FLUSH, orig) catch {};
 
+    // Enable XTerm Bracketed Paste Mode so multi-line clipboard pastes arrive wrapped in
+    // ESC[200~ ... ESC[201~ and keep all embedded newlines inside a single prompt!
+    try out.writeAll("\x1b[?2004h");
+    try out.flush();
+    defer {
+        out.writeAll("\x1b[?2004l") catch {};
+        out.flush() catch {};
+    }
+
     line_buf.clearRetainingCapacity();
     var cursor: usize = 0;
     var prev_cursor_row: usize = 0;
@@ -1658,13 +1806,26 @@ fn readLineInteractive(
         };
 
         switch (b) {
-            '\r', '\n' => {
+            '\r' => {
+                // Trailing backslash `\` + Enter inserts a literal newline (universal multi-line continuation)
+                if (cursor > 0 and line_buf.items[cursor - 1] == '\\') {
+                    line_buf.items[cursor - 1] = '\n';
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    continue;
+                }
                 // Move cursor to end of wrapped input before emitting newline
                 cursor = line_buf.items.len;
                 try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 try out.writeAll("\n");
                 try out.flush();
                 return false;
+            },
+            '\n' => {
+                // In raw mode with ICRNL=false, Enter sends `\r` (0x0D) while Ctrl-J sends `\n` (0x0A):
+                // insert a literal newline into the multi-line prompt buffer!
+                try line_buf.insert(allocator, cursor, '\n');
+                cursor += 1;
+                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
             },
             0x01 => { // Ctrl-A: move to start of line
                 if (cursor > 0) {
@@ -1740,84 +1901,160 @@ fn readLineInteractive(
                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 }
             },
-            0x1B => { // ANSI Escape sequences: arrows, Home/End, Delete, Option+Left/Right
+            0x1B => { // ANSI Escape sequences: Bracketed Paste, Shift/Option+Enter, arrows, Home/End, Delete
                 const b1 = stdin.takeByte() catch continue;
                 if (b1 == '[') {
-                    const b2 = stdin.takeByte() catch continue;
-                    switch (b2) {
-                        'A' => { // Up arrow (history)
-                            if (cmd_history.len > 0) {
-                                if (hist_idx > 0) hist_idx -= 1;
-                                line_buf.clearRetainingCapacity();
-                                try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
-                                cursor = line_buf.items.len;
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    // Collect CSI parameters (digits / ';') until final byte in 0x40..0x7E
+                    var param_buf: [24]u8 = undefined;
+                    var param_len: usize = 0;
+                    var final_b: u8 = 0;
+                    while (true) {
+                        const nb = stdin.takeByte() catch break;
+                        if (nb >= 0x40 and nb <= 0x7E) {
+                            final_b = nb;
+                            break;
+                        }
+                        if (param_len < param_buf.len) {
+                            param_buf[param_len] = nb;
+                            param_len += 1;
+                        }
+                    }
+                    const params = param_buf[0..param_len];
+
+                    if (final_b == '~' and std.mem.eql(u8, params, "200")) {
+                        // Bracketed Paste start (`ESC [ 200 ~`): bulk-read until `ESC [ 201 ~`
+                        var paste_buf: std.ArrayList(u8) = .empty;
+                        defer paste_buf.deinit(allocator);
+                        var prev_cr = false;
+                        const end_seq = "\x1b[201~";
+                        var match_len: usize = 0;
+                        while (true) {
+                            const pb = stdin.takeByte() catch break;
+                            if (pb == end_seq[match_len]) {
+                                match_len += 1;
+                                if (match_len == end_seq.len) break;
+                                continue;
                             }
-                        },
-                        'B' => { // Down arrow (history)
-                            line_buf.clearRetainingCapacity();
-                            if (hist_idx + 1 < cmd_history.len) {
-                                hist_idx += 1;
-                                try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
+                            // Flush any partial prefix of end_seq that didn't complete
+                            if (match_len > 0) {
+                                for (end_seq[0..match_len]) |eb| {
+                                    if (eb >= 0x20) try paste_buf.append(allocator, eb);
+                                }
+                                match_len = 0;
+                                if (pb == end_seq[0]) {
+                                    match_len = 1;
+                                    continue;
+                                }
+                            }
+                            if (pb == '\r') {
+                                try paste_buf.append(allocator, '\n');
+                                prev_cr = true;
+                            } else if (pb == '\n') {
+                                if (!prev_cr) try paste_buf.append(allocator, '\n');
+                                prev_cr = false;
+                            } else if (pb == '\t') {
+                                prev_cr = false;
+                                try paste_buf.appendSlice(allocator, "    ");
+                            } else if (pb >= 0x20) {
+                                prev_cr = false;
+                                try paste_buf.append(allocator, pb);
                             } else {
-                                hist_idx = cmd_history.len;
+                                prev_cr = false;
                             }
-                            cursor = line_buf.items.len;
+                        }
+                        if (paste_buf.items.len > 0) {
+                            try line_buf.insertSlice(allocator, cursor, paste_buf.items);
+                            cursor += paste_buf.items.len;
                             try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                        },
-                        'C' => { // Right arrow
-                            if (cursor < line_buf.items.len) {
-                                cursor = utf8NextBoundary(line_buf.items, cursor);
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        'D' => { // Left arrow
-                            if (cursor > 0) {
-                                cursor = utf8PrevBoundary(line_buf.items, cursor);
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        'H' => { // Home
-                            if (cursor > 0) {
-                                cursor = 0;
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        'F' => { // End
-                            if (cursor < line_buf.items.len) {
-                                cursor = line_buf.items.len;
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        '3' => { // Forward Delete: ESC [ 3 ~
-                            const b3 = stdin.takeByte() catch continue;
-                            if (b3 == '~' and cursor < line_buf.items.len) {
-                                const next = utf8NextBoundary(line_buf.items, cursor);
-                                line_buf.replaceRangeAssumeCapacity(cursor, next - cursor, &.{});
-                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        '1' => { // Modified arrows e.g. ESC [ 1 ; 3 D (Option+Left) / C (Option+Right)
-                            const b3 = stdin.takeByte() catch continue;
-                            if (b3 == ';') {
-                                _ = stdin.takeByte() catch continue;
-                                const b5 = stdin.takeByte() catch continue;
-                                if (b5 == 'D' and cursor > 0) {
-                                    while (cursor > 0 and line_buf.items[cursor - 1] == ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
-                                    while (cursor > 0 and line_buf.items[cursor - 1] != ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
-                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                                } else if (b5 == 'C' and cursor < line_buf.items.len) {
-                                    while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
-                                    while (cursor < line_buf.items.len and line_buf.items[cursor] == ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                        }
+                    } else if ((final_b == 'u' and (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3") or std.mem.eql(u8, params, "13;5"))) or
+                        (final_b == '~' and std.mem.eql(u8, params, "27;2;13")))
+                    {
+                        // Shift+Enter / Option+Enter / Ctrl+Enter (Kitty / CSI-u / xterm modifyOtherKeys) -> newline
+                        try line_buf.insert(allocator, cursor, '\n');
+                        cursor += 1;
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    } else if (params.len == 0) {
+                        switch (final_b) {
+                            'A' => { // Up arrow (history)
+                                if (cmd_history.len > 0) {
+                                    if (hist_idx > 0) hist_idx -= 1;
+                                    line_buf.clearRetainingCapacity();
+                                    try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
+                                    cursor = line_buf.items.len;
                                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                                 }
-                            } else if (b3 == '~' and cursor > 0) {
-                                cursor = 0;
+                            },
+                            'B' => { // Down arrow (history)
+                                line_buf.clearRetainingCapacity();
+                                if (hist_idx + 1 < cmd_history.len) {
+                                    hist_idx += 1;
+                                    try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
+                                } else {
+                                    hist_idx = cmd_history.len;
+                                }
+                                cursor = line_buf.items.len;
                                 try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                            }
-                        },
-                        else => {},
+                            },
+                            'C' => { // Right arrow
+                                if (cursor < line_buf.items.len) {
+                                    cursor = utf8NextBoundary(line_buf.items, cursor);
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                }
+                            },
+                            'D' => { // Left arrow
+                                if (cursor > 0) {
+                                    cursor = utf8PrevBoundary(line_buf.items, cursor);
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                }
+                            },
+                            'H' => { // Home
+                                if (cursor > 0) {
+                                    cursor = 0;
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                }
+                            },
+                            'F' => { // End
+                                if (cursor < line_buf.items.len) {
+                                    cursor = line_buf.items.len;
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                }
+                            },
+                            else => {},
+                        }
+                    } else if (final_b == '~' and std.mem.eql(u8, params, "3")) {
+                        // Forward Delete: ESC [ 3 ~
+                        if (cursor < line_buf.items.len) {
+                            const next = utf8NextBoundary(line_buf.items, cursor);
+                            line_buf.replaceRangeAssumeCapacity(cursor, next - cursor, &.{});
+                            try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        }
+                    } else if (final_b == '~' and std.mem.eql(u8, params, "1")) {
+                        if (cursor > 0) {
+                            cursor = 0;
+                            try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        }
+                    } else if (final_b == '~' and std.mem.eql(u8, params, "4")) {
+                        if (cursor < line_buf.items.len) {
+                            cursor = line_buf.items.len;
+                            try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        }
+                    } else if (std.mem.startsWith(u8, params, "1;") and final_b == 'D' and cursor > 0) {
+                        // Modified Left (Option/Ctrl+Left): word jump left
+                        while (cursor > 0 and (line_buf.items[cursor - 1] == ' ' or line_buf.items[cursor - 1] == '\n')) cursor = utf8PrevBoundary(line_buf.items, cursor);
+                        while (cursor > 0 and line_buf.items[cursor - 1] != ' ' and line_buf.items[cursor - 1] != '\n') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    } else if (std.mem.startsWith(u8, params, "1;") and final_b == 'C' and cursor < line_buf.items.len) {
+                        // Modified Right (Option/Ctrl+Right): word jump right
+                        while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ' and line_buf.items[cursor] != '\n') cursor = utf8NextBoundary(line_buf.items, cursor);
+                        while (cursor < line_buf.items.len and (line_buf.items[cursor] == ' ' or line_buf.items[cursor] == '\n')) cursor = utf8NextBoundary(line_buf.items, cursor);
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                     }
+                } else if (b1 == '\r' or b1 == '\n') {
+                    // Option+Enter (macOS Terminal / iTerm2 Meta-Enter): insert literal newline
+                    try line_buf.insert(allocator, cursor, '\n');
+                    cursor += 1;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 } else if (b1 == 'O') {
                     const b2 = stdin.takeByte() catch continue;
                     if (b2 == 'H' and cursor > 0) {
@@ -1828,12 +2065,12 @@ fn readLineInteractive(
                         try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                     }
                 } else if (b1 == 'b' and cursor > 0) { // macOS Option+Left sends ESC b
-                    while (cursor > 0 and line_buf.items[cursor - 1] == ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
-                    while (cursor > 0 and line_buf.items[cursor - 1] != ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                    while (cursor > 0 and (line_buf.items[cursor - 1] == ' ' or line_buf.items[cursor - 1] == '\n')) cursor = utf8PrevBoundary(line_buf.items, cursor);
+                    while (cursor > 0 and line_buf.items[cursor - 1] != ' ' and line_buf.items[cursor - 1] != '\n') cursor = utf8PrevBoundary(line_buf.items, cursor);
                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 } else if (b1 == 'f' and cursor < line_buf.items.len) { // macOS Option+Right sends ESC f
-                    while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
-                    while (cursor < line_buf.items.len and line_buf.items[cursor] == ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                    while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ' and line_buf.items[cursor] != '\n') cursor = utf8NextBoundary(line_buf.items, cursor);
+                    while (cursor < line_buf.items.len and (line_buf.items[cursor] == ' ' or line_buf.items[cursor] == '\n')) cursor = utf8NextBoundary(line_buf.items, cursor);
                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 }
             },
@@ -1936,7 +2173,7 @@ pub fn runRepl(
         \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
         \\{s}Workspace:{s} {s}
         \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit (Ctrl-C: interrupt, Ctrl-D: quit){s}
+        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit (Paste: multi-line, Shift/Opt+Enter or Ctrl-J: newline, Ctrl-C: interrupt, Ctrl-D: quit){s}
         \\
     , .{
         th.cyan_b, th.reset, th.dim,
@@ -3730,4 +3967,23 @@ test "compactHistoryStage shrinks old tool outputs and drops oldest turns" {
     _ = try compactHistoryStage(allocator, &hist, true);
     try std.testing.expect(hist.items.len < before_len);
     try std.testing.expectEqualStrings("sys", hist.items[0].content);
+}
+
+test "calcVisualPos tracks explicit newlines, CJK widths, and deferred wrap accurately" {
+    // Prompt "Agent> " (width 7) + 3 explicit lines on 80-col terminal
+    const p1 = calcVisualPos(7, "line1\n你好\nend", 80);
+    try std.testing.expectEqual(@as(usize, 2), p1.row);
+    try std.testing.expectEqual(@as(usize, 3), p1.col);
+    try std.testing.expect(!p1.deferred_wrap);
+
+    // Exact fill of 10-col row sets deferred_wrap on row 0, and following '\n' moves only 1 row to row 1 col 0
+    const p2 = calcVisualPos(2, "12345678", 10);
+    try std.testing.expectEqual(@as(usize, 0), p2.row);
+    try std.testing.expectEqual(@as(usize, 10), p2.col);
+    try std.testing.expect(p2.deferred_wrap);
+
+    const p3 = calcVisualPos(2, "12345678\nab", 10);
+    try std.testing.expectEqual(@as(usize, 1), p3.row);
+    try std.testing.expectEqual(@as(usize, 2), p3.col);
+    try std.testing.expect(!p3.deferred_wrap);
 }

@@ -65,7 +65,7 @@ const HostProfile = struct {
             .total_cores = @max(1, total_cores),
             .default_ctx = if (mem_gib <= 18) 8192 else if (mem_gib < 36) 16384 else 65536,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
-            .default_max_tokens_serve = if (mem_gib <= 18) 3072 else 4096,
+            .default_max_tokens_serve = if (mem_gib <= 18) 4096 else 8192,
             // Off by default: on 4-bit UD-IQ4_XS, ungrouped forwardBatch(M=3) takes 3.6x single-token decode (18 vs 37.5 tok/s).
             // Users can still opt in with `--spec` on IQ2 when desired.
             .default_use_spec = false,
@@ -824,17 +824,19 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        // Apply clean anti-repetition sampling defaults in interactive REPL/Agent for ALL models (IQ2 & IQ4!)
-        // so 4-bit Macs don't fall into greedy temp=0.0 SVG/CSS repetition loops (unless user explicitly asks for `--temp 0` or `--spec`).
-        const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
-            std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
-        if (!is_serve and !use_spec) {
+        // Apply clean anti-repetition sampling defaults for ALL models (IQ2 & IQ4, both REPL and HTTP serve)
+        // unless user explicitly passes `--temp` / `--spec` (HTTP clients can still override per request).
+        if (!use_spec) {
             if (!min_p_explicit) min_p = 0.05;
             if (!repeat_explicit) repeat_penalty = 1.05;
             if (!temp_explicit) temp = 0.4;
-        } else if (is_iq2_model) {
-            if (!min_p_explicit) min_p = 0.05;
-            if (!repeat_explicit) repeat_penalty = 1.05;
+        } else {
+            const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
+                std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
+            if (is_iq2_model) {
+                if (!min_p_explicit) min_p = 0.05;
+                if (!repeat_explicit) repeat_penalty = 1.05;
+            }
         }
         if (deep_mode) {
             no_think = false;
@@ -935,6 +937,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (is_serve) {
             session.enable_snapshots = true;
+            session.model_fp = model_fp;
             try airmind.server.runServe(gpa, io, &session, host, port, params, no_think, model_name);
         } else {
             try airmind.server.runRepl(gpa, io, &session, out, params, no_think, system_prompt, agent_mode, yolo_mode, model_fp);

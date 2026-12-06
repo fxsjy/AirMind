@@ -462,6 +462,8 @@ pub const Session = struct {
     /// Saved background state snapshot (protects Main Agent's multi-thousand-token KV/GDN cache
     /// when `fx` safety reviewer or title helper interleaves a different prompt in `serve` mode!).
     enable_snapshots: bool = false,
+    /// Model weight fingerprint for automatic disk-persisted HTTP system+tools prefix caching.
+    model_fp: u64 = 0,
     saved_tokens: std.ArrayList(u32) = .empty,
     saved_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
     /// Pre-decode checkpoint saved right after any large (>=256 tok) prefill so even a 1-byte
@@ -537,6 +539,73 @@ pub const Session = struct {
 
     /// Runs a 1-token warmup forward pass and resets state so macOS Metal wires the
     /// weight pages into the GPU IOMMU table once at boot (making Request #1 instant!).
+    /// Extract the byte length of ALL leading static `system`+`<tools>` blocks in a ChatML prompt
+    /// (stopping cleanly before `<fx-turn-context>` or the first `<|im_start|>user\n`).
+    pub fn findStaticSystemPrefixEnd(prompt_str: []const u8) ?usize {
+        if (!std.mem.startsWith(u8, prompt_str, "<|im_start|>system\n")) return null;
+        const user_pos = std.mem.indexOf(u8, prompt_str, "<|im_start|>user\n") orelse return null;
+        const sys_region = prompt_str[0..user_pos];
+        // Stop cleanly right before dynamic per-session context blocks (e.g. `fx` `<fx-turn-context>`) so the static
+        // ~4,400-token system+tools block hits 100% across restarts, working directories, and dates!
+        if (std.mem.indexOf(u8, sys_region, "<fx-turn-context>")) |dyn_pos| {
+            return dyn_pos;
+        }
+        return user_pos;
+    }
+
+    /// Ensure a static system+tools prefix is loaded into GPU KV/GDN cache (restoring from disk in ~60 ms if cached,
+    /// or prefilling + persisting to `/tmp/airmind_serve_<hash>.zqs` on the very first miss).
+    /// Returns true if the prefix was restored from disk.
+    pub fn ensureServePrefixCached(self: *Session, io: Io, prompt_str: []const u8) !bool {
+        if (builtin.os.tag != .macos or !self.use_gpu or self.model_fp == 0) return false;
+        const cut = findStaticSystemPrefixEnd(prompt_str) orelse return false;
+        if (cut < 1024) return false; // only worth disk-caching substantial system+tool prompts (~500+ tok)
+
+        const prefix_ids = try self.tok.encode(self.allocator, prompt_str[0..cut]);
+        defer self.allocator.free(prefix_ids);
+        if (prefix_ids.len < 512 or prefix_ids.len + 16 >= self.max_ctx) return false;
+
+        // Already resident in active GPU KV/GDN cache? Zero work!
+        if (self.fed_tokens.items.len >= prefix_ids.len and
+            std.mem.eql(u32, self.fed_tokens.items[0..prefix_ids.len], prefix_ids))
+        {
+            return false;
+        }
+        // Already resident in our fast in-RAM saved_snap or prompt_snap? Let Session.generate restore it in ~2 ms!
+        if (self.saved_tokens.items.len >= prefix_ids.len and
+            std.mem.eql(u32, self.saved_tokens.items[0..prefix_ids.len], prefix_ids))
+        {
+            return false;
+        }
+        if (self.prompt_tokens_snap.items.len >= prefix_ids.len and
+            std.mem.eql(u32, self.prompt_tokens_snap.items[0..prefix_ids.len], prefix_ids))
+        {
+            return false;
+        }
+
+        // Cold start or new client session -> try disk snapshot (or prefill & save once for instant future launches!)
+        // First preserve any existing long active conversation in `saved_snap` before resetting for disk restore.
+        if (self.enable_snapshots and self.fed_tokens.items.len > self.saved_tokens.items.len and self.fed_tokens.items.len >= 512) {
+            if (self.gpu_eng.?.saveSnapshot(self.allocator)) |snap| {
+                if (self.saved_snap) |*old| old.deinit(self.allocator);
+                self.saved_snap = snap;
+                self.saved_tokens.clearRetainingCapacity();
+                try self.saved_tokens.appendSlice(self.allocator, self.fed_tokens.items);
+            } else |_| {}
+        }
+
+        self.reset();
+        const t0 = Io.Clock.awake.now(io);
+        const from_disk = try self.prefillPrefix(io, prefix_ids, self.model_fp, false);
+        const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+        if (from_disk) {
+            std.debug.print("[airmind-serve] Restored {d} static system+tool tokens from disk cache in {d:.0}ms!\n", .{ prefix_ids.len, dt_ms });
+        } else {
+            std.debug.print("[airmind-serve] Saved {d} static system+tool tokens to disk cache ({d:.1}s) for instant future cold starts.\n", .{ prefix_ids.len, dt_ms / 1000.0 });
+        }
+        return from_disk;
+    }
+
     /// Pre-fills a static prefix (e.g. Agent system prompt + tool schemas) into KV/GDN cache at startup
     /// so the user's very first message gets an instant cache hit!
     /// Uses an automatic disk snapshot cache under `/tmp/airmind_prefix_<fp>.zqs` (~85 MiB) so repeat
@@ -2674,6 +2743,12 @@ fn handleConnection(
             return;
         }
 
+        // Auto-restore (or persist once) static system+tools prefix cache so even the VERY FIRST `hello`
+        // after restarting `airmind serve` or opening a new `fx` session responds in ~1s!
+        if (is_chat) {
+            _ = session.ensureServePrefixCached(io, prompt_str) catch {};
+        }
+
         const created: i64 = 1765000000 + @as(i64, @intCast(req_id));
         const cid = try std.fmt.allocPrint(allocator, "{s}-{d}", .{ if (is_chat) "chatcmpl-airmind" else "cmpl-airmind", req_id });
         defer allocator.free(cid);
@@ -2773,7 +2848,7 @@ fn handleConnection(
 
             const st = try session.generate(io, prompt_ids, params, sse_ctx, SseCtx.onChunk);
 
-            var finish_reason = st.finish_reason;
+            var finish_reason = if (std.mem.eql(u8, st.finish_reason, "repeat_loop")) "length" else st.finish_reason;
             var n_tool_calls: usize = 0;
 
             if (is_chat and has_tools) {
@@ -2967,6 +3042,11 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     try std.testing.expect(!pres.truncated_tool_call);
     try std.testing.expectEqual(@as(usize, 0), pres.tool_calls.len);
     try std.testing.expectEqualStrings(prose, pres.visible_text);
+
+    // Static system+tools prefix extraction covers multi-block system+tools and stops before `<fx-turn-context>`
+    const fx_prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n<fx-turn-context>\ncwd: /tmp\n</fx-turn-context><|im_end|>\n<|im_start|>user\nhello<|im_end|>\n";
+    const cut = Session.findStaticSystemPrefixEnd(fx_prompt).?;
+    try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n", fx_prompt[0..cut]);
 
     // Degenerate repeat loop detection (4x consecutive 5-token pattern)
     const loop_toks = [_]u32{ 1, 2, 3, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50 };

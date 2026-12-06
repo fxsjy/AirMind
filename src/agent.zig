@@ -109,7 +109,7 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
             "- When asked for a trend/chart/plot (e.g. 14-day BTC price trend), fetch real daily data via web_fetch (e.g. https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=14 for crypto) and call plot_chart (you may pass raw Unix ms timestamps as labels; plot_chart converts them to dates and prints the chart directly — do NOT redraw the ASCII chart in your reply, just summarize key takeaways).\n" ++
             "- When asked to create an animation, visualization, game, or web demo, act immediately without asking clarifying questions: write a complete, self-contained, concise single-file HTML5 (SVG/Canvas + CSS/JS, ~80-120 lines, zero external dependencies) via write_file right away and tell the user the file path (or open it).\n" ++
             "- Prefer list_files/read_file/grep_files over run_shell for reading files; prefer Python stdlib urllib.request over third-party requests.\n" ++
-            "- Be frugal with tool calls: for summaries or simple questions, inspect 1-3 items and answer promptly.\n" ++
+            "- Be frugal with tool calls: for repository or architecture summaries, run list_files + read README.md and at most 2-3 core entry files, then synthesize your answer promptly — do NOT read every file in src/ sequentially.\n" ++
             "- Only report numbers/facts that actually appeared in tool output; never fabricate values.\n" ++
             "- Reply in the same language as the user, concisely and practically.",
     );

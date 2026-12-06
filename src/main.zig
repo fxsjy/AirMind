@@ -66,7 +66,9 @@ const HostProfile = struct {
             .default_ctx = if (mem_gib <= 18) 8192 else if (mem_gib < 36) 16384 else 65536,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib <= 18) 3072 else 4096,
-            .default_use_spec = (mem_gib > 18),
+            // Off by default: on 4-bit UD-IQ4_XS, ungrouped forwardBatch(M=3) takes 3.6x single-token decode (18 vs 37.5 tok/s).
+            // Users can still opt in with `--spec` on IQ2 when desired.
+            .default_use_spec = false,
         };
         prof.chip_len = readSysctlStr("machdep.cpu.brand_string", &prof.chip_buf);
         prof.os_len = readSysctlStr("kern.osproductversion", &prof.os_buf);

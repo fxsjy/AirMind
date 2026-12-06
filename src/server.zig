@@ -906,7 +906,10 @@ pub const Session = struct {
                 const max_d: usize = @min(@as(usize, metal.MAX_BATCH - 1), max_gen - gen_count);
                 var n_draft: usize = 0;
                 var used_ngram = false;
-                const can_zero_ram_ngram = (!has_loop and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
+                // Zero-RAM N-gram Speculative Decoding: auto-enabled on fast IQ2-sized resident models (<14 GiB)
+                // where forwardBatch(M=3..4) beats M=1; on 19 GiB 4-bit models, require explicit `--spec` to avoid batch regression!
+                const is_iq2_resident = (eng.exp_cache == null) and (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024);
+                const can_zero_ram_ngram = (!has_loop and (is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 if (can_zero_ram_ngram) {
                     const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
                     if (n_ng >= 2) {
@@ -1864,6 +1867,7 @@ pub fn runRepl(
         const max_tool_steps: usize = if (agent_mode) 12 else 1;
         var step_idx: usize = 0;
         var total_tool_calls: usize = 0;
+        var readonly_calls: usize = 0;
         var retry_used: usize = 0;
         var boost_repeat_penalty = false;
 
@@ -2098,8 +2102,9 @@ pub fn runRepl(
             if (streamed_len > 0) try out.writeAll("\n");
 
             // Execute each tool call and append `role: "tool"` result
-            for (parsed_reply.tool_calls) |tc| {
+            for (parsed_reply.tool_calls, 0..) |tc, tc_i| {
                 total_tool_calls += 1;
+                if (!agent.isMutatingTool(tc.name)) readonly_calls += 1;
                 const preview = try agent.formatToolPreview(allocator, tc.name, tc.arguments_json);
                 defer allocator.free(preview);
 
@@ -2148,9 +2153,15 @@ pub fn runRepl(
                         try out.writeAll("\n");
                     }
                     try out.flush();
+                    // Prevent runaway 10+ file read loops on open-ended "summarize repo" prompts
+                    const is_last_tc = (tc_i + 1 == parsed_reply.tool_calls.len);
+                    const tool_content = if (is_last_tc and readonly_calls >= 5 and !agent.isMutatingTool(tc.name))
+                        try std.fmt.allocPrint(allocator, "{s}\n\n[Note: You have already read {d} items in this turn. Synthesize your answer directly now without calling read_file again unless strictly necessary.]", .{ res.output, readonly_calls })
+                    else
+                        try allocator.dupe(u8, res.output);
                     try history.append(allocator, .{
                         .role = "tool",
-                        .content = try allocator.dupe(u8, res.output),
+                        .content = tool_content,
                     });
                 }
             }

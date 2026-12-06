@@ -80,6 +80,7 @@ const GdnRecParams = extern struct { S: u32, H_k: u32, H_v: u32, key_dim: u32, e
 const QsaPrepParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, rope_dim: u32, pos: u32, max_ctx: u32, eps: f32 };
 const QsaAttnParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32 };
 const QsaSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32 };
+const QsaFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, base_pos: u32, M: u32 };
 
 /// Q8_0 packed KV cache bytes per token per QSA layer:
 /// Each head stores [half scales[head_dim/32]] (16 B) + [int8 qs[head_dim]] (256 B) = 272 B (16-byte aligned).
@@ -371,6 +372,7 @@ pub const MetalEngine = struct {
     // Non-overlapping zero-copy Shard 0 regions (skips unused blk.40 MTP & CPU-resident token_embd!)
     regions: [8]?GpuRegion,
     n_regions: usize,
+    total_gpu_bytes: usize,
 
     // CPU-resident lazy mmap tables (only 1 row / 16 rows read per token!)
     tok_embd_cpu: qwen4.WeightView,
@@ -499,6 +501,7 @@ pub const MetalEngine = struct {
     p_f32_to_f16: *c.MtlPipe,
     p_qsa_qk_norm_rope_kv_b: *c.MtlPipe,
     p_qsa_attn_gate_b: *c.MtlPipe,
+    p_qsa_attn_flash: *c.MtlPipe,
     p_moe_top8_b: *c.MtlPipe,
     p_argmax_b_s1: *c.MtlPipe,
     p_argmax_b_s2: *c.MtlPipe,
@@ -880,6 +883,7 @@ pub const MetalEngine = struct {
             .tok_history = try allocator.alloc(u32, max_ctx),
             .regions = regions,
             .n_regions = n_regions,
+            .total_gpu_bytes = total_gpu_bytes,
             .tok_embd_cpu = tok_embd_cpu,
             .ple_tok_embd = ple_tok_embd,
             .ple_tok_embd_scale = ple_scale,
@@ -1001,6 +1005,7 @@ pub const MetalEngine = struct {
             .p_f32_to_f16 = try makePipe(ctx, "k_f32_to_f16"),
             .p_qsa_qk_norm_rope_kv_b = try makePipe(ctx, "k_qsa_qk_norm_rope_kv_batch"),
             .p_qsa_attn_gate_b = try makePipe(ctx, "k_qsa_attn_gate_batch"),
+            .p_qsa_attn_flash = try makePipe(ctx, "k_qsa_attn_gate_flash"),
             .p_moe_top8_b = try makePipe(ctx, "k_moe_top8_batch"),
             .p_argmax_b_s1 = try makePipe(ctx, "k_argmax_batch_s1"),
             .p_argmax_b_s2 = try makePipe(ctx, "k_argmax_batch_s2"),
@@ -1566,6 +1571,7 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_f32_to_f16);
         c.mtl_pipe_free(self.p_qsa_qk_norm_rope_kv_b);
         c.mtl_pipe_free(self.p_qsa_attn_gate_b);
+        c.mtl_pipe_free(self.p_qsa_attn_flash);
         c.mtl_pipe_free(self.p_moe_top8_b);
         c.mtl_pipe_free(self.p_argmax_b_s1);
         c.mtl_pipe_free(self.p_argmax_b_s2);
@@ -1779,10 +1785,10 @@ pub const MetalEngine = struct {
                 }
                 {
                     const e = c.mtl_enc_begin(self.ctx);
-                    const qap = QsaAttnParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .seq_len = 1 };
+                    const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = 0, .M = M_u };
                     const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_out };
                     const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-                    c.mtl_enc_run(e, self.p_qsa_attn_gate_b, &abufs, &aoffs, 5, &qap, @sizeOf(QsaAttnParams), @intCast(cfg.n_head), M_u, 1, 32, 1, 1);
+                    c.mtl_enc_run(e, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
                     pb.qsa_attn_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
                 }
             }
@@ -1815,7 +1821,7 @@ pub const MetalEngine = struct {
                 const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
                 const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_cur, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
                 const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 63) / 64, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(e, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, @intCast(cfg.n_expert), 1, 128, 1, 1);
                 pb.moe_gate_up_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
             }
             {
@@ -3097,10 +3103,10 @@ pub const MetalEngine = struct {
             const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
             c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
-            const qap = QsaAttnParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .seq_len = @intCast(base_pos + 1) };
+            const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos), .M = M_u };
             const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_qsa_out };
             const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_attn_gate_b, &abufs, &aoffs, 5, &qap, @sizeOf(QsaAttnParams), @intCast(cfg.n_head), M_u, 1, 32, 1, 1);
+            c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
 
             self.encodeSgmGemm(enc, lg.qsa_wo, self.buf_qsa_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
         }
@@ -3147,7 +3153,7 @@ pub const MetalEngine = struct {
                 const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
                 const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_cur, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
                 const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 63) / 64, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, @intCast(cfg.n_expert), 1, 128, 1, 1);
             }
 
             {
@@ -3564,15 +3570,16 @@ pub const MetalEngine = struct {
                 const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
                 c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
-                const qap = QsaAttnParams{
+                const qfp = QsaFlashParams{
                     .n_head = @intCast(cfg.n_head),
                     .n_head_kv = @intCast(cfg.n_head_kv),
                     .head_dim = @intCast(cfg.head_dim),
-                    .seq_len = @intCast(base_pos + 1),
+                    .base_pos = @intCast(base_pos),
+                    .M = M_u,
                 };
                 const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_out };
                 const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-                c.mtl_enc_run(enc, self.p_qsa_attn_gate_b, &abufs, &aoffs, 5, &qap, @sizeOf(QsaAttnParams), @intCast(cfg.n_head), M_u, 1, 32, 1, 1);
+                c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
 
                 self.encodeMatMulHcCombineBatch(enc, lg.qsa_wo, self.buf_qsa_out, 0, M_u);
             }

@@ -1,6 +1,40 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+/// Tokyo Night / Catppuccin-inspired 256-color ANSI palette (works on macOS Terminal.app, iTerm2,
+/// Ghostty, Warp, WezTerm, VS Code). Automatically degrades to empty strings when piped or `NO_COLOR` is set.
+pub const Theme = struct {
+    reset: []const u8 = "",
+    dim: []const u8 = "",
+    cyan: []const u8 = "",
+    cyan_b: []const u8 = "",
+    purple_b: []const u8 = "",
+    gold_b: []const u8 = "",
+    green_b: []const u8 = "",
+    red_b: []const u8 = "",
+    teal: []const u8 = "",
+    blue: []const u8 = "",
+
+    pub fn detect(fd: c_int) Theme {
+        if (builtin.os.tag == .windows) return .{};
+        if (std.c.isatty(fd) == 0) return .{};
+        if (std.c.getenv("NO_COLOR") != null) return .{};
+        return .{
+            .reset = "\x1b[0m",
+            .dim = "\x1b[38;5;244m",
+            .cyan = "\x1b[38;5;81m",
+            .cyan_b = "\x1b[1;38;5;81m",
+            .purple_b = "\x1b[1;38;5;183m",
+            .gold_b = "\x1b[1;38;5;222m",
+            .green_b = "\x1b[1;38;5;114m",
+            .red_b = "\x1b[1;38;5;210m",
+            .teal = "\x1b[38;5;79m",
+            .blue = "\x1b[38;5;111m",
+        };
+    }
+};
 
 extern "c" fn getcwd(buf: [*]u8, size: usize) ?[*:0]u8;
 extern "c" fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
@@ -826,34 +860,45 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var buf: [256]u8 = undefined;
+    const th = Theme.detect(1);
 
     // Header + Sparkline
+    try out.appendSlice(allocator, th.cyan_b);
     try out.appendSlice(allocator, title);
     if (unit.len > 0) {
         try out.appendSlice(allocator, " (");
         try out.appendSlice(allocator, unit);
         try out.append(allocator, ')');
     }
-    try out.appendSlice(allocator, "\nSparkline: ");
+    try out.appendSlice(allocator, th.reset);
+    try out.appendSlice(allocator, "\n");
+    try out.appendSlice(allocator, th.dim);
+    try out.appendSlice(allocator, "Sparkline: ");
+    try out.appendSlice(allocator, th.gold_b);
     const sparks = [_][]const u8{ "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
     for (vals) |v| {
         const norm = (v - min_v) / span;
         const idx: usize = @min(@as(usize, 7), @as(usize, @intFromFloat(@max(0.0, norm) * 7.0 + 0.5)));
         try out.appendSlice(allocator, sparks[idx]);
     }
+    try out.appendSlice(allocator, th.reset);
     try out.append(allocator, '\n');
 
-    // Horizontal Unicode bar chart
+    // Horizontal Unicode bar chart with value-graded Tokyo Night colors
     const bar_max: usize = 32;
     for (0..n) |i| {
         const lbl = fmt_labels[i][0..@min(fmt_labels[i].len, lbl_w)];
+        try out.appendSlice(allocator, th.dim);
         try out.appendSlice(allocator, lbl);
         for (lbl.len..lbl_w) |_| try out.append(allocator, ' ');
         try out.appendSlice(allocator, " | ");
 
-        const norm = (vals[i] - min_v) / span;
-        const bar_len: usize = 2 + @as(usize, @intFromFloat(@max(0.0, norm) * @as(f64, @floatFromInt(bar_max - 2)) + 0.5));
+        const norm = @max(0.0, (vals[i] - min_v) / span);
+        const bar_col = if (norm >= 0.72) th.teal else if (norm >= 0.45) th.blue else if (norm >= 0.22) th.gold_b else th.red_b;
+        try out.appendSlice(allocator, bar_col);
+        const bar_len: usize = 2 + @as(usize, @intFromFloat(norm * @as(f64, @floatFromInt(bar_max - 2)) + 0.5));
         for (0..bar_len) |_| try out.appendSlice(allocator, "█");
+        try out.appendSlice(allocator, th.reset);
         for (bar_len..bar_max) |_| try out.append(allocator, ' ');
 
         const num_s = try std.fmt.bufPrint(&buf, " {d:.2}\n", .{vals[i]});
@@ -861,19 +906,26 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
     }
 
     const sign = if (pct_chg >= 0.0) "+" else "";
-    const stat_s = try std.fmt.bufPrint(
+    const chg_col = if (pct_chg >= 0.0) th.green_b else th.red_b;
+    const stat_plain = try std.fmt.bufPrint(
         &buf,
         "Stats: min={d:.2} | max={d:.2} | avg={d:.2} | change={s}{d:.2}% ({d} points)\n",
         .{ min_v, max_v, avg_v, sign, pct_chg, n },
     );
-    try out.appendSlice(allocator, stat_s);
+    var cbuf: [320]u8 = undefined;
+    const stat_colored = try std.fmt.bufPrint(
+        &cbuf,
+        "{s}Stats: min={d:.2} | max={d:.2} | avg={d:.2} | {s}change={s}{d:.2}%{s} ({d} points){s}\n",
+        .{ th.dim, min_v, max_v, avg_v, chg_col, sign, pct_chg, th.dim, n, th.reset },
+    );
+    try out.appendSlice(allocator, stat_colored);
 
     const chart_display = try out.toOwnedSlice(allocator);
-    // Give the model concise stats so it writes crisp commentary without repeating all ASCII bars!
+    // Give the model concise plain stats so it writes crisp commentary without repeating all ASCII bars!
     const model_msg = try std.fmt.allocPrint(
         allocator,
         "Chart '{s}' ({s}..{s}) has already been rendered directly to the user's terminal.\n{s}Do NOT redraw the chart; provide a concise 2-3 bullet summary.",
-        .{ title, fmt_labels[0], fmt_labels[n - 1], stat_s },
+        .{ title, fmt_labels[0], fmt_labels[n - 1], stat_plain },
     );
 
     return .{

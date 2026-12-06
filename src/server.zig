@@ -1258,6 +1258,13 @@ pub fn utf8DisplayWidth(slice: []const u8) usize {
     var cols: usize = 0;
     var i: usize = 0;
     while (i < slice.len) {
+        // Skip ANSI CSI escape sequences (e.g. `\x1b[1;38;5;183m`) so colored prompts align cursor accurately!
+        if (slice[i] == 0x1B and i + 1 < slice.len and slice[i + 1] == '[') {
+            i += 2;
+            while (i < slice.len and !(slice[i] >= '@' and slice[i] <= '~')) : (i += 1) {}
+            if (i < slice.len) i += 1;
+            continue;
+        }
         const next = utf8NextBoundary(slice, i);
         const cp = std.unicode.utf8Decode(slice[i..next]) catch {
             cols += 1;
@@ -1634,28 +1641,38 @@ pub fn runRepl(
         const t_p0 = Io.Clock.awake.now(io);
         const from_disk = try session.prefillPrefix(io, pre_ids, model_fp, true);
         const pre_ms = @as(f64, @floatFromInt(t_p0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+        const th_err = agent.Theme.detect(2);
         if (from_disk) {
-            std.debug.print("[airmind-agent] Restored {d} cached system+tool tokens from disk in {d:.0}ms (instant!)\n", .{ pre_ids.len, pre_ms });
+            std.debug.print("{s}[airmind-agent]{s} {s}Restored {d} cached system+tool tokens from disk in {d:.0}ms (instant!){s}\n", .{
+                th_err.dim, th_err.reset, th_err.cyan_b, pre_ids.len, pre_ms, th_err.reset,
+            });
         } else {
-            std.debug.print("[airmind-agent] Ready! Pre-cached {d} system+tool tokens in {d:.1}s (saved for instant future launches)\n", .{ pre_ids.len, pre_ms / 1000.0 });
+            std.debug.print("{s}[airmind-agent]{s} {s}Ready! Pre-cached {d} system+tool tokens in {d:.1}s (saved for instant future launches){s}\n", .{
+                th_err.dim, th_err.reset, th_err.green_b, pre_ids.len, pre_ms / 1000.0, th_err.reset,
+            });
         }
     }
 
+    const th = agent.Theme.detect(1);
     var cwd_buf: [512]u8 = undefined;
     const cwd_str = agent.getCwdBuf(&cwd_buf);
     try out.print(
-        \\AirMind local coding agent REPL (backend={s}, ctx={d}, think={s}, agent={s}, yolo={s})
-        \\Workspace: {s}
-        \\Tools: list_files, read_file, grep_files, web_search, web_fetch, plot_chart (auto) | write_file, edit_file, run_shell (approve)
-        \\Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit
+        \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
+        \\{s}Workspace:{s} {s}
+        \\{s}Tools:{s} {s}list_files, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
+        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit{s}
         \\
     , .{
+        th.cyan_b, th.reset, th.dim,
         if (session.use_gpu) "metal" else "cpu",
         session.max_ctx,
         if (no_think) "off" else "on",
         if (agent_mode) "on" else "off",
         if (yolo_mode) "on" else "off",
-        cwd_str,
+        th.reset,
+        th.dim, th.reset, cwd_str,
+        th.dim, th.reset, th.blue, th.reset, th.dim, th.reset, th.gold_b, th.reset, th.dim, th.reset,
+        th.dim, th.reset,
     });
     try out.flush();
 
@@ -1672,10 +1689,15 @@ pub fn runRepl(
     }
     var last_stats: ?GenStats = null;
 
+    var prompt_buf: [64]u8 = undefined;
     while (true) {
         try out.writeAll("\n");
         try out.flush();
-        const prompt_label: []const u8 = if (agent_mode) "Agent> " else "You> ";
+        const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}", .{
+            th.purple_b,
+            if (agent_mode) "Agent> " else "You> ",
+            th.reset,
+        });
 
         if (try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items)) {
             try out.writeAll("\nBye.\n");
@@ -1924,8 +1946,8 @@ pub fn runRepl(
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
-                try out.print("\n[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]\n", .{
-                    st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, session.currentPos(), session.max_ctx,
+                try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]{s}\n", .{
+                    th.dim, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, session.currentPos(), session.max_ctx, th.reset,
                 });
                 try out.flush();
                 break;
@@ -1941,14 +1963,14 @@ pub fn runRepl(
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
-                try out.print("\n[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
-                    st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
+                try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
+                    th.dim, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
                 });
                 if (st.spec_accepted > 0) {
-                    try out.print(" (+{d} spec)", .{st.spec_accepted});
+                    try out.print(" {s}(+{d} spec){s}", .{ th.cyan, st.spec_accepted, th.dim });
                 }
-                try out.print(" | tools {d} | ctx {d}/{d}]\n", .{
-                    total_tool_calls, session.currentPos(), session.max_ctx,
+                try out.print(" | tools {d} | ctx {d}/{d}]{s}\n", .{
+                    total_tool_calls, session.currentPos(), session.max_ctx, th.reset,
                 });
                 try out.flush();
                 break;
@@ -1979,7 +2001,7 @@ pub fn runRepl(
 
                 var approved = true;
                 if (agent.isMutatingTool(tc.name) and !yolo_mode) {
-                    try out.print("[approve] {s}\n  Allow? [y]es / [n]o / [a]lways: ", .{preview});
+                    try out.print("{s}[approve]{s} {s}\n  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{ th.gold_b, th.reset, preview, th.cyan, th.reset });
                     try out.flush();
                     var ans_buf: std.ArrayList(u8) = .empty;
                     defer ans_buf.deinit(allocator);
@@ -1994,12 +2016,12 @@ pub fn runRepl(
                         approved = false;
                     }
                 } else {
-                    try out.print("[tool] {s}\n", .{preview});
+                    try out.print("{s}[tool]{s} {s}\n", .{ th.gold_b, th.reset, preview });
                     try out.flush();
                 }
 
                 if (!approved) {
-                    try out.writeAll("  -> declined by user\n");
+                    try out.print("  {s}-> declined by user{s}\n", .{ th.red_b, th.reset });
                     try out.flush();
                     try history.append(allocator, .{
                         .role = "tool",
@@ -2008,7 +2030,14 @@ pub fn runRepl(
                 } else {
                     var res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
                     defer res.deinit(allocator);
-                    try out.print("  -> {s}: {s}\n", .{ if (res.ok) "ok" else "err", res.summary });
+                    try out.print("  {s}-> {s}:{s} {s}{s}{s}\n", .{
+                        if (res.ok) th.green_b else th.red_b,
+                        if (res.ok) "ok" else "err",
+                        th.reset,
+                        th.dim,
+                        res.summary,
+                        th.reset,
+                    });
                     if (res.display) |disp| {
                         try out.writeAll("\n");
                         try out.writeAll(disp);
@@ -2729,6 +2758,7 @@ test "utf8PopLastCodepoint, utf8DisplayWidth, and cursor boundaries handle CJK +
     defer buf.deinit(std.testing.allocator);
     try buf.appendSlice(std.testing.allocator, "你a好");
     try std.testing.expectEqual(@as(usize, 5), utf8DisplayWidth(buf.items)); // 2 + 1 + 2
+    try std.testing.expectEqual(@as(usize, 7), utf8DisplayWidth("\x1b[1;38;5;183mAgent> \x1b[0m"));
     const p1 = utf8PrevBoundary(buf.items, buf.items.len);
     try std.testing.expectEqualStrings("你a", buf.items[0..p1]);
     const p2 = utf8PrevBoundary(buf.items, p1);

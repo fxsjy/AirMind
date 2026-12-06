@@ -913,36 +913,48 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const t_boot0 = Io.Clock.awake.now(io);
+        const th_err = airmind.agent.Theme.detect(2);
         const has_loop_early = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
         const first_model_base = std.fs.path.basename(model_paths.items[0]);
         std.debug.print(
-            \\╭─ AirMind {s} ────────────────────────────────────────────────────
-            \\│ System : {s} | {d} cores ({d}P + {d}E) | {d} GiB Unified RAM | macOS {s} ({s})
-            \\│ Model  : {s} ({d} shard{s})
-            \\│ Engine : {s} | ctx={d} | loop=T{d}({s}) | think={s} | temp={d:.2} | min_p={d:.2}
-            \\╰──────────────────────────────────────────────────────────────────
-            \\[airmind] Loading GGUF weights & Metal GPU kernels...
-            \\
-        , .{
-            if (is_serve) "OpenAI Server" else if (agent_mode) "Local Coding Agent" else "Interactive REPL",
-            host_prof.chipName(),
-            host_prof.total_cores,
-            host_prof.p_cores,
-            host_prof.e_cores,
-            host_prof.mem_gib,
-            host_prof.osVersion(),
-            @tagName(builtin.cpu.arch),
-            first_model_base,
-            model_paths.items.len,
-            if (model_paths.items.len == 1) "" else "s",
-            if (use_gpu) "Metal GPU" else "CPU",
-            max_ctx,
-            if (has_loop_early) loop_cfg.num_passes else 1,
-            if (!has_loop_early) "off" else if (loop_cfg.prompt_split) "prompt-split" else "uniform",
-            if (no_think) "off" else "on",
-            temp,
-            min_p,
-        });
+            "{s}╭─ AirMind {s} ────────────────────────────────────────────────────{s}\n" ++
+                "{s}│{s} {s}System :{s} {s} | {d} cores ({d}P + {d}E) | {d} GiB Unified RAM | macOS {s} ({s})\n" ++
+                "{s}│{s} {s}Model  :{s} {s} ({d} shard{s})\n",
+            .{
+                th_err.cyan_b,
+                if (is_serve) "OpenAI Server" else if (agent_mode) "Local Coding Agent" else "Interactive REPL",
+                th_err.reset,
+                th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
+                host_prof.chipName(),
+                host_prof.total_cores,
+                host_prof.p_cores,
+                host_prof.e_cores,
+                host_prof.mem_gib,
+                host_prof.osVersion(),
+                @tagName(builtin.cpu.arch),
+                th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
+                first_model_base,
+                model_paths.items.len,
+                if (model_paths.items.len == 1) "" else "s",
+            },
+        );
+        std.debug.print(
+            "{s}│{s} {s}Engine :{s} {s} | ctx={d} | loop=T{d}({s}) | think={s} | temp={d:.2} | min_p={d:.2}\n" ++
+                "{s}╰──────────────────────────────────────────────────────────────────{s}\n" ++
+                "{s}[airmind] Loading GGUF weights & Metal GPU kernels...{s}\n",
+            .{
+                th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
+                if (use_gpu) "Metal GPU" else "CPU",
+                max_ctx,
+                if (has_loop_early) loop_cfg.num_passes else 1,
+                if (!has_loop_early) "off" else if (loop_cfg.prompt_split) "prompt-split" else "uniform",
+                if (no_think) "off" else "on",
+                temp,
+                min_p,
+                th_err.cyan_b, th_err.reset,
+                th_err.dim, th_err.reset,
+            },
+        );
         var gguf_model = airmind.gguf.GgufModel.init(gpa);
         defer gguf_model.deinit(io);
         for (model_paths.items) |mp| try gguf_model.addFile(io, mp);

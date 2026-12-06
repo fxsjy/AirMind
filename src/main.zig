@@ -65,7 +65,7 @@ const HostProfile = struct {
             .total_cores = @max(1, total_cores),
             .default_ctx = if (mem_gib <= 18) 4096 else 8192,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
-            .default_max_tokens_serve = if (mem_gib <= 18) 1024 else 2048,
+            .default_max_tokens_serve = if (mem_gib <= 18) 3072 else 4096,
             .default_use_spec = (mem_gib > 18),
         };
         prof.chip_len = readSysctlStr("machdep.cpu.brand_string", &prof.chip_buf);

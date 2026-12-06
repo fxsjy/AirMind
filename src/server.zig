@@ -250,6 +250,7 @@ pub const ParsedToolCall = struct {
 pub const ParsedAssistantReply = struct {
     visible_text: []u8,
     tool_calls: []ParsedToolCall,
+    truncated_tool_call: bool = false,
 
     pub fn deinit(self: *ParsedAssistantReply, allocator: Allocator) void {
         allocator.free(self.visible_text);
@@ -260,6 +261,8 @@ pub const ParsedAssistantReply = struct {
 
 /// Parses Qwen4 `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
 /// (and fallback JSON `<tool_call>{"name":...,"arguments":...}</tool_call>`) into OpenAI tool calls!
+/// Safely rejects truncated `<tool_call>` blocks missing closing `</tool_call>` / `</parameter>`
+/// instead of emitting half-parsed calls missing `content`.
 pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssistantReply {
     var vis: std.ArrayList(u8) = .empty;
     errdefer vis.deinit(allocator);
@@ -268,6 +271,7 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
         for (calls.items) |*tc| tc.deinit(allocator);
         calls.deinit(allocator);
     }
+    var truncated_tc = false;
 
     var pos: usize = 0;
     while (pos < raw.len) {
@@ -277,7 +281,10 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
         };
         try vis.appendSlice(allocator, raw[pos .. pos + start_rel]);
         const body_start = pos + start_rel + "<tool_call>".len;
-        const end_rel = std.mem.indexOf(u8, raw[body_start..], "</tool_call>") orelse (raw.len - body_start);
+        const end_rel = std.mem.indexOf(u8, raw[body_start..], "</tool_call>") orelse {
+            truncated_tc = true;
+            break;
+        };
         const block = std.mem.trim(u8, raw[body_start .. body_start + end_rel], " \t\r\n");
         pos = @min(raw.len, body_start + end_rel + "</tool_call>".len);
 
@@ -371,6 +378,7 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
     return .{
         .visible_text = try vis.toOwnedSlice(allocator),
         .tool_calls = try calls.toOwnedSlice(allocator),
+        .truncated_tool_call = truncated_tc,
     };
 }
 
@@ -1167,14 +1175,17 @@ fn freeChatHistory(allocator: Allocator, history: *std.ArrayList(ChatMessage)) v
 }
 
 /// Two-stage automatic context compaction for long agent sessions:
-/// Stage 1: Shrink older verbose `role="tool"` outputs (keeping the 2 most recent tool outputs verbatim).
+/// Stage 1: Shrink older verbose `role="tool"` outputs (keeping latest 2 verbatim) AND shrink older large
+///          `assistant.tool_calls` payloads (e.g. multi-KB `write_file` source already saved to disk!).
 /// Stage 2: If `drop_oldest` is true, drop the oldest non-system user/assistant/tool turn(s) while keeping
 ///          system prompt + the most recent messages so the session never dead-ends on `context full`.
 pub fn compactHistoryStage(allocator: Allocator, history: *std.ArrayList(ChatMessage), drop_oldest: bool) !usize {
     var freed_bytes: usize = 0;
 
-    // Stage 1: Compact older tool outputs (>200 bytes), preserving the latest 2 tool messages
+    // Stage 1a: Compact older tool outputs (>220 bytes), preserving the latest 2 tool messages
+    // Stage 1b: Compact older large assistant tool_call arguments (e.g. `write_file` > 400 bytes), preserving the latest 1 assistant message
     var tool_seen: usize = 0;
+    var asst_seen: usize = 0;
     var idx: usize = history.items.len;
     while (idx > 0) {
         idx -= 1;
@@ -1188,19 +1199,46 @@ pub fn compactHistoryStage(allocator: Allocator, history: *std.ArrayList(ChatMes
                 allocator.free(m.content);
                 m.content = compact;
             }
+        } else if (std.mem.eql(u8, m.role, "assistant")) {
+            asst_seen += 1;
+            if (asst_seen > 1 and m.tool_calls.len > 0) {
+                const mut_tcs: []ToolCallMsg = @constCast(m.tool_calls);
+                for (mut_tcs) |*tc| {
+                    if (tc.arguments_json.len > 400 and (std.mem.eql(u8, tc.name, "write_file") or std.mem.eql(u8, tc.name, "edit_file"))) {
+                        var path_val: []const u8 = "file";
+                        if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments_json, .{})) |pv| {
+                            defer pv.deinit();
+                            if (pv.value == .object) {
+                                if (pv.value.object.get("path")) |pp| {
+                                    if (pp == .string) path_val = pp.string;
+                                }
+                            }
+                            const compact_args = try std.fmt.allocPrint(
+                                allocator,
+                                "{{\"path\":\"{s}\",\"summary\":\"[omitted {d} bytes already applied on disk]\"}}",
+                                .{ path_val, tc.arguments_json.len },
+                            );
+                            freed_bytes += tc.arguments_json.len - @min(tc.arguments_json.len, compact_args.len);
+                            allocator.free(tc.arguments_json);
+                            tc.arguments_json = compact_args;
+                        } else |_| {}
+                    }
+                }
+            }
         }
     }
 
     if (!drop_oldest) return freed_bytes;
 
-    // Stage 2: Drop oldest non-system turn (from index 1 up to next user message, keeping at least last 4 msgs)
+    // Stage 2: Drop oldest non-system turn (from index 1 up to next user message, keeping at least last 3 msgs)
     const start_idx: usize = if (history.items.len > 0 and std.mem.eql(u8, history.items[0].role, "system")) 1 else 0;
-    if (history.items.len > start_idx + 4) {
+    if (history.items.len > start_idx + 3) {
         var drop_end = start_idx + 1;
-        while (drop_end + 4 < history.items.len and !std.mem.eql(u8, history.items[drop_end].role, "user")) : (drop_end += 1) {}
+        while (drop_end + 3 < history.items.len and !std.mem.eql(u8, history.items[drop_end].role, "user")) : (drop_end += 1) {}
         var d: usize = start_idx;
         while (d < drop_end) : (d += 1) {
             freed_bytes += history.items[start_idx].content.len;
+            for (history.items[start_idx].tool_calls) |tc| freed_bytes += tc.arguments_json.len;
             freeChatMessage(allocator, history.orderedRemove(start_idx));
         }
     }
@@ -1797,20 +1835,21 @@ pub fn runRepl(
             var prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
             var prompt_ids = try session.tok.encode(allocator, prompt_str);
 
-            // Auto-compact context cleanly when approaching `max_ctx` (reserves 256 tokens for generation!)
-            const reserve: usize = @min(@as(usize, 256), session.max_ctx / 4);
-            if (prompt_ids.len + reserve >= session.max_ctx) {
+            // Hysteresis auto-compaction: trigger at 82% of max_ctx, compact down to <=55% so we don't thrash every turn!
+            const high_water: usize = (session.max_ctx * 82) / 100;
+            const low_target: usize = (session.max_ctx * 55) / 100;
+            if (prompt_ids.len >= high_water) {
                 const before_toks = prompt_ids.len;
-                // Stage 1: shrink old verbose tool outputs first
+                // Stage 1: shrink old verbose tool outputs + large already-written `write_file` args
                 _ = try compactHistoryStage(allocator, &history, false);
                 allocator.free(prompt_str);
                 allocator.free(prompt_ids);
                 prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
                 prompt_ids = try session.tok.encode(allocator, prompt_str);
 
-                // Stage 2: drop oldest non-system turns until comfortable (< 80% of max_ctx)
+                // Stage 2: drop oldest non-system turns until comfortable (<= low_target = 55% of max_ctx!)
                 var drops: usize = 0;
-                while (prompt_ids.len + reserve >= session.max_ctx and drops < 16) : (drops += 1) {
+                while (prompt_ids.len > low_target and drops < 16) : (drops += 1) {
                     const freed = try compactHistoryStage(allocator, &history, true);
                     if (freed == 0) break;
                     allocator.free(prompt_str);
@@ -1819,8 +1858,8 @@ pub fn runRepl(
                     prompt_ids = try session.tok.encode(allocator, prompt_str);
                 }
                 if (prompt_ids.len < before_toks) {
-                    std.debug.print("\n\x1b[2m[airmind-agent] Context auto-compacted: {d} -> {d}/{d} tok\x1b[0m\n", .{
-                        before_toks, prompt_ids.len, session.max_ctx,
+                    std.debug.print("\n{s}[airmind-agent] Context auto-compacted: {d} -> {d}/{d} tok{s}\n", .{
+                        th.dim, before_toks, prompt_ids.len, session.max_ctx, th.reset,
                     });
                 }
             }
@@ -1957,7 +1996,22 @@ pub fn runRepl(
             defer parsed_reply.deinit(allocator);
 
             if (parsed_reply.tool_calls.len == 0) {
-                if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                if (parsed_reply.truncated_tool_call and step_idx + 1 < max_tool_steps) {
+                    try out.print("\n{s}[retry] tool_call exceeded max_tokens ({d}); asking model for a more concise version...{s}\n", .{
+                        th.gold_b, base_params.max_tokens, th.reset,
+                    });
+                    try out.flush();
+                    try history.append(allocator, .{
+                        .role = "user",
+                        .content = try allocator.dupe(u8, "Your previous tool_call was truncated at max_tokens before closing </tool_call>. Rewrite it as a much more concise, compact single-file version (~80-110 lines, under 3.5 KB) so it fits cleanly inside one write_file call."),
+                    });
+                    continue;
+                }
+                if (in_tool_call and std.mem.eql(u8, st.finish_reason, "length")) {
+                    try out.print("\n{s}[warning] tool_call truncated at max_tokens ({d}); retry with a higher -n or ask to split the file.{s}\n", .{
+                        th.red_b, base_params.max_tokens, th.reset,
+                    });
+                } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
                     try out.writeAll(raw_reply.items[streamed_len..]);
                 }
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
@@ -2751,6 +2805,14 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     try std.testing.expectEqual(@as(usize, 1), res.tool_calls.len);
     try std.testing.expectEqualStrings("glob_files", res.tool_calls[0].name);
     try std.testing.expectEqualStrings("{\"pattern\":\"**/*.zig\",\"limit\":20,\"recursive\":true}", res.tool_calls[0].arguments_json);
+    try std.testing.expect(!res.truncated_tool_call);
+
+    // Truncated write_file missing </tool_call> must NOT execute a partial call missing content!
+    const trunc = "<tool_call>\n<function=write_file>\n<parameter=path>\na.html\n</parameter>\n<parameter=content>\n<html>...";
+    var tres = try parseQwen4ToolCalls(std.testing.allocator, trunc);
+    defer tres.deinit(std.testing.allocator);
+    try std.testing.expect(tres.truncated_tool_call);
+    try std.testing.expectEqual(@as(usize, 0), tres.tool_calls.len);
 }
 
 test "utf8PopLastCodepoint, utf8DisplayWidth, and cursor boundaries handle CJK + ASCII" {

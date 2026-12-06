@@ -623,9 +623,12 @@ pub const Session = struct {
         if (!std.mem.startsWith(u8, prompt_str, "<|im_start|>system\n")) return null;
         const user_pos = std.mem.indexOf(u8, prompt_str, "<|im_start|>user\n") orelse return null;
         const sys_region = prompt_str[0..user_pos];
-        // Stop cleanly right before dynamic per-session context blocks (e.g. `fx` `<fx-turn-context>`) so the static
-        // ~4,400-token system+tools block hits 100% across restarts, working directories, and dates!
+        // Stop cleanly right before dynamic per-session context blocks (`fx` `<fx-turn-context>` or Claude Code `<env>`)
+        // so the static multi-thousand-token system+tools block hits 100% across restarts, working directories, and dates!
         if (std.mem.indexOf(u8, sys_region, "<fx-turn-context>")) |dyn_pos| {
+            return dyn_pos;
+        }
+        if (std.mem.indexOf(u8, sys_region, "<env>")) |dyn_pos| {
             return dyn_pos;
         }
         return user_pos;
@@ -2455,27 +2458,64 @@ fn readHttpRequest(allocator: Allocator, reader: *Io.Reader) !?HttpRequest {
     const path_no_q = if (std.mem.indexOfScalar(u8, path_raw, '?')) |q| path_raw[0..q] else path_raw;
     const path_len = path_no_q.len;
 
-    // 3. Parse Content-Length (case-insensitive)
+    // 3. Parse Content-Length / Transfer-Encoding: chunked (case-insensitive)
     var content_len: usize = 0;
+    var is_chunked = false;
     var lines = std.mem.splitSequence(u8, header_text[line_end + 2 ..], "\r\n");
     while (lines.next()) |ln| {
         if (ln.len == 0) break;
         if (std.mem.indexOfScalar(u8, ln, ':')) |colon| {
             const name = std.mem.trim(u8, ln[0..colon], " \t");
+            const val = std.mem.trim(u8, ln[colon + 1 ..], " \t");
             if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-                const val = std.mem.trim(u8, ln[colon + 1 ..], " \t");
                 content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+            } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                if (std.ascii.eqlIgnoreCase(val, "chunked") or std.mem.indexOf(u8, val, "chunked") != null) is_chunked = true;
             }
         }
     }
-    if (content_len > 4 * 1024 * 1024) return error.BodyTooLarge;
+    if (content_len > 8 * 1024 * 1024) return error.BodyTooLarge;
 
-    // 4. Read exact body bytes
+    // 4. Read exact body bytes (supporting both Content-Length and Transfer-Encoding: chunked!)
     const body_start = buf.items.len;
-    try buf.ensureTotalCapacity(allocator, body_start + content_len);
-    for (0..content_len) |_| {
-        const b = try reader.takeByte();
-        try buf.append(allocator, b);
+    if (is_chunked) {
+        var total_read: usize = 0;
+        while (true) {
+            var sz_buf: [32]u8 = undefined;
+            var sz_len: usize = 0;
+            while (true) {
+                const b = try reader.takeByte();
+                if (b == '\n') break;
+                if (b != '\r' and sz_len < sz_buf.len) {
+                    sz_buf[sz_len] = b;
+                    sz_len += 1;
+                }
+            }
+            const hex_str = std.mem.trim(u8, std.mem.sliceTo(sz_buf[0..sz_len], ';'), " \t");
+            const chunk_sz = std.fmt.parseInt(usize, hex_str, 16) catch return error.InvalidHttpRequest;
+            if (chunk_sz == 0) {
+                // Consume trailing CRLF after 0-length terminator
+                _ = reader.takeByte() catch {};
+                _ = reader.takeByte() catch {};
+                break;
+            }
+            if (total_read + chunk_sz > 8 * 1024 * 1024) return error.BodyTooLarge;
+            try buf.ensureUnusedCapacity(allocator, chunk_sz);
+            for (0..chunk_sz) |_| {
+                try buf.append(allocator, try reader.takeByte());
+            }
+            total_read += chunk_sz;
+            // Consume chunk trailing CRLF
+            _ = try reader.takeByte();
+            _ = try reader.takeByte();
+        }
+        content_len = total_read;
+    } else {
+        try buf.ensureTotalCapacity(allocator, body_start + content_len);
+        for (0..content_len) |_| {
+            const b = try reader.takeByte();
+            try buf.append(allocator, b);
+        }
     }
 
     const raw = try buf.toOwnedSlice(allocator);
@@ -2596,7 +2636,7 @@ pub fn runServe(
 
     std.debug.print(
         "[airmind-serve] Listening on http://{s}:{d} (model={s}, backend={s}, ctx={d}, think={s})\n" ++
-            "[airmind-serve] Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions\n",
+            "[airmind-serve] Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages (Anthropic/Claude Code)\n",
         .{
             host,
             port,
@@ -2675,6 +2715,13 @@ fn handleConnection(
         );
         defer allocator.free(body);
         try sendJsonResponse(w, "200 OK", body);
+        return;
+    }
+
+    const is_anthropic_msg = std.mem.eql(u8, req.path, "/v1/messages") or std.mem.eql(u8, req.path, "/messages");
+    const is_anthropic_count = std.mem.eql(u8, req.path, "/v1/messages/count_tokens") or std.mem.eql(u8, req.path, "/messages/count_tokens");
+    if (std.mem.eql(u8, req.method, "POST") and (is_anthropic_msg or is_anthropic_count)) {
+        try handleAnthropicMessages(allocator, io, session, w, req.body, base_params, default_no_think, model_name, req_id, is_anthropic_count);
         return;
     }
 
@@ -3063,6 +3110,450 @@ fn handleConnection(
     }
 
     try sendJsonResponse(w, "404 Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"invalid_request_error\"}}");
+}
+
+/// Native Anthropic Messages API (`POST /v1/messages` and `POST /v1/messages/count_tokens`)
+/// so Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`) connects directly with zero proxy!
+fn handleAnthropicMessages(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    w: *Io.Writer,
+    req_body: []const u8,
+    base_params: GenParams,
+    default_no_think: bool,
+    default_model_name: []const u8,
+    req_id: usize,
+    count_only: bool,
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, req_body, .{}) catch {
+        try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid JSON body\"}}");
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"JSON body must be an object\"}}");
+        return;
+    }
+    const obj = parsed.value.object;
+
+    const resp_model = if (obj.get("model")) |mv| (if (mv == .string and mv.string.len > 0) mv.string else default_model_name) else default_model_name;
+    var params = base_params;
+    params.max_tokens = jsonUsize(obj, "max_tokens", base_params.max_tokens);
+    params.temperature = jsonFloat(obj, "temperature", base_params.temperature);
+    params.top_p = jsonFloat(obj, "top_p", base_params.top_p);
+    params.top_k = jsonUsize(obj, "top_k", base_params.top_k);
+    const stream_mode = jsonBool(obj, "stream", false);
+
+    var no_think = default_no_think;
+    if (obj.get("thinking")) |thv| {
+        if (thv == .object) {
+            if (thv.object.get("type")) |tv| {
+                if (tv == .string and std.mem.eql(u8, tv.string, "disabled")) no_think = true;
+            }
+        }
+    }
+
+    var stop_seqs: []const []const u8 = &.{};
+    defer {
+        for (stop_seqs) |s| allocator.free(s);
+        if (stop_seqs.len > 0) allocator.free(stop_seqs);
+    }
+    if (obj.get("stop_sequences")) |sv| {
+        stop_seqs = try parseStopSeqs(allocator, sv);
+        params.stop_seqs = stop_seqs;
+    }
+
+    // 1. Convert Anthropic `tools` (`{name, description, input_schema}`) -> Qwen4 OpenAI tool JSON specs
+    var tools_list: std.ArrayList([]u8) = .empty;
+    defer {
+        for (tools_list.items) |tj| allocator.free(tj);
+        tools_list.deinit(allocator);
+    }
+    if (obj.get("tools")) |tv| {
+        if (tv == .array) {
+            for (tv.array.items) |t_item| {
+                if (t_item != .object) continue;
+                const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                if (tname.len == 0) continue;
+                var taw: Io.Writer.Allocating = .init(allocator);
+                defer taw.deinit();
+                try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+                try writeJsonString(&taw.writer, tname);
+                if (t_item.object.get("description")) |dv| {
+                    if (dv == .string and dv.string.len > 0) {
+                        try taw.writer.writeAll(",\"description\":");
+                        // Cap overly verbose Claude Code tool descriptions at 400 bytes to preserve context window!
+                        const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, 400)])];
+                        try writeJsonString(&taw.writer, d_slice);
+                    }
+                }
+                try taw.writer.writeAll(",\"parameters\":");
+                if (t_item.object.get("input_schema")) |sv| {
+                    try writeJsonValue(&taw.writer, sv);
+                } else {
+                    try taw.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
+                }
+                try taw.writer.writeAll("}}");
+                try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
+            }
+        }
+    }
+    const has_tools = tools_list.items.len > 0;
+
+    // 2. Build ChatMessage list from Anthropic `system` + `messages`
+    var msgs: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        for (msgs.items) |m| {
+            allocator.free(m.content);
+            for (m.tool_calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments_json);
+            }
+            if (m.tool_calls.len > 0) allocator.free(m.tool_calls);
+        }
+        msgs.deinit(allocator);
+    }
+
+    if (obj.get("system")) |sysv| {
+        const sys_text = try extractMessageContent(allocator, sysv);
+        if (sys_text.len > 0) {
+            try msgs.append(allocator, .{ .role = "system", .content = sys_text });
+        } else {
+            allocator.free(sys_text);
+        }
+    }
+
+    const msgs_val = obj.get("messages") orelse {
+        try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Missing 'messages' field\"}}");
+        return;
+    };
+    if (msgs_val != .array) {
+        try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"'messages' must be an array\"}}");
+        return;
+    }
+
+    for (msgs_val.array.items) |item| {
+        if (item != .object) continue;
+        const role = if (item.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+        const content_val = item.object.get("content") orelse continue;
+
+        if (content_val == .string) {
+            try msgs.append(allocator, .{ .role = role, .content = try allocator.dupe(u8, content_val.string) });
+            continue;
+        }
+        if (content_val != .array) continue;
+
+        if (std.mem.eql(u8, role, "assistant")) {
+            var text_buf: std.ArrayList(u8) = .empty;
+            errdefer text_buf.deinit(allocator);
+            var tcs: std.ArrayList(ToolCallMsg) = .empty;
+            errdefer {
+                for (tcs.items) |tc| {
+                    allocator.free(tc.name);
+                    allocator.free(tc.arguments_json);
+                }
+                tcs.deinit(allocator);
+            }
+            for (content_val.array.items) |blk| {
+                if (blk != .object) continue;
+                const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, btype, "text")) {
+                    if (blk.object.get("text")) |tx| {
+                        if (tx == .string) try text_buf.appendSlice(allocator, tx.string);
+                    }
+                } else if (std.mem.eql(u8, btype, "tool_use")) {
+                    const tname = if (blk.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                    if (tname.len == 0) continue;
+                    var aaw: Io.Writer.Allocating = .init(allocator);
+                    defer aaw.deinit();
+                    if (blk.object.get("input")) |iv| {
+                        try writeJsonValue(&aaw.writer, iv);
+                    } else {
+                        try aaw.writer.writeAll("{}");
+                    }
+                    try tcs.append(allocator, .{
+                        .name = try allocator.dupe(u8, tname),
+                        .arguments_json = try allocator.dupe(u8, aaw.written()),
+                    });
+                }
+            }
+            try msgs.append(allocator, .{
+                .role = "assistant",
+                .content = try text_buf.toOwnedSlice(allocator),
+                .tool_calls = try tcs.toOwnedSlice(allocator),
+            });
+        } else {
+            // User turn may contain `tool_result` blocks and/or `text` blocks
+            var text_buf: std.ArrayList(u8) = .empty;
+            defer text_buf.deinit(allocator);
+            for (content_val.array.items) |blk| {
+                if (blk != .object) continue;
+                const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, btype, "tool_result")) {
+                    const tr_text = if (blk.object.get("content")) |cv| try extractMessageContent(allocator, cv) else try allocator.dupe(u8, "");
+                    try msgs.append(allocator, .{ .role = "tool", .content = tr_text });
+                } else if (std.mem.eql(u8, btype, "text")) {
+                    if (blk.object.get("text")) |tx| {
+                        if (tx == .string) {
+                            if (text_buf.items.len > 0) try text_buf.append(allocator, '\n');
+                            try text_buf.appendSlice(allocator, tx.string);
+                        }
+                    }
+                }
+            }
+            if (text_buf.items.len > 0) {
+                try msgs.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, text_buf.items) });
+            }
+        }
+    }
+
+    if (count_only) {
+        const ps = try formatChatPromptWithTools(allocator, msgs.items, tools_list.items, no_think);
+        defer allocator.free(ps);
+        const pids = try session.tok.encode(allocator, ps);
+        defer allocator.free(pids);
+        const body = try std.fmt.allocPrint(allocator, "{{\"input_tokens\":{d}}}", .{pids.len});
+        defer allocator.free(body);
+        try sendJsonResponse(w, "200 OK", body);
+        return;
+    }
+
+    const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_list.items, no_think, session.max_ctx);
+    const prompt_str = fitted.prompt_str;
+    const prompt_ids = fitted.prompt_ids;
+    defer allocator.free(prompt_str);
+    defer allocator.free(prompt_ids);
+    if (prompt_ids.len < fitted.orig_tokens) {
+        std.debug.print(
+            "[airmind-serve] Auto-trimmed oversized Anthropic payload: {d} -> {d}/{d} tok (kept head+tail)\n",
+            .{ fitted.orig_tokens, prompt_ids.len, session.max_ctx },
+        );
+    }
+    if (prompt_ids.len >= session.max_ctx) {
+        try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt exceeds context window\"}}");
+        return;
+    }
+
+    _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
+
+    const msg_id = try std.fmt.allocPrint(allocator, "msg_airmind_{d}", .{req_id});
+    defer allocator.free(msg_id);
+
+    if (stream_mode) {
+        try sendSseHeaders(w);
+
+        try w.print(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{s}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":",
+            .{msg_id},
+        );
+        try writeJsonString(w, resp_model);
+        try w.print(
+            ",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
+            .{prompt_ids.len},
+        );
+        try w.flush();
+
+        var raw_reply: std.ArrayList(u8) = .empty;
+        defer raw_reply.deinit(allocator);
+        var streamed_len: usize = 0;
+        var in_tool_call: bool = false;
+        var text_block_open: bool = false;
+        var next_block_idx: usize = 0;
+
+        const AnthSseCtx = struct {
+            w: *Io.Writer,
+            allocator: Allocator,
+            has_tools: bool,
+            raw_reply: *std.ArrayList(u8),
+            streamed_len: *usize,
+            in_tool_call: *bool,
+            text_block_open: *bool,
+            next_block_idx: *usize,
+
+            fn emitText(ctx: @This(), text: []const u8) !void {
+                if (text.len == 0) return;
+                if (!ctx.text_block_open.*) {
+                    try ctx.w.print(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                        .{ctx.next_block_idx.*},
+                    );
+                    ctx.text_block_open.* = true;
+                }
+                try ctx.w.print(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":",
+                    .{ctx.next_block_idx.*},
+                );
+                try writeJsonString(ctx.w, text);
+                try ctx.w.writeAll("}}\n\n");
+                try ctx.w.flush();
+            }
+
+            fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                if (!ctx.has_tools) {
+                    try ctx.emitText(chunk);
+                    return;
+                }
+                try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                if (ctx.in_tool_call.*) return;
+
+                const full = ctx.raw_reply.items;
+                const tail = full[ctx.streamed_len.*..];
+                if (findRealToolCallTag(full, ctx.streamed_len.*)) |tc_abs| {
+                    const tc_rel = tc_abs - ctx.streamed_len.*;
+                    if (tc_rel > 0) {
+                        try ctx.emitText(tail[0..tc_rel]);
+                        ctx.streamed_len.* += tc_rel;
+                    }
+                    ctx.in_tool_call.* = true;
+                    return;
+                }
+                const hold: usize = "<tool_call>".len + 2;
+                if (tail.len > hold) {
+                    const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
+                    if (safe > 0) {
+                        try ctx.emitText(tail[0..safe]);
+                        ctx.streamed_len.* += safe;
+                    }
+                }
+            }
+        };
+
+        const actx = AnthSseCtx{
+            .w = w,
+            .allocator = allocator,
+            .has_tools = has_tools,
+            .raw_reply = &raw_reply,
+            .streamed_len = &streamed_len,
+            .in_tool_call = &in_tool_call,
+            .text_block_open = &text_block_open,
+            .next_block_idx = &next_block_idx,
+        };
+
+        const st = try session.generate(io, prompt_ids, params, actx, AnthSseCtx.onChunk);
+
+        var stop_reason: []const u8 = if (std.mem.eql(u8, st.finish_reason, "length") or std.mem.eql(u8, st.finish_reason, "repeat_loop"))
+            "max_tokens"
+        else
+            "end_turn";
+        var n_tool_calls: usize = 0;
+
+        if (has_tools) {
+            var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+            defer parsed_reply.deinit(allocator);
+            if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                try actx.emitText(raw_reply.items[streamed_len..]);
+            }
+            if (text_block_open) {
+                try w.print("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{next_block_idx});
+                text_block_open = false;
+                next_block_idx += 1;
+            }
+            if (parsed_reply.tool_calls.len > 0) {
+                n_tool_calls = parsed_reply.tool_calls.len;
+                stop_reason = "tool_use";
+                for (parsed_reply.tool_calls, 0..) |tc, tci| {
+                    const bidx = next_block_idx;
+                    next_block_idx += 1;
+                    try w.print(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_airmind_{d}_{d}\",\"name\":",
+                        .{ bidx, req_id, tci },
+                    );
+                    try writeJsonString(w, tc.name);
+                    try w.writeAll(",\"input\":{}}}\n\n");
+                    try w.print(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":",
+                        .{bidx},
+                    );
+                    try writeJsonString(w, tc.arguments_json);
+                    try w.writeAll("}}\n\n");
+                    try w.print("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{bidx});
+                    try w.flush();
+                }
+            }
+        } else if (text_block_open) {
+            try w.print("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{next_block_idx});
+        }
+
+        try w.print(
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{d}}}}}\n\n" ++
+                "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            .{ stop_reason, st.completion_tokens },
+        );
+        try w.flush();
+
+        const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+        const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+        std.debug.print(
+            "[airmind-serve] #{d} POST /v1/messages (stream) | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s) | tool_calls={d}\n",
+            .{ req_id, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, n_tool_calls },
+        );
+    } else {
+        var full_text: std.ArrayList(u8) = .empty;
+        defer full_text.deinit(allocator);
+        const CapCtx = struct {
+            allocator: Allocator,
+            buf: *std.ArrayList(u8),
+            fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                try ctx.buf.appendSlice(ctx.allocator, chunk);
+            }
+        };
+        const st = try session.generate(io, prompt_ids, params, CapCtx{ .allocator = allocator, .buf = &full_text }, CapCtx.onChunk);
+
+        var stop_reason: []const u8 = if (std.mem.eql(u8, st.finish_reason, "length") or std.mem.eql(u8, st.finish_reason, "repeat_loop"))
+            "max_tokens"
+        else
+            "end_turn";
+        var parsed_opt: ?ParsedAssistantReply = null;
+        defer if (parsed_opt) |*p| p.deinit(allocator);
+        if (has_tools) {
+            parsed_opt = try parseQwen4ToolCalls(allocator, full_text.items);
+            if (parsed_opt.?.tool_calls.len > 0) stop_reason = "tool_use";
+        }
+        const vis_text = if (parsed_opt) |p| p.visible_text else full_text.items;
+
+        var aw: Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        const jw = &aw.writer;
+        try jw.print("{{\"id\":\"{s}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":", .{msg_id});
+        try writeJsonString(jw, resp_model);
+        try jw.writeAll(",\"content\":[");
+        var wrote_block = false;
+        if (vis_text.len > 0 or parsed_opt == null or parsed_opt.?.tool_calls.len == 0) {
+            try jw.writeAll("{\"type\":\"text\",\"text\":");
+            try writeJsonString(jw, vis_text);
+            try jw.writeAll("}");
+            wrote_block = true;
+        }
+        if (parsed_opt) |p| {
+            for (p.tool_calls, 0..) |tc, tci| {
+                if (wrote_block) try jw.writeAll(",");
+                try jw.print("{{\"type\":\"tool_use\",\"id\":\"toolu_airmind_{d}_{d}\",\"name\":", .{ req_id, tci });
+                try writeJsonString(jw, tc.name);
+                try jw.writeAll(",\"input\":");
+                if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments_json, .{})) |pv| {
+                    defer pv.deinit();
+                    try writeJsonValue(jw, pv.value);
+                } else |_| {
+                    try jw.writeAll("{}");
+                }
+                try jw.writeAll("}");
+                wrote_block = true;
+            }
+        }
+        try jw.print(
+            "],\"stop_reason\":\"{s}\",\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}",
+            .{ stop_reason, st.prompt_tokens, st.completion_tokens },
+        );
+        try sendJsonResponse(w, "200 OK", aw.written());
+
+        const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+        const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+        std.debug.print(
+            "[airmind-serve] #{d} POST /v1/messages | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s)\n",
+            .{ req_id, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps },
+        );
+    }
 }
 
 // ============================================================================

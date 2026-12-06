@@ -359,7 +359,7 @@ pub const MetalEngine = struct {
     tok_history: []u32,
 
     // Non-overlapping zero-copy Shard 0 regions (skips unused blk.40 MTP & CPU-resident token_embd!)
-    regions: [4]?GpuRegion,
+    regions: [8]?GpuRegion,
     n_regions: usize,
 
     // CPU-resident lazy mmap tables (only 1 row / 16 rows read per token!)
@@ -528,7 +528,7 @@ pub const MetalEngine = struct {
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
         const enable_mtp = enable_mtp_req;
 
-        var regions: [4]?GpuRegion = @splat(null);
+        var regions: [8]?GpuRegion = @splat(null);
         var n_regions: usize = 0;
         var total_gpu_bytes: usize = 0;
 
@@ -545,10 +545,11 @@ pub const MetalEngine = struct {
             buf_dense = c.mtl_buf_alloc_shared(ctx, alloc_dense) orelse return error.OutOfMemory;
             dense_ptr = @ptrCast(c.mtl_buf_contents(buf_dense.?));
         } else {
-            // Compute exact tight non-overlapping zero-copy regions for Shard 0:
-            var trunk_max_end: usize = 0;
-            var split_byte: usize = 0;
-            const target_split: usize = 5600 * 1024 * 1024; // ~5.6 GiB midpoint
+            // Compute tight non-overlapping zero-copy regions for Shard 0 (handles 10 GiB IQ2, 19+ GiB IQ4 on 48 GiB Macs, etc.!)
+            // Each region is strictly <= min(MTLDevice.maxBufferLength, 5.6 GiB) and splits only at exact tensor boundaries.
+            const Span = struct { start: usize, end: usize };
+            var spans: std.ArrayList(Span) = .empty;
+            defer spans.deinit(allocator);
 
             var tit = model.tensors.iterator();
             while (tit.next()) |entry| {
@@ -559,31 +560,35 @@ pub const MetalEngine = struct {
                 if (std.mem.eql(u8, t.name, "output.weight")) continue;
                 const s: usize = @intCast(shard0.data_offset + t.rel_offset);
                 const e: usize = s + @as(usize, @intCast(t.byteSize()));
-                if (e > trunk_max_end) trunk_max_end = e;
-                if (s >= target_split and (split_byte == 0 or s < split_byte)) {
-                    split_byte = s;
-                }
+                try spans.append(allocator, .{ .start = s, .end = e });
             }
+            std.mem.sort(Span, spans.items, {}, struct {
+                fn lt(_: void, a: Span, b: Span) bool {
+                    return a.start < b.start;
+                }
+            }.lt);
 
-            if (split_byte > 0 and trunk_max_end > target_split) {
-                const r0_end = alignPageUp(split_byte);
-                const r1_start = alignPageDown(split_byte);
-                const r1_end = alignPageUp(trunk_max_end);
-                const b0 = c.mtl_buf_wrap_nocopy(ctx, base_ptr, r0_end) orelse return error.MetalNoCopyFailed;
-                regions[n_regions] = .{ .buf = b0, .abs_start = 0, .abs_end = r0_end };
+            const max_reg_bytes: usize = @intCast(@min(c.mtl_max_buffer_length(ctx), @as(u64, 5600) * 1024 * 1024));
+            if (spans.items.len > 0) {
+                var reg_start: usize = alignPageDown(spans.items[0].start);
+                var reg_end: usize = alignPageUp(spans.items[0].end);
+                for (spans.items[1..]) |sp| {
+                    const cand_end = alignPageUp(sp.end);
+                    if (cand_end - reg_start > max_reg_bytes and n_regions + 2 < regions.len) {
+                        const b = c.mtl_buf_wrap_nocopy(ctx, base_ptr + reg_start, reg_end - reg_start) orelse return error.MetalNoCopyFailed;
+                        regions[n_regions] = .{ .buf = b, .abs_start = reg_start, .abs_end = reg_end };
+                        n_regions += 1;
+                        total_gpu_bytes += (reg_end - reg_start);
+                        reg_start = alignPageDown(sp.start);
+                        reg_end = cand_end;
+                    } else if (cand_end > reg_end) {
+                        reg_end = cand_end;
+                    }
+                }
+                const b_last = c.mtl_buf_wrap_nocopy(ctx, base_ptr + reg_start, reg_end - reg_start) orelse return error.MetalNoCopyFailed;
+                regions[n_regions] = .{ .buf = b_last, .abs_start = reg_start, .abs_end = reg_end };
                 n_regions += 1;
-                total_gpu_bytes += r0_end;
-
-                const b1 = c.mtl_buf_wrap_nocopy(ctx, base_ptr + r1_start, r1_end - r1_start) orelse return error.MetalNoCopyFailed;
-                regions[n_regions] = .{ .buf = b1, .abs_start = r1_start, .abs_end = r1_end };
-                n_regions += 1;
-                total_gpu_bytes += (r1_end - r1_start);
-            } else {
-                const r0_end = alignPageUp(trunk_max_end);
-                const b0 = c.mtl_buf_wrap_nocopy(ctx, base_ptr, r0_end) orelse return error.MetalNoCopyFailed;
-                regions[n_regions] = .{ .buf = b0, .abs_start = 0, .abs_end = r0_end };
-                n_regions += 1;
-                total_gpu_bytes += r0_end;
+                total_gpu_bytes += (reg_end - reg_start);
             }
 
             // Dedicated tight region for output.weight (333 MiB)

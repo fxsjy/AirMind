@@ -259,6 +259,21 @@ pub const ParsedAssistantReply = struct {
     }
 };
 
+/// Find the next genuine `<tool_call>` tag starting at or after `from`, ignoring inline-code/quoted prose mentions like `` `<tool_call>` ``.
+fn findRealToolCallTag(buf: []const u8, from: usize) ?usize {
+    var cur = from;
+    while (cur < buf.len) {
+        const rel = std.mem.indexOf(u8, buf[cur..], "<tool_call>") orelse return null;
+        const abs = cur + rel;
+        const prev_ok = (abs == 0) or (buf[abs - 1] != '`' and buf[abs - 1] != '"' and buf[abs - 1] != '\'' and buf[abs - 1] != '\\');
+        const after = abs + "<tool_call>".len;
+        const next_ok = (after >= buf.len) or (buf[after] != '`' and buf[after] != '"' and buf[after] != '\'');
+        if (prev_ok and next_ok) return abs;
+        cur = after;
+    }
+    return null;
+}
+
 /// Parses Qwen4 `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
 /// (and fallback JSON `<tool_call>{"name":...,"arguments":...}</tool_call>`) into OpenAI tool calls!
 /// Safely rejects truncated `<tool_call>` blocks missing closing `</tool_call>` / `</parameter>`
@@ -275,16 +290,23 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
 
     var pos: usize = 0;
     while (pos < raw.len) {
-        const start_rel = std.mem.indexOf(u8, raw[pos..], "<tool_call>") orelse {
+        const abs = findRealToolCallTag(raw, pos) orelse {
             try vis.appendSlice(allocator, raw[pos..]);
             break;
         };
-        try vis.appendSlice(allocator, raw[pos .. pos + start_rel]);
-        const body_start = pos + start_rel + "<tool_call>".len;
+        const body_start = abs + "<tool_call>".len;
         const end_rel = std.mem.indexOf(u8, raw[body_start..], "</tool_call>") orelse {
-            truncated_tc = true;
-            break;
+            const rem = std.mem.trim(u8, raw[body_start..], " \t\r\n");
+            if (rem.len < 24 or std.mem.startsWith(u8, rem, "<function=")) {
+                try vis.appendSlice(allocator, raw[pos..abs]);
+                truncated_tc = true;
+                break;
+            }
+            try vis.appendSlice(allocator, raw[pos..body_start]);
+            pos = body_start;
+            continue;
         };
+        try vis.appendSlice(allocator, raw[pos..abs]);
         const block = std.mem.trim(u8, raw[body_start .. body_start + end_rel], " \t\r\n");
         pos = @min(raw.len, body_start + end_rel + "</tool_call>".len);
 
@@ -1735,7 +1757,7 @@ pub fn runRepl(
     try out.print(
         \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
         \\{s}Workspace:{s} {s}
-        \\{s}Tools:{s} {s}list_files, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
+        \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
         \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit{s}
         \\
     , .{
@@ -1979,7 +2001,8 @@ pub fn runRepl(
                     }
                     const full = ctx.raw_reply.items;
                     const tail = full[ctx.streamed_len.*..];
-                    if (std.mem.indexOf(u8, tail, "<tool_call>")) |tc_rel| {
+                    if (findRealToolCallTag(full, ctx.streamed_len.*)) |tc_abs| {
+                        const tc_rel = tc_abs - ctx.streamed_len.*;
                         if (tc_rel > 0) {
                             try ctx.out.writeAll(tail[0..tc_rel]);
                             try ctx.out.flush();
@@ -1996,7 +2019,7 @@ pub fn runRepl(
                         ctx.renderToolSpinner();
                         return;
                     }
-                    const hold: usize = "<tool_call>".len;
+                    const hold: usize = "<tool_call>".len + 2;
                     if (tail.len > hold) {
                         const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
                         if (safe > 0) {
@@ -2652,7 +2675,8 @@ fn handleConnection(
 
                     const full = ctx.raw_reply.items;
                     const tail = full[ctx.streamed_len.*..];
-                    if (std.mem.indexOf(u8, tail, "<tool_call>")) |tc_rel| {
+                    if (findRealToolCallTag(full, ctx.streamed_len.*)) |tc_abs| {
+                        const tc_rel = tc_abs - ctx.streamed_len.*;
                         // Emit any remaining visible text strictly before `<tool_call>` and switch to tool buffering!
                         if (tc_rel > 0) {
                             try ctx.emitText(tail[0..tc_rel]);
@@ -2661,8 +2685,8 @@ fn handleConnection(
                         ctx.in_tool_call.* = true;
                         return;
                     }
-                    // Keep 11-byte holdback ("<tool_call>".len) so a split `<tool_call>` tag never leaks into content!
-                    const hold: usize = "<tool_call>".len;
+                    // Keep 13-byte holdback ("<tool_call>".len + 2) so a split `<tool_call>` tag never leaks into content!
+                    const hold: usize = "<tool_call>".len + 2;
                     if (tail.len > hold) {
                         const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
                         if (safe > 0) {
@@ -2874,6 +2898,14 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     defer tres.deinit(std.testing.allocator);
     try std.testing.expect(tres.truncated_tool_call);
     try std.testing.expectEqual(@as(usize, 0), tres.tool_calls.len);
+
+    // Inline-code prose mention of `<tool_call>` must NOT be misclassified as a tool call!
+    const prose = "It parses `<tool_call>` tags cleanly in streaming mode.";
+    var pres = try parseQwen4ToolCalls(std.testing.allocator, prose);
+    defer pres.deinit(std.testing.allocator);
+    try std.testing.expect(!pres.truncated_tool_call);
+    try std.testing.expectEqual(@as(usize, 0), pres.tool_calls.len);
+    try std.testing.expectEqualStrings(prose, pres.visible_text);
 
     // Degenerate repeat loop detection (4x consecutive 5-token pattern)
     const loop_toks = [_]u32{ 1, 2, 3, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50 };

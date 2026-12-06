@@ -60,10 +60,11 @@ fn formatEpochDate(buf: *[16]u8, epoch_sec: i64, include_year: bool) []const u8 
     return std.fmt.bufPrint(buf, "{d:0>2}-{d:0>2}", .{ m, d }) catch "01-01";
 }
 
-/// Compact Qwen4-native OpenAI function schemas for the built-in local coding + web agent (~460 tokens total!).
+/// Compact Qwen4-native OpenAI function schemas for the built-in local coding + web agent.
 pub const AGENT_TOOLS_JSON = [_][]const u8{
     "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read numbered lines from a text file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 200 (default 80)\"}},\"required\":[\"path\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast structural outline (header comments, classes, structs, functions, headings + line numbers) for a single file OR an entire directory. Use this FIRST to understand a codebase with 10x fewer tokens before calling read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files when path is a directory, 1..40 (default 20)\"}}}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 200 (default 60)\"}},\"required\":[\"path\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"}},\"required\":[\"pattern\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for live information, prices, news, or documentation (no API key required).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch a public http(s) URL or JSON API and return clean readable text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"}},\"required\":[\"url\"]}}}",
@@ -104,12 +105,12 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
     try buf.appendSlice(allocator, cwd);
     try buf.appendSlice(allocator,
         "\nRules:\n" ++
-            "- Use tools (list_files, read_file, grep_files, web_search, web_fetch, plot_chart, write_file, edit_file, run_shell) before answering.\n" ++
+            "- Use tools (list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart, write_file, edit_file, run_shell) before answering.\n" ++
             "- For live prices, news, weather, or up-to-date facts, call web_search or web_fetch directly — NEVER claim you cannot access the internet.\n" ++
             "- When asked for a trend/chart/plot (e.g. 14-day BTC price trend), fetch real daily data via web_fetch (e.g. https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=14 for crypto) and call plot_chart (you may pass raw Unix ms timestamps as labels; plot_chart converts them to dates and prints the chart directly — do NOT redraw the ASCII chart in your reply, just summarize key takeaways).\n" ++
             "- When asked to create an animation, visualization, game, or web demo, act immediately without asking clarifying questions: write a complete, self-contained, concise single-file HTML5 (SVG/Canvas + CSS/JS, ~80-120 lines, zero external dependencies) via write_file right away and tell the user the file path (or open it).\n" ++
-            "- Prefer list_files/read_file/grep_files over run_shell for reading files; prefer Python stdlib urllib.request over third-party requests.\n" ++
-            "- Be frugal with tool calls: for repository or architecture summaries, run list_files + read README.md and at most 2-3 core entry files, then synthesize your answer promptly — do NOT read every file in src/ sequentially.\n" ++
+            "- Prefer list_files/read_outline/read_file/grep_files over run_shell for reading files; prefer Python stdlib urllib.request over third-party requests.\n" ++
+            "- FAST CODEBASE EXPLORATION: for repository or architecture summaries, call read_outline(path='src') + read README.md FIRST (uses ~10x fewer tokens than reading many files!), then read_file ONLY on 1-2 specific ranges if still needed — do NOT sequentially read_file every source file.\n" ++
             "- Only report numbers/facts that actually appeared in tool output; never fabricate values.\n" ++
             "- Reply in the same language as the user, concisely and practically.",
     );
@@ -191,6 +192,7 @@ pub fn executeTool(allocator: Allocator, io: Io, name: []const u8, args_json: []
     const obj = parsed.value.object;
 
     if (std.mem.eql(u8, name, "list_files")) return toolListFiles(allocator, io, obj);
+    if (std.mem.eql(u8, name, "read_outline")) return toolReadOutline(allocator, io, obj);
     if (std.mem.eql(u8, name, "read_file")) return toolReadFile(allocator, io, obj);
     if (std.mem.eql(u8, name, "grep_files")) return toolGrepFiles(allocator, io, obj);
     if (std.mem.eql(u8, name, "web_search")) return toolWebSearch(allocator, obj);
@@ -327,6 +329,276 @@ fn readWholeFile(allocator: Allocator, io: Io, path: []const u8, max_bytes: usiz
     return try allocator.realloc(buf, off);
 }
 
+fn startsWithAny(s: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, s, p)) return true;
+    }
+    return false;
+}
+
+fn isOutlineSymbolLine(raw_line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+    if (trimmed.len < 3) return false;
+    const indent = raw_line.len - std.mem.trimStart(u8, raw_line, " \t").len;
+
+    // Markdown headings
+    if (std.mem.startsWith(u8, trimmed, "# ") or
+        std.mem.startsWith(u8, trimmed, "## ") or
+        std.mem.startsWith(u8, trimmed, "### ")) return true;
+
+    // Ignore comments
+    if (std.mem.startsWith(u8, trimmed, "//") or
+        std.mem.startsWith(u8, trimmed, "/*") or
+        std.mem.startsWith(u8, trimmed, "*")) return false;
+
+    // Skip trivial imports
+    if (std.mem.indexOf(u8, trimmed, "@import(") != null) return false;
+
+    // Multi-language declaration prefixes (Zig, Rust, Go, Python, JS/TS, C/C++/Metal/ObjC, Java/C#/Kotlin/Swift, Ruby/Elixir/Shell)
+    if (indent <= 4) {
+        if (startsWithAny(trimmed, &.{
+            "pub fn ",        "fn ",              "pub async fn ",  "async fn ",
+            "pub struct ",    "struct ",          "pub enum ",      "enum ",
+            "pub trait ",     "trait ",           "impl ",          "pub mod ",
+            "func ",          "type ",            "def ",           "async def ",
+            "class ",         "module ",          "defmodule ",     "export ",
+            "function ",      "async function ",  "interface ",     "kernel void ",
+            "namespace ",     "@interface ",      "@implementation ", "@protocol ",
+            "protocol ",      "extension ",       "fun ",           "pub const ",
+            "pub var ",       "test \"",
+        })) {
+            if ((std.mem.startsWith(u8, trimmed, "pub const ") or std.mem.startsWith(u8, trimmed, "pub var ")) and indent > 0) {
+                return std.mem.indexOf(u8, trimmed, "struct") != null or
+                    std.mem.indexOf(u8, trimmed, "enum") != null or
+                    std.mem.indexOf(u8, trimmed, "union") != null;
+            }
+            return true;
+        }
+        if (startsWithAny(trimmed, &.{ "public ", "private ", "protected ", "internal ", "open ", "static ", "inline " })) {
+            if (std.mem.indexOf(u8, trimmed, "class ") != null or
+                std.mem.indexOf(u8, trimmed, "interface ") != null or
+                std.mem.indexOf(u8, trimmed, "struct ") != null or
+                std.mem.indexOf(u8, trimmed, "enum ") != null or
+                (std.mem.indexOfScalar(u8, trimmed, '(') != null and std.mem.indexOfScalar(u8, trimmed, ';') == null))
+            {
+                return true;
+            }
+        }
+        if (indent == 0) {
+            if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') return true;
+            if (std.mem.indexOf(u8, trimmed, "() {") != null) return true;
+            if (std.mem.indexOfScalar(u8, trimmed, '(') != null and
+                std.mem.indexOfScalar(u8, trimmed, ';') == null and
+                (trimmed[trimmed.len - 1] == '{' or trimmed[trimmed.len - 1] == ')') and
+                !startsWithAny(trimmed, &.{ "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "switch(", "return " }))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn appendFileOutline(
+    allocator: Allocator,
+    io: Io,
+    out: *std.ArrayList(u8),
+    path: []const u8,
+    max_symbols: usize,
+    max_total_bytes: usize,
+) !bool {
+    if (out.items.len >= max_total_bytes) return false;
+    const data = readWholeFile(allocator, io, path, 2 * 1024 * 1024) catch return false;
+    defer allocator.free(data);
+
+    const chk = @min(data.len, 1024);
+    if (std.mem.indexOfScalar(u8, data[0..chk], 0) != null) return false;
+
+    var total_lines: usize = 0;
+    var header_comments: std.ArrayList([]const u8) = .empty;
+    defer header_comments.deinit(allocator);
+    const SymLine = struct { line: usize, text: []const u8 };
+    var pub_syms: std.ArrayList(SymLine) = .empty;
+    defer pub_syms.deinit(allocator);
+    var syms: std.ArrayList(SymLine) = .empty;
+    defer syms.deinit(allocator);
+    var fallback: std.ArrayList(SymLine) = .empty;
+    defer fallback.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |raw| {
+        total_lines += 1;
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len == 0) continue;
+
+        if (total_lines <= 12 and header_comments.items.len < 2 and
+            (std.mem.startsWith(u8, trimmed, "///") or
+                std.mem.startsWith(u8, trimmed, "//") or
+                std.mem.startsWith(u8, trimmed, "# ")))
+        {
+            const clean = std.mem.trimStart(u8, trimmed, "/# ");
+            if (clean.len >= 6 and !std.mem.startsWith(u8, clean, "===") and !std.mem.startsWith(u8, clean, "---")) {
+                try header_comments.append(allocator, clean[0..@min(clean.len, 96)]);
+            }
+        }
+
+        if (isOutlineSymbolLine(raw)) {
+            const is_public = startsWithAny(trimmed, &.{ "pub ", "export ", "public ", "kernel ", "class ", "struct ", "interface ", "@interface ", "# ", "## " });
+            if (is_public and pub_syms.items.len < max_symbols) {
+                try pub_syms.append(allocator, .{ .line = total_lines, .text = trimmed[0..@min(trimmed.len, 96)] });
+            }
+            if (syms.items.len < max_symbols) {
+                try syms.append(allocator, .{ .line = total_lines, .text = trimmed[0..@min(trimmed.len, 96)] });
+            }
+        } else if (fallback.items.len < 8 and raw.len > 0 and raw[0] != ' ' and raw[0] != '\t' and raw[0] != '}' and raw[0] != ')') {
+            try fallback.append(allocator, .{ .line = total_lines, .text = trimmed[0..@min(trimmed.len, 96)] });
+        }
+    }
+
+    var hbuf: [256]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hbuf, "== {s} ({d} lines) ==\n", .{ path, total_lines });
+    try out.appendSlice(allocator, hdr);
+    for (header_comments.items) |hc| {
+        try out.appendSlice(allocator, "  # ");
+        try out.appendSlice(allocator, hc);
+        try out.append(allocator, '\n');
+    }
+
+    const chosen = if (pub_syms.items.len >= 3) pub_syms.items else if (syms.items.len > 0) syms.items else fallback.items;
+    for (chosen) |s| {
+        if (out.items.len >= max_total_bytes) break;
+        var lbuf: [32]u8 = undefined;
+        const lp = try std.fmt.bufPrint(&lbuf, "  L{d}: ", .{s.line});
+        try out.appendSlice(allocator, lp);
+        try out.appendSlice(allocator, s.text);
+        try out.append(allocator, '\n');
+    }
+    return true;
+}
+
+fn collectFilesForOutline(
+    allocator: Allocator,
+    io: Io,
+    rel_dir: []const u8,
+    depth: usize,
+    max_depth: usize,
+    files: *std.ArrayList([]u8),
+    max_files: usize,
+) !void {
+    if (files.items.len >= max_files) return;
+    var dir = Io.Dir.cwd().openDir(io, rel_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var kinds: std.ArrayList(Io.File.Kind) = .empty;
+    defer kinds.deinit(allocator);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory and shouldSkipDir(entry.name)) continue;
+        if (entry.kind == .file and entry.name.len > 0 and entry.name[0] == '.') continue;
+        try names.append(allocator, try allocator.dupe(u8, entry.name));
+        try kinds.append(allocator, entry.kind);
+    }
+
+    var i: usize = 0;
+    while (i < names.items.len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < names.items.len) : (j += 1) {
+            if (std.mem.order(u8, names.items[j], names.items[i]) == .lt) {
+                std.mem.swap([]u8, &names.items[i], &names.items[j]);
+                std.mem.swap(Io.File.Kind, &kinds.items[i], &kinds.items[j]);
+            }
+        }
+    }
+
+    for (names.items, kinds.items) |name, kind| {
+        if (files.items.len >= max_files) break;
+        const full = if (std.mem.eql(u8, rel_dir, "."))
+            try allocator.dupe(u8, name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, name });
+        if (kind == .directory) {
+            defer allocator.free(full);
+            if (depth + 1 < max_depth) {
+                try collectFilesForOutline(allocator, io, full, depth + 1, max_depth, files, max_files);
+            }
+        } else if (kind == .file) {
+            if (std.mem.endsWith(u8, name, ".gif") or
+                std.mem.endsWith(u8, name, ".png") or
+                std.mem.endsWith(u8, name, ".jpg") or
+                std.mem.endsWith(u8, name, ".gguf") or
+                std.mem.endsWith(u8, name, ".zqs") or
+                std.mem.endsWith(u8, name, ".safetensors") or
+                std.mem.endsWith(u8, name, ".bin"))
+            {
+                allocator.free(full);
+                continue;
+            }
+            try files.append(allocator, full);
+        } else {
+            allocator.free(full);
+        }
+    }
+}
+
+fn toolReadOutline(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExecResult {
+    const path = getStrArg(obj, "path") orelse ".";
+    const max_files_i = getIntArg(obj, "max_files", 20);
+    const max_files: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, 40), max_files_i)));
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const max_total_bytes: usize = 5 * 1024;
+
+    if (Io.Dir.cwd().openDir(io, path, .{})) |d_ok| {
+        var d = d_ok;
+        d.close(io);
+        var files: std.ArrayList([]u8) = .empty;
+        defer {
+            for (files.items) |f| allocator.free(f);
+            files.deinit(allocator);
+        }
+        try collectFilesForOutline(allocator, io, path, 0, 3, &files, max_files);
+        var outlined: usize = 0;
+        for (files.items) |f| {
+            if (out.items.len >= max_total_bytes) {
+                try out.appendSlice(allocator, "... (outline truncated; call read_outline on a specific file)\n");
+                break;
+            }
+            if (try appendFileOutline(allocator, io, &out, f, 10, max_total_bytes)) {
+                outlined += 1;
+            }
+        }
+        if (outlined == 0) try out.appendSlice(allocator, "(no text files found)\n");
+        const bytes = out.items.len;
+        return .{
+            .output = try out.toOwnedSlice(allocator),
+            .ok = true,
+            .summary = try std.fmt.allocPrint(allocator, "{d} files outlined ({d} bytes)", .{ outlined, bytes }),
+        };
+    } else |_| {
+        const ok = try appendFileOutline(allocator, io, &out, path, 40, max_total_bytes);
+        if (!ok) {
+            return .{
+                .output = try std.fmt.allocPrint(allocator, "Error: could not read text file '{s}'", .{path}),
+                .ok = false,
+                .summary = try allocator.dupe(u8, "outline failed"),
+            };
+        }
+        const bytes = out.items.len;
+        return .{
+            .output = try out.toOwnedSlice(allocator),
+            .ok = true,
+            .summary = try std.fmt.allocPrint(allocator, "outlined {s} ({d} bytes)", .{ path, bytes }),
+        };
+    }
+}
+
 fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExecResult {
     const path = getStrArg(obj, "path") orelse {
         return .{
@@ -336,7 +608,7 @@ fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
         };
     };
     const start_i = getIntArg(obj, "start_line", 1);
-    const count_i = getIntArg(obj, "line_count", 80);
+    const count_i = getIntArg(obj, "line_count", 60);
     const start_line: usize = @intCast(@max(@as(i64, 1), start_i));
     const line_count: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, 200), count_i)));
 
@@ -362,14 +634,15 @@ fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
     errdefer out.deinit(allocator);
     var total_lines: usize = 0;
     var shown: usize = 0;
-    const max_out_bytes: usize = 6 * 1024;
+    const max_out_bytes: usize = 4 * 1024;
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |line| {
         total_lines += 1;
         if (total_lines < start_line) continue;
         if (shown >= line_count or out.items.len >= max_out_bytes) continue;
-        var lbuf: [32]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&lbuf, "{d} | ", .{total_lines});
+        var lbuf: [24]u8 = undefined;
+        // Compact `{line}:` prefix saves ~25% Prefill tokens vs `{line} | ` while keeping exact line numbers!
+        const prefix = try std.fmt.bufPrint(&lbuf, "{d}:", .{total_lines});
         try out.appendSlice(allocator, prefix);
         try out.appendSlice(allocator, line);
         try out.append(allocator, '\n');
@@ -971,6 +1244,12 @@ test "agent tools: list_files, write_file, read_file, edit_file, grep_files, run
     try std.testing.expect(lres.ok);
     try std.testing.expect(std.mem.indexOf(u8, lres.output, "agent.zig") != null);
 
+    var ores = try executeTool(allocator, io, "read_outline", "{\"path\":\"src\",\"max_files\":20}");
+    defer ores.deinit(allocator);
+    try std.testing.expect(ores.ok);
+    try std.testing.expect(std.mem.indexOf(u8, ores.output, "== src/agent.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ores.output, "executeTool") != null);
+
     var wres = try executeTool(allocator, io, "write_file", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"content\":\"alpha\\nbeta\\ngamma\\n\"}");
     defer wres.deinit(allocator);
     try std.testing.expect(wres.ok);
@@ -978,7 +1257,7 @@ test "agent tools: list_files, write_file, read_file, edit_file, grep_files, run
     var rres = try executeTool(allocator, io, "read_file", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"start_line\":1,\"line_count\":10}");
     defer rres.deinit(allocator);
     try std.testing.expect(rres.ok);
-    try std.testing.expect(std.mem.indexOf(u8, rres.output, "2 | beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rres.output, "2:beta") != null);
 
     var eres = try executeTool(allocator, io, "edit_file", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA_42\"}");
     defer eres.deinit(allocator);

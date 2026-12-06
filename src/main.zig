@@ -824,13 +824,17 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        // Detect IQ2 model -> Default to Zero-Cost SIMD min_p=0.05 + repeat_penalty=1.05!
+        // Apply clean anti-repetition sampling defaults in interactive REPL/Agent for ALL models (IQ2 & IQ4!)
+        // so 4-bit Macs don't fall into greedy temp=0.0 SVG/CSS repetition loops (unless user explicitly asks for `--temp 0` or `--spec`).
         const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
             std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
-        if (is_iq2_model) {
+        if (!is_serve and !use_spec) {
             if (!min_p_explicit) min_p = 0.05;
             if (!repeat_explicit) repeat_penalty = 1.05;
-            if (!temp_explicit and !is_serve) temp = 0.4;
+            if (!temp_explicit) temp = 0.4;
+        } else if (is_iq2_model) {
+            if (!min_p_explicit) min_p = 0.05;
+            if (!repeat_explicit) repeat_penalty = 1.05;
         }
         if (deep_mode) {
             no_think = false;

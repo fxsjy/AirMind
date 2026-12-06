@@ -428,12 +428,12 @@ pub const TURBO_CALIB_TEXT =
     "Math: 100 = 12 * 8 + 4, 7^2 = 49 = 10 mod 13, 7^4 = 100 = 9 mod 13. Final answer: 401 and 9.\n" ++
     "中文说明：在 Apple M4 统一内存架构下，通过硬件 simdgroup_matrix 矩阵乘、热点专家常驻缓存与投机解码，可以大幅提升本地大模型推理吞吐与代码生成效率。<|im_end|>\n";
 
-/// Detects degenerate verbatim token loops (e.g. a 4..32 token pattern repeating 4x consecutively),
-/// preventing 2-bit models from burning 3,072 tokens in an infinite loop on dense SVG/HTML.
+/// Detects degenerate verbatim token loops (e.g. a 4..64 token pattern repeating 4x consecutively),
+/// preventing models from burning max_tokens in an infinite loop on dense SVG/HTML.
 pub fn hasDegenerateRepeatLoop(tokens: []const u32) bool {
     const n = tokens.len;
     var period: usize = 4;
-    while (period <= 32) : (period += 1) {
+    while (period <= 64) : (period += 1) {
         if (n < period * 4) break;
         const tail = tokens[n - period .. n];
         if (std.mem.eql(u32, tail, tokens[n - period * 2 .. n - period]) and

@@ -1,0 +1,2773 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const gguf = @import("gguf.zig");
+const quant = @import("quant.zig");
+const tokenizer = @import("tokenizer.zig");
+const sampler = @import("sampler.zig");
+const qwen4 = @import("qwen4.zig");
+const loop4hc = @import("loop4hc.zig");
+const agent = @import("agent.zig");
+const metal = if (builtin.os.tag == .macos) @import("metal.zig") else struct {};
+
+pub const GenParams = struct {
+    max_tokens: usize = 256,
+    temperature: f32 = 0.0,
+    top_k: usize = 20,
+    top_p: f32 = 0.95,
+    min_p: f32 = 0.0,
+    repeat_penalty: f32 = 1.0,
+    presence_penalty: f32 = 0.0,
+    repeat_last_n: usize = 64,
+    think_budget: usize = 0, // 0 = unlimited; >0 cleanly closes </think> after N thinking tokens
+    seed: u64 = 42,
+    mtp_k: usize = 2,
+    use_spec: bool = true,
+    show_progress: bool = false,
+    stop_seqs: []const []const u8 = &.{},
+};
+
+pub const GenStats = struct {
+    prompt_tokens: usize = 0,
+    cached_tokens: usize = 0,
+    prefill_tokens: usize = 0,
+    completion_tokens: usize = 0,
+    prefill_ms: f64 = 0.0,
+    prefill_gpu_ms: f64 = 0.0,
+    decode_ms: f64 = 0.0,
+    decode_gpu_ms: f64 = 0.0,
+    spec_accepted: usize = 0,
+    finish_reason: []const u8 = "stop",
+};
+
+pub const ToolCallMsg = struct {
+    id: []const u8 = "",
+    name: []const u8,
+    arguments_json: []const u8,
+};
+
+pub const ChatMessage = struct {
+    role: []const u8,
+    content: []const u8,
+    tool_calls: []const ToolCallMsg = &.{},
+};
+
+/// Returns the largest prefix length of `bytes` that ends on a complete UTF-8 codepoint boundary.
+/// Any trailing 1..3 bytes of an incomplete multi-byte character remain buffered until the next token.
+pub fn validUtf8PrefixLen(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    // Scan at most 3 bytes back from the end for a leading byte of an incomplete sequence.
+    const max_back = @min(bytes.len, 3);
+    var back: usize = 1;
+    while (back <= max_back) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b < 0x80) return bytes.len; // ASCII -> complete
+        if ((b & 0xC0) == 0xC0) {
+            // Leading byte found at `bytes.len - back`
+            const seq_len: usize = if ((b & 0xE0) == 0xC0)
+                2
+            else if ((b & 0xF0) == 0xE0)
+                3
+            else if ((b & 0xF8) == 0xF0)
+                4
+            else
+                return bytes.len; // invalid byte, flush as-is
+            if (back < seq_len) return bytes.len - back;
+            return bytes.len;
+        }
+    }
+    return bytes.len;
+}
+
+/// Write a JSON-escaped string (including surrounding quotes) to `w`.
+pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            else => {
+                if (ch < 0x20) {
+                    try w.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try w.writeByte(ch);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// Write any `std.json.Value` as compact JSON to `w`.
+fn writeJsonValue(w: *Io.Writer, val: std.json.Value) !void {
+    switch (val) {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |i| try w.print("{d}", .{i}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| try writeJsonString(w, s),
+        .array => |arr| {
+            try w.writeByte('[');
+            for (arr.items, 0..) |item, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try writeJsonValue(w, item);
+            }
+            try w.writeByte(']');
+        },
+        .object => |obj| {
+            try w.writeByte('{');
+            var it = obj.iterator();
+            var first = true;
+            while (it.next()) |kv| {
+                if (!first) try w.writeByte(',');
+                first = false;
+                try writeJsonString(w, kv.key_ptr.*);
+                try w.writeByte(':');
+                try writeJsonValue(w, kv.value_ptr.*);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+/// Format an array of ChatMessages (and optional OpenAI tool JSON specs) into official Qwen4 ChatML format.
+pub fn formatChatPromptWithTools(
+    allocator: Allocator,
+    messages: []const ChatMessage,
+    tools_json: []const []const u8,
+    no_think: bool,
+) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
+    try buf.appendSlice(allocator, if (no_think) "off" else "high");
+    try buf.appendSlice(allocator, ".");
+    if (tools_json.len > 0) {
+        try buf.appendSlice(allocator,
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" ++
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for (tools_json) |tj| {
+            try buf.appendSlice(allocator, tj);
+            try buf.append(allocator, '\n');
+        }
+        try buf.appendSlice(allocator,
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n" ++
+                "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+    }
+    try buf.appendSlice(allocator, "<|im_end|>\n");
+
+    for (messages) |msg| {
+        const eff_role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+        try buf.appendSlice(allocator, "<|im_start|>");
+        try buf.appendSlice(allocator, eff_role);
+        try buf.append(allocator, '\n');
+        if (std.mem.eql(u8, eff_role, "assistant")) {
+            const trimmed = std.mem.trim(u8, msg.content, " \t\r\n");
+            if (std.mem.startsWith(u8, trimmed, "<think>")) {
+                try buf.appendSlice(allocator, trimmed);
+            } else if (std.mem.indexOf(u8, trimmed, "</think>") != null) {
+                // Generated in --think mode (prompt already had opening `<think>`): restore exact prefix!
+                try buf.appendSlice(allocator, "<think>");
+                try buf.appendSlice(allocator, trimmed);
+            } else {
+                try buf.appendSlice(allocator, "<think></think>");
+                try buf.appendSlice(allocator, trimmed);
+            }
+            for (msg.tool_calls) |tc| {
+                try buf.appendSlice(allocator, "<tool_call>\n<function=");
+                try buf.appendSlice(allocator, tc.name);
+                try buf.appendSlice(allocator, ">\n");
+                if (tc.arguments_json.len > 0) {
+                    if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments_json, .{})) |parsed_args| {
+                        defer parsed_args.deinit();
+                        if (parsed_args.value == .object) {
+                            var it = parsed_args.value.object.iterator();
+                            while (it.next()) |kv| {
+                                try buf.appendSlice(allocator, "<parameter=");
+                                try buf.appendSlice(allocator, kv.key_ptr.*);
+                                try buf.appendSlice(allocator, ">\n");
+                                if (kv.value_ptr.* == .string) {
+                                    try buf.appendSlice(allocator, kv.value_ptr.string);
+                                } else {
+                                    var aw: Io.Writer.Allocating = .init(allocator);
+                                    defer aw.deinit();
+                                    try writeJsonValue(&aw.writer, kv.value_ptr.*);
+                                    try buf.appendSlice(allocator, aw.written());
+                                }
+                                try buf.appendSlice(allocator, "\n</parameter>\n");
+                            }
+                        }
+                    } else |_| {}
+                }
+                try buf.appendSlice(allocator, "</function>\n</tool_call>");
+            }
+            try buf.appendSlice(allocator, "<|im_end|>\n");
+        } else if (std.mem.eql(u8, eff_role, "tool")) {
+            try buf.appendSlice(allocator, msg.content);
+            try buf.appendSlice(allocator, "\n<|im_end|>\n");
+        } else {
+            try buf.appendSlice(allocator, msg.content);
+            try buf.appendSlice(allocator, "<|im_end|>\n");
+        }
+    }
+    try buf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
+    if (no_think) {
+        try buf.appendSlice(allocator, "</think>");
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Format an array of ChatMessages into Qwen4 ChatML format.
+pub fn formatChatPrompt(
+    allocator: Allocator,
+    messages: []const ChatMessage,
+    no_think: bool,
+) ![]u8 {
+    return formatChatPromptWithTools(allocator, messages, &.{}, no_think);
+}
+
+pub const ParsedToolCall = struct {
+    name: []u8,
+    arguments_json: []u8,
+
+    pub fn deinit(self: *ParsedToolCall, allocator: Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.arguments_json);
+    }
+};
+
+pub const ParsedAssistantReply = struct {
+    visible_text: []u8,
+    tool_calls: []ParsedToolCall,
+
+    pub fn deinit(self: *ParsedAssistantReply, allocator: Allocator) void {
+        allocator.free(self.visible_text);
+        for (self.tool_calls) |*tc| tc.deinit(allocator);
+        allocator.free(self.tool_calls);
+    }
+};
+
+/// Parses Qwen4 `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
+/// (and fallback JSON `<tool_call>{"name":...,"arguments":...}</tool_call>`) into OpenAI tool calls!
+pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssistantReply {
+    var vis: std.ArrayList(u8) = .empty;
+    errdefer vis.deinit(allocator);
+    var calls: std.ArrayList(ParsedToolCall) = .empty;
+    errdefer {
+        for (calls.items) |*tc| tc.deinit(allocator);
+        calls.deinit(allocator);
+    }
+
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const start_rel = std.mem.indexOf(u8, raw[pos..], "<tool_call>") orelse {
+            try vis.appendSlice(allocator, raw[pos..]);
+            break;
+        };
+        try vis.appendSlice(allocator, raw[pos .. pos + start_rel]);
+        const body_start = pos + start_rel + "<tool_call>".len;
+        const end_rel = std.mem.indexOf(u8, raw[body_start..], "</tool_call>") orelse (raw.len - body_start);
+        const block = std.mem.trim(u8, raw[body_start .. body_start + end_rel], " \t\r\n");
+        pos = @min(raw.len, body_start + end_rel + "</tool_call>".len);
+
+        if (std.mem.indexOf(u8, block, "<function=")) |fn_s| {
+            const name_start = fn_s + "<function=".len;
+            const name_end_rel = std.mem.indexOfScalar(u8, block[name_start..], '>') orelse continue;
+            const fn_name = std.mem.trim(u8, block[name_start .. name_start + name_end_rel], " \t\r\n");
+            if (fn_name.len == 0) continue;
+
+            const params_region_start = name_start + name_end_rel + 1;
+            const fn_end_rel = std.mem.indexOf(u8, block[params_region_start..], "</function>") orelse (block.len - params_region_start);
+            const params_region = block[params_region_start .. params_region_start + fn_end_rel];
+
+            var aw: Io.Writer.Allocating = .init(allocator);
+            defer aw.deinit();
+            const jw = &aw.writer;
+            try jw.writeByte('{');
+            var ppos: usize = 0;
+            var first_param = true;
+            while (ppos < params_region.len) {
+                const ps_rel = std.mem.indexOf(u8, params_region[ppos..], "<parameter=") orelse break;
+                const k_start = ppos + ps_rel + "<parameter=".len;
+                const k_end_rel = std.mem.indexOfScalar(u8, params_region[k_start..], '>') orelse break;
+                const pkey = std.mem.trim(u8, params_region[k_start .. k_start + k_end_rel], " \t\r\n");
+                const v_start = k_start + k_end_rel + 1;
+                const pe_rel = std.mem.indexOf(u8, params_region[v_start..], "</parameter>") orelse break;
+                var pval = params_region[v_start .. v_start + pe_rel];
+                // Strip the single template newline right after '>' and before '</parameter>'
+                if (pval.len > 0 and pval[0] == '\r') pval = pval[1..];
+                if (pval.len > 0 and pval[0] == '\n') pval = pval[1..];
+                if (pval.len > 0 and pval[pval.len - 1] == '\n') pval = pval[0 .. pval.len - 1];
+                if (pval.len > 0 and pval[pval.len - 1] == '\r') pval = pval[0 .. pval.len - 1];
+
+                if (!first_param) try jw.writeByte(',');
+                first_param = false;
+                try writeJsonString(jw, pkey);
+                try jw.writeByte(':');
+                // Preserve valid JSON primitives/arrays/objects (except bare strings which aren't quoted)
+                const vtrim = std.mem.trim(u8, pval, " \t\r\n");
+                const maybe_json = vtrim.len > 0 and (vtrim[0] == '{' or vtrim[0] == '[' or
+                    std.mem.eql(u8, vtrim, "true") or std.mem.eql(u8, vtrim, "false") or std.mem.eql(u8, vtrim, "null") or
+                    (vtrim[0] == '-' or (vtrim[0] >= '0' and vtrim[0] <= '9')));
+                var wrote_raw = false;
+                if (maybe_json) {
+                    if (std.json.parseFromSlice(std.json.Value, allocator, vtrim, .{})) |pv| {
+                        pv.deinit();
+                        try jw.writeAll(vtrim);
+                        wrote_raw = true;
+                    } else |_| {}
+                }
+                if (!wrote_raw) {
+                    try writeJsonString(jw, pval);
+                }
+                ppos = v_start + pe_rel + "</parameter>".len;
+            }
+            try jw.writeByte('}');
+
+            try calls.append(allocator, .{
+                .name = try allocator.dupe(u8, fn_name),
+                .arguments_json = try allocator.dupe(u8, aw.written()),
+            });
+        } else if (block.len > 0 and block[0] == '{') {
+            // Fallback JSON format: {"name": "...", "arguments": {...}}
+            if (std.json.parseFromSlice(std.json.Value, allocator, block, .{})) |pv| {
+                defer pv.deinit();
+                if (pv.value == .object) {
+                    if (pv.value.object.get("name")) |nv| {
+                        if (nv == .string and nv.string.len > 0) {
+                            var aw: Io.Writer.Allocating = .init(allocator);
+                            defer aw.deinit();
+                            if (pv.value.object.get("arguments")) |av| {
+                                if (av == .string) {
+                                    try aw.writer.writeAll(av.string);
+                                } else {
+                                    try writeJsonValue(&aw.writer, av);
+                                }
+                            } else {
+                                try aw.writer.writeAll("{}");
+                            }
+                            try calls.append(allocator, .{
+                                .name = try allocator.dupe(u8, nv.string),
+                                .arguments_json = try allocator.dupe(u8, aw.written()),
+                            });
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+    }
+
+    return .{
+        .visible_text = try vis.toOwnedSlice(allocator),
+        .tool_calls = try calls.toOwnedSlice(allocator),
+    };
+}
+
+pub const TURBO_CALIB_TEXT =
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+    "<|im_start|>user\nWrite a Zig binary search, explain inclusion-exclusion for 1..1000 divisible by 3 or 5 not 15, " ++
+    "compute 7^100 mod 13 using Fermat's Little Theorem, and summarize Apple Silicon Metal GPU optimization in Chinese.<|im_end|>\n" ++
+    "<|im_start|>assistant\n<think></think>" ++
+    "```zig\npub fn binarySearch(comptime T: type, items: []const T, target: T) ?usize {\n" ++
+    "    var lo: usize = 0; var hi: usize = items.len;\n" ++
+    "    while (lo < hi) { const mid = lo + (hi - lo) / 2; if (items[mid] == target) return mid; if (items[mid] < target) lo = mid + 1 else hi = mid; }\n" ++
+    "    return null;\n}\n```\n" ++
+    "```python\ndef solve(n: int) -> int:\n    return n // 3 + n // 5 - 2 * (n // 15)\n```\n" ++
+    "Math: 100 = 12 * 8 + 4, 7^2 = 49 = 10 mod 13, 7^4 = 100 = 9 mod 13. Final answer: 401 and 9.\n" ++
+    "中文说明：在 Apple M4 统一内存架构下，通过硬件 simdgroup_matrix 矩阵乘、热点专家常驻缓存与投机解码，可以大幅提升本地大模型推理吞吐与代码生成效率。<|im_end|>\n";
+
+/// Unified resident inference session with exact token-prefix KV/GDN state caching.
+pub const Session = struct {
+    allocator: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    cfg: qwen4.Config,
+    max_ctx: usize,
+    use_gpu: bool,
+    cpu_weights: ?qwen4.Weights = null,
+    cpu_state: ?qwen4.RunState = null,
+    cpu_pool: ?*quant.ThreadPool = null,
+    gpu_eng: if (builtin.os.tag == .macos) ?metal.MetalEngine else ?void = null,
+    /// Exact sequence of tokens already fed into the engine (`fed_tokens.items.len == engine.pos`).
+    fed_tokens: std.ArrayList(u32) = .empty,
+    /// Saved background state snapshot (protects Main Agent's multi-thousand-token KV/GDN cache
+    /// when `fx` safety reviewer or title helper interleaves a different prompt in `serve` mode!).
+    enable_snapshots: bool = false,
+    saved_tokens: std.ArrayList(u32) = .empty,
+    saved_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
+    /// Pre-decode checkpoint saved right after any large (>=256 tok) prefill so even a 1-byte
+    /// formatting diff in the assistant's tool_calls reply never wipes a 4,500-token system prompt!
+    prompt_tokens_snap: std.ArrayList(u32) = .empty,
+    prompt_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
+
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        model: *const gguf.GgufModel,
+        tok: *const tokenizer.Tokenizer,
+        cfg: qwen4.Config,
+        max_ctx: usize,
+        use_gpu: bool,
+        n_threads: usize,
+        enable_mtp: bool,
+        loop_cfg: loop4hc.LoopConfig,
+        cache_mb_override: usize,
+        turbo_mode: bool,
+    ) !Session {
+        var s = Session{
+            .allocator = allocator,
+            .tok = tok,
+            .cfg = cfg,
+            .max_ctx = max_ctx,
+            .use_gpu = use_gpu and (builtin.os.tag == .macos),
+        };
+        if (builtin.os.tag == .macos and s.use_gpu) {
+            const has_loop = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
+            const mtp_on = enable_mtp and !has_loop;
+            // Resident server/repl sizing: 256-tok chunk with MTP/Loop or 512-tok without.
+            const prefill_hint: usize = if (mtp_on or has_loop) @min(256, max_ctx) else @min(512, max_ctx);
+            var eng = try metal.MetalEngine.init(allocator, model, cfg, max_ctx, mtp_on, prefill_hint, cache_mb_override);
+            errdefer eng.deinit();
+            if (has_loop) {
+                const pack = try loop4hc.Loop4HcPack.loadFromFile(allocator, io, loop_cfg);
+                try eng.attachLoop4Hc(pack);
+            }
+            if (turbo_mode and eng.exp_cache != null) {
+                eng.setTurboMode(true);
+            }
+            s.gpu_eng = eng;
+        } else {
+            s.cpu_weights = try qwen4.Weights.load(allocator, model, &s.cfg);
+            s.cpu_state = try qwen4.RunState.init(allocator, s.cfg, max_ctx);
+            s.cpu_pool = try quant.ThreadPool.init(allocator, n_threads);
+        }
+        return s;
+    }
+
+    pub fn deinit(self: *Session) void {
+        self.fed_tokens.deinit(self.allocator);
+        self.saved_tokens.deinit(self.allocator);
+        self.prompt_tokens_snap.deinit(self.allocator);
+        if (builtin.os.tag == .macos) {
+            if (self.saved_snap) |*sn| sn.deinit(self.allocator);
+            if (self.prompt_snap) |*sn| sn.deinit(self.allocator);
+            if (self.gpu_eng) |*g| g.deinit();
+        }
+        if (self.cpu_pool) |p| p.deinit();
+        if (self.cpu_state) |*st| st.deinit();
+        if (self.cpu_weights) |*w| w.deinit();
+    }
+
+    pub fn reset(self: *Session) void {
+        self.fed_tokens.clearRetainingCapacity();
+        if (builtin.os.tag == .macos) {
+            if (self.gpu_eng) |*g| g.reset();
+        }
+        if (self.cpu_state) |*st| st.reset();
+    }
+
+    pub fn currentPos(self: *const Session) usize {
+        return self.fed_tokens.items.len;
+    }
+
+    /// Runs a 1-token warmup forward pass and resets state so macOS Metal wires the
+    /// weight pages into the GPU IOMMU table once at boot (making Request #1 instant!).
+    /// Pre-fills a static prefix (e.g. Agent system prompt + tool schemas) into KV/GDN cache at startup
+    /// so the user's very first message gets an instant cache hit!
+    /// Uses an automatic disk snapshot cache under `/tmp/airmind_prefix_<fp>.zqs` (~85 MiB) so repeat
+    /// launches restore all 1,100+ tokens in ~40 ms instead of re-prefilling for 8-16 seconds!
+    pub fn prefillPrefix(self: *Session, io: Io, prefix_ids: []const u32, model_fp: u64, show_progress: bool) !bool {
+        if (prefix_ids.len == 0 or prefix_ids.len + 16 >= self.max_ctx) return false;
+        self.reset();
+        const t0 = Io.Clock.awake.now(io);
+
+        // Compute exact 64-bit cache key over (model_fp, cfg dims, prefix_ids)
+        var hasher = std.hash.Wyhash.init(model_fp);
+        hasher.update(std.mem.asBytes(&self.cfg.n_layer));
+        hasher.update(std.mem.asBytes(&self.cfg.n_embd));
+        hasher.update(std.mem.sliceAsBytes(prefix_ids));
+        const fp = hasher.final();
+
+        var path_buf: [128]u8 = undefined;
+        const cache_path = try std.fmt.bufPrint(&path_buf, "/tmp/airmind_prefix_{x:0>16}.zqs", .{fp});
+
+        if (builtin.os.tag == .macos and self.use_gpu) {
+            const eng = &self.gpu_eng.?;
+            const has_loop = (eng.loop != null);
+
+            // Fast path: restore pre-warmed KV+GDN snapshot from disk (~40 ms!)
+            if (!has_loop) {
+                if (try metal.MetalEngine.StateSnapshot.readFromFile(self.allocator, io, cache_path, fp, self.max_ctx)) |snap_val| {
+                    var snap = snap_val;
+                    defer snap.deinit(self.allocator);
+                    if (snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
+                        eng.restoreSnapshot(&snap);
+                        self.fed_tokens.clearRetainingCapacity();
+                        try self.fed_tokens.appendSlice(self.allocator, prefix_ids);
+                        return true;
+                    }
+                }
+            }
+
+            const raw_chunk = if (!has_loop and prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
+            // Use 256-tok chunks when rendering progress bar so the bar updates smoothly every ~1-2s!
+            const max_chunk = if (show_progress) @min(raw_chunk, @as(usize, 256)) else raw_chunk;
+            var p_off: usize = 0;
+            while (p_off < prefix_ids.len) {
+                if (show_progress) printProgressBar("Warming up agent cache", p_off, prefix_ids.len, t0, io);
+                const chunk = @min(max_chunk, prefix_ids.len - p_off);
+                if (chunk == 1) {
+                    _ = try eng.forwardToken(prefix_ids[p_off], false, false);
+                } else if (!has_loop and chunk <= metal.MAX_BATCH) {
+                    _ = try eng.forwardBatch(prefix_ids[p_off .. p_off + chunk], .none);
+                    eng.commitBatch(chunk);
+                } else {
+                    _ = try eng.forwardPrefillChunk(prefix_ids[p_off .. p_off + chunk], false);
+                }
+                try self.fed_tokens.appendSlice(self.allocator, prefix_ids[p_off .. p_off + chunk]);
+                p_off += chunk;
+            }
+            if (show_progress) {
+                printProgressBar("Warming up agent cache", prefix_ids.len, prefix_ids.len, t0, io);
+                std.debug.print("\n", .{});
+            }
+
+            // Persist snapshot to disk for instant ~40ms future launches!
+            if (!has_loop) {
+                if (eng.saveSnapshot(self.allocator)) |snap_val| {
+                    var snap = snap_val;
+                    defer snap.deinit(self.allocator);
+                    snap.writeToFile(io, cache_path, fp) catch {};
+                } else |_| {}
+            }
+            return false;
+        } else {
+            const weights = &self.cpu_weights.?;
+            const state = &self.cpu_state.?;
+            const pool = self.cpu_pool.?;
+            for (prefix_ids, 0..) |tid, idx| {
+                if (show_progress and (idx % 32 == 0)) printProgressBar("Warming up agent cache", idx, prefix_ids.len, t0, io);
+                _ = try qwen4.forwardToken(weights, state, pool, tid, false);
+                try self.fed_tokens.append(self.allocator, tid);
+            }
+            if (show_progress) {
+                printProgressBar("Warming up agent cache", prefix_ids.len, prefix_ids.len, t0, io);
+                std.debug.print("\n", .{});
+            }
+            return false;
+        }
+    }
+
+    fn printProgressBar(label: []const u8, done: usize, total: usize, t0: Io.Timestamp, io: Io) void {
+        const pct: usize = if (total > 0) @min(@as(usize, 100), (done * 100) / total) else 100;
+        const bar_w: usize = 20;
+        const filled: usize = (pct * bar_w) / 100;
+        var bar_buf: [bar_w * 3]u8 = undefined;
+        var pos: usize = 0;
+        for (0..bar_w) |i| {
+            const ch: []const u8 = if (i < filled) "█" else "░";
+            @memcpy(bar_buf[pos .. pos + 3], ch);
+            pos += 3;
+        }
+        const elapsed_s = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+        std.debug.print("\r\x1b[2m[airmind] {s}: [{s}] {d:3}% ({d}/{d} tok, {d:.1}s)\x1b[0m\x1b[K", .{
+            label, bar_buf[0..pos], pct, done, total, elapsed_s,
+        });
+    }
+
+    pub fn warmup(self: *Session) !void {
+        if (builtin.os.tag == .macos) {
+            if (self.gpu_eng) |*g| {
+                _ = try g.forwardToken(0, true, true);
+                g.reset();
+            }
+        }
+        self.fed_tokens.clearRetainingCapacity();
+    }
+
+    /// Generate completion for `full_prompt_ids`, automatically reusing cached prefix state
+    /// when `self.fed_tokens` is a strict prefix of `full_prompt_ids`!
+    /// Invokes `onChunk(ctx, utf8_bytes)` for each valid UTF-8 piece as it is generated.
+    pub fn generate(
+        self: *Session,
+        io: Io,
+        full_prompt_ids: []const u32,
+        params: GenParams,
+        cb_ctx: anytype,
+        comptime onChunk: fn (@TypeOf(cb_ctx), []const u8) anyerror!void,
+    ) !GenStats {
+        if (full_prompt_ids.len == 0) return error.EmptyPrompt;
+        if (full_prompt_ids.len >= self.max_ctx) return error.ContextFull;
+
+        var stats = GenStats{
+            .prompt_tokens = full_prompt_ids.len,
+        };
+
+        // Check if our current engine state is an exact strict prefix of full_prompt_ids.
+        // Because GDN recurrent state cannot rewind to an arbitrary earlier prefix without replay,
+        // we reuse state iff ALL of `self.fed_tokens` match the prefix of `full_prompt_ids`
+        // AND there is at least 1 new prompt token to feed (so we obtain logits for the last prompt token).
+        const can_reuse = (self.fed_tokens.items.len > 0) and
+            (self.fed_tokens.items.len < full_prompt_ids.len) and
+            std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
+
+        if (!can_reuse) {
+            const can_restore_saved = (builtin.os.tag == .macos and self.use_gpu) and
+                (self.saved_snap != null) and
+                (self.saved_tokens.items.len > 0) and
+                (self.saved_tokens.items.len < full_prompt_ids.len) and
+                std.mem.eql(u32, self.saved_tokens.items, full_prompt_ids[0..self.saved_tokens.items.len]);
+            const can_restore_prompt = (builtin.os.tag == .macos and self.use_gpu) and
+                (self.prompt_snap != null) and
+                (self.prompt_tokens_snap.items.len > 0) and
+                (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
+                std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
+
+            if (self.enable_snapshots and builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.loop == null) {
+                const eng = &self.gpu_eng.?;
+                if (can_restore_saved) {
+                    const cur_has_state = self.fed_tokens.items.len > 0;
+                    const new_saved_snap = if (cur_has_state) try eng.saveSnapshot(self.allocator) else null;
+                    var old_snap = self.saved_snap.?;
+                    eng.restoreSnapshot(&old_snap);
+                    old_snap.deinit(self.allocator);
+                    self.saved_snap = new_saved_snap;
+
+                    const tmp_toks = self.fed_tokens;
+                    self.fed_tokens = self.saved_tokens;
+                    self.saved_tokens = tmp_toks;
+                    if (!cur_has_state) self.saved_tokens.clearRetainingCapacity();
+                } else if (can_restore_prompt) {
+                    // Restore pre-decode checkpoint (preserves the entire 4,500+ tok system+history prompt!)
+                    eng.restoreSnapshot(&self.prompt_snap.?);
+                    self.fed_tokens.clearRetainingCapacity();
+                    try self.fed_tokens.appendSlice(self.allocator, self.prompt_tokens_snap.items);
+                } else {
+                    if (self.saved_tokens.items.len > 0) {
+                        var m_s: usize = 0;
+                        const lim_s = @min(self.saved_tokens.items.len, full_prompt_ids.len);
+                        while (m_s < lim_s and self.saved_tokens.items[m_s] == full_prompt_ids[m_s]) : (m_s += 1) {}
+                        std.debug.print("[airmind-serve] saved_snap diff at tok {d}/{d} (new={d})\n", .{ m_s, self.saved_tokens.items.len, full_prompt_ids.len });
+                    }
+                    // Save current active state into background slot if it's at least as long as saved
+                    if (self.fed_tokens.items.len > 0 and self.fed_tokens.items.len >= self.saved_tokens.items.len) {
+                        if (self.saved_snap) |*old| old.deinit(self.allocator);
+                        self.saved_snap = try eng.saveSnapshot(self.allocator);
+                        self.saved_tokens.clearRetainingCapacity();
+                        try self.saved_tokens.appendSlice(self.allocator, self.fed_tokens.items);
+                    }
+                    self.reset();
+                }
+            } else {
+                self.reset();
+            }
+        }
+        const start_idx = self.fed_tokens.items.len;
+        stats.cached_tokens = start_idx;
+        const new_prompt = full_prompt_ids[start_idx..];
+        stats.prefill_tokens = new_prompt.len;
+
+        const max_gen = @min(params.max_tokens, self.max_ctx - full_prompt_ids.len);
+        if (max_gen == 0) {
+            stats.finish_reason = "length";
+            return stats;
+        }
+
+        var samp = sampler.Sampler.init(.{
+            .temperature = params.temperature,
+            .top_k = params.top_k,
+            .top_p = params.top_p,
+            .min_p = params.min_p,
+            .repeat_penalty = params.repeat_penalty,
+            .presence_penalty = params.presence_penalty,
+            .repeat_last_n = params.repeat_last_n,
+            .seed = params.seed,
+        });
+        const greedy = samp.isPureGreedy();
+
+        // Detect bounded thinking (`--think-budget <N>`) when prompt ends with `<think>`
+        var think_close_id: ?u32 = null;
+        var in_think_budget = false;
+        if (params.think_budget > 0) {
+            const open_ids = try self.tok.encode(self.allocator, "<think>");
+            defer self.allocator.free(open_ids);
+            const close_ids = try self.tok.encode(self.allocator, "</think>");
+            defer self.allocator.free(close_ids);
+            if (open_ids.len == 1 and close_ids.len == 1 and
+                full_prompt_ids.len > 0 and full_prompt_ids[full_prompt_ids.len - 1] == open_ids[0])
+            {
+                think_close_id = close_ids[0];
+                in_think_budget = true;
+            }
+        }
+
+        var gen_tokens: std.ArrayList(u32) = .empty;
+        defer gen_tokens.deinit(self.allocator);
+
+        // UTF-8 staging buffer + rolling tail buffer for stop-sequence matching
+        var utf8_pending: std.ArrayList(u8) = .empty;
+        defer utf8_pending.deinit(self.allocator);
+        var tok_bytes: std.ArrayList(u8) = .empty;
+        defer tok_bytes.deinit(self.allocator);
+        var generated_text: std.ArrayList(u8) = .empty;
+        defer generated_text.deinit(self.allocator);
+
+        const max_stop_len = blk: {
+            var m: usize = 0;
+            for (params.stop_seqs) |sq| m = @max(m, sq.len);
+            break :blk m;
+        };
+
+        var emitted_len: usize = 0;
+
+        if (builtin.os.tag == .macos and self.use_gpu) {
+            const eng = &self.gpu_eng.?;
+            const t0 = Io.Clock.awake.now(io);
+            var first_next_id: u32 = 0;
+            var last_logits: []const f32 = &.{};
+            var gpu_prefill_s: f64 = 0.0;
+
+            const has_loop = (eng.loop != null);
+            const use_mtp = !has_loop and greedy and params.use_spec and params.mtp_k > 0 and eng.mtp != null;
+            const show_pre_prog = params.show_progress and new_prompt.len > 64;
+            const raw_chunk = if (!has_loop and new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
+            const max_chunk = if (show_pre_prog) @min(raw_chunk, @as(usize, 256)) else raw_chunk;
+            var p_off: usize = 0;
+            while (p_off < new_prompt.len) {
+                if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);
+                const chunk = @min(max_chunk, new_prompt.len - p_off);
+                const is_last = (p_off + chunk == new_prompt.len);
+                const abs_off = start_idx + p_off;
+                if (chunk == 1) {
+                    const st = try eng.forwardToken(new_prompt[p_off], is_last, is_last and greedy);
+                    gpu_prefill_s += st.gpu_seconds;
+                    if (use_mtp) {
+                        if (abs_off > 0) gpu_prefill_s += eng.mtpFeedKv(new_prompt[p_off], 0, abs_off - 1);
+                        eng.saveTrunkH(0);
+                    } else if (is_last) {
+                        eng.saveTrunkH(0);
+                    }
+                    if (is_last) {
+                        first_next_id = st.argmax_id;
+                        last_logits = st.logits;
+                    }
+                } else if (!has_loop and chunk <= metal.MAX_BATCH) {
+                    const br = try eng.forwardBatch(new_prompt[p_off .. p_off + chunk], if (is_last) .last_only else .none);
+                    gpu_prefill_s += br.gpu_seconds;
+                    if (use_mtp) {
+                        gpu_prefill_s += eng.mtpFeedKvBatch(new_prompt[p_off .. p_off + chunk], abs_off);
+                    } else if (is_last) {
+                        eng.saveTrunkH(chunk - 1);
+                    }
+                    if (is_last) {
+                        first_next_id = br.argmax_ids[chunk - 1];
+                        const lp: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
+                        last_logits = lp[0..self.cfg.n_vocab];
+                    }
+                    eng.commitBatch(chunk);
+                } else {
+                    const pr = try eng.forwardPrefillChunk(new_prompt[p_off .. p_off + chunk], is_last);
+                    gpu_prefill_s += pr.gpu_seconds;
+                    if (use_mtp) {
+                        gpu_prefill_s += eng.mtpFeedKvBatch(new_prompt[p_off .. p_off + chunk], abs_off);
+                    } else if (is_last) {
+                        eng.saveTrunkH(chunk - 1);
+                    }
+                    if (is_last) {
+                        first_next_id = pr.argmax_id;
+                        const lp: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
+                        last_logits = lp[0..self.cfg.n_vocab];
+                    }
+                }
+                try self.fed_tokens.appendSlice(self.allocator, new_prompt[p_off .. p_off + chunk]);
+                p_off += chunk;
+            }
+
+            const t1 = Io.Clock.awake.now(io);
+            if (show_pre_prog) {
+                std.debug.print("\r\x1b[K", .{});
+            }
+            stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+            stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
+
+            // Checkpoint the pre-decode state for long prompts in `serve` mode (keeps largest conversation's prefix safe!)
+            if (self.enable_snapshots and eng.loop == null and self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len) {
+                if (self.prompt_snap) |*old| old.deinit(self.allocator);
+                self.prompt_snap = try eng.saveSnapshot(self.allocator);
+                self.prompt_tokens_snap.clearRetainingCapacity();
+                try self.prompt_tokens_snap.appendSlice(self.allocator, self.fed_tokens.items);
+            }
+
+            const t_dec0 = Io.Clock.awake.now(io);
+            var gpu_dec_s: f64 = 0.0;
+            var cur_tok: u32 = if (greedy) first_next_id else try samp.sampleWithHistory(self.allocator, last_logits, gen_tokens.items);
+            var gen_count: usize = 0;
+            var stopped_by_seq = false;
+
+            while (gen_count < max_gen) {
+                if (cur_tok == self.tok.eos_id or (self.tok.im_end_id != null and cur_tok == self.tok.im_end_id.?)) {
+                    stats.finish_reason = "stop";
+                    break;
+                }
+
+                // Bounded thinking guard: cleanly close `</think>` if thinking hits `think_budget`!
+                if (in_think_budget) {
+                    if (cur_tok == think_close_id.?) {
+                        in_think_budget = false;
+                    } else if (gen_count >= params.think_budget) {
+                        cur_tok = think_close_id.?;
+                        in_think_budget = false;
+                    }
+                }
+
+                // Emit token cur_tok
+                tok_bytes.clearRetainingCapacity();
+                try self.tok.decodeToken(cur_tok, &tok_bytes, self.allocator);
+                try generated_text.appendSlice(self.allocator, tok_bytes.items);
+                try gen_tokens.append(self.allocator, cur_tok);
+                gen_count += 1;
+
+                if (try flushSafeChunk(
+                    self.allocator,
+                    generated_text.items,
+                    &emitted_len,
+                    max_stop_len,
+                    params.stop_seqs,
+                    false,
+                    cb_ctx,
+                    onChunk,
+                )) {
+                    stopped_by_seq = true;
+                    stats.finish_reason = "stop";
+                    break;
+                }
+
+                if (gen_count >= max_gen) {
+                    stats.finish_reason = "length";
+                    break;
+                }
+
+                // Zero-RAM N-gram Speculative Decoding (works for BOTH greedy AND stochastic temp/min_p/repeat_penalty!)
+                // + optional Native blk.40 MTP when greedy & enabled
+                var draft_buf: [metal.MAX_BATCH]u32 = undefined;
+                const max_d: usize = @min(@as(usize, metal.MAX_BATCH - 1), max_gen - gen_count);
+                var n_draft: usize = 0;
+                var used_ngram = false;
+                const can_zero_ram_ngram = (!has_loop and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
+                if (can_zero_ram_ngram) {
+                    const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
+                    if (n_ng >= 2) {
+                        n_draft = n_ng;
+                        used_ngram = true;
+                    } else if (greedy and use_mtp and params.use_spec) {
+                        const k_use: usize = @min(max_d, params.mtp_k);
+                        gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
+                        n_draft = k_use;
+                    } else if (greedy and params.use_spec and n_ng > 0) {
+                        n_draft = n_ng;
+                        used_ngram = true;
+                    }
+                } else if (!has_loop and greedy and params.use_spec and max_d > 0) {
+                    const n_ng = if (max_stop_len == 0) eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]) else 0;
+                    if (n_ng >= 2) {
+                        n_draft = n_ng;
+                        used_ngram = true;
+                    } else if (use_mtp) {
+                        const k_use: usize = @min(max_d, params.mtp_k);
+                        gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
+                        n_draft = k_use;
+                    } else if (n_ng > 0) {
+                        n_draft = n_ng;
+                        used_ngram = true;
+                    }
+                }
+
+                if (n_draft > 0) {
+                    draft_buf[0] = cur_tok;
+                    const M = 1 + n_draft;
+                    const pre_pos = eng.pos;
+                    const br = try eng.forwardBatch(draft_buf[0..M], .all);
+                    gpu_dec_s += br.gpu_seconds;
+
+                    var n_match: usize = 0;
+                    var next_after_batch: u32 = 0;
+                    if (greedy) {
+                        while (n_match < n_draft) : (n_match += 1) {
+                            if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) break;
+                        }
+                        next_after_batch = br.argmax_ids[n_match];
+                    } else {
+                        // Exact distribution-preserving Leviathan verification on GPU batch logits[0..M]!
+                        const all_logits: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
+                        const nv = self.cfg.n_vocab;
+                        const orig_gen_len = gen_tokens.items.len;
+                        var rejected = false;
+                        while (n_match < n_draft) : (n_match += 1) {
+                            const row_logits = all_logits[n_match * nv .. (n_match + 1) * nv];
+                            const vr = try samp.verifyDraftWithHistory(self.allocator, row_logits, gen_tokens.items, draft_buf[1 + n_match]);
+                            if (vr.accepted) {
+                                try gen_tokens.append(self.allocator, draft_buf[1 + n_match]);
+                            } else {
+                                next_after_batch = vr.token;
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if (!rejected) {
+                            const bonus_logits = all_logits[n_draft * nv .. (n_draft + 1) * nv];
+                            next_after_batch = try samp.sampleWithHistory(self.allocator, bonus_logits, gen_tokens.items);
+                        }
+                        // Restore gen_tokens length; accepted tokens are re-appended cleanly in the emission loop below
+                        gen_tokens.shrinkRetainingCapacity(orig_gen_len);
+                    }
+
+                    if (used_ngram and use_mtp) {
+                        gpu_dec_s += eng.mtpFeedKvBatch(draft_buf[0 .. 1 + n_match], pre_pos);
+                    } else {
+                        eng.saveTrunkH(n_match);
+                    }
+
+                    var hit_stop = false;
+                    var emitted_accepted: usize = 0;
+                    for (0..n_match) |k| {
+                        const acc_tok = draft_buf[1 + k];
+                        if (acc_tok == self.tok.eos_id or (self.tok.im_end_id != null and acc_tok == self.tok.im_end_id.?)) {
+                            hit_stop = true;
+                            stats.finish_reason = "stop";
+                            break;
+                        }
+                        tok_bytes.clearRetainingCapacity();
+                        try self.tok.decodeToken(acc_tok, &tok_bytes, self.allocator);
+                        try generated_text.appendSlice(self.allocator, tok_bytes.items);
+                        try gen_tokens.append(self.allocator, acc_tok);
+                        gen_count += 1;
+                        emitted_accepted += 1;
+                        stats.spec_accepted += 1;
+                        if (try flushSafeChunk(
+                            self.allocator,
+                            generated_text.items,
+                            &emitted_len,
+                            max_stop_len,
+                            params.stop_seqs,
+                            false,
+                            cb_ctx,
+                            onChunk,
+                        )) {
+                            stopped_by_seq = true;
+                            hit_stop = true;
+                            stats.finish_reason = "stop";
+                            break;
+                        }
+                        if (gen_count >= max_gen) {
+                            hit_stop = true;
+                            stats.finish_reason = "length";
+                            break;
+                        }
+                    }
+
+                    const n_keep = 1 + emitted_accepted;
+                    if (n_keep == M) {
+                        eng.commitBatch(M);
+                        try self.fed_tokens.appendSlice(self.allocator, draft_buf[0..M]);
+                    } else {
+                        gpu_dec_s += eng.rollbackBatch(n_keep);
+                        try self.fed_tokens.appendSlice(self.allocator, draft_buf[0..n_keep]);
+                    }
+                    if (hit_stop) break;
+                    cur_tok = next_after_batch;
+                } else {
+                    const step = try eng.forwardToken(cur_tok, true, greedy);
+                    gpu_dec_s += step.gpu_seconds;
+                    try self.fed_tokens.append(self.allocator, cur_tok);
+                    cur_tok = if (greedy) step.argmax_id else try samp.sampleWithHistory(self.allocator, step.logits, gen_tokens.items);
+                }
+            }
+
+            if (!stopped_by_seq) {
+                _ = try flushSafeChunk(
+                    self.allocator,
+                    generated_text.items,
+                    &emitted_len,
+                    max_stop_len,
+                    params.stop_seqs,
+                    true,
+                    cb_ctx,
+                    onChunk,
+                );
+            }
+
+            const t_dec1 = Io.Clock.awake.now(io);
+            stats.completion_tokens = gen_count;
+            stats.decode_ms = @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
+            stats.decode_gpu_ms = gpu_dec_s * 1000.0;
+            return stats;
+        } else {
+            // Pure-Zig CPU engine fallback
+            const weights = &self.cpu_weights.?;
+            const state = &self.cpu_state.?;
+            const pool = self.cpu_pool.?;
+            const t0 = Io.Clock.awake.now(io);
+            var logits: []const f32 = &.{};
+            for (new_prompt, 0..) |tid, idx| {
+                const is_last = (idx + 1 == new_prompt.len);
+                logits = try qwen4.forwardToken(weights, state, pool, tid, is_last);
+                try self.fed_tokens.append(self.allocator, tid);
+            }
+            const t1 = Io.Clock.awake.now(io);
+            stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+            const t_dec0 = Io.Clock.awake.now(io);
+            var cur_tok = try samp.sampleWithHistory(self.allocator, logits, gen_tokens.items);
+            var gen_count: usize = 0;
+            var stopped_by_seq = false;
+
+            while (gen_count < max_gen) {
+                if (cur_tok == self.tok.eos_id or (self.tok.im_end_id != null and cur_tok == self.tok.im_end_id.?)) {
+                    stats.finish_reason = "stop";
+                    break;
+                }
+                if (in_think_budget) {
+                    if (cur_tok == think_close_id.?) {
+                        in_think_budget = false;
+                    } else if (gen_count >= params.think_budget) {
+                        cur_tok = think_close_id.?;
+                        in_think_budget = false;
+                    }
+                }
+                tok_bytes.clearRetainingCapacity();
+                try self.tok.decodeToken(cur_tok, &tok_bytes, self.allocator);
+                try generated_text.appendSlice(self.allocator, tok_bytes.items);
+                try gen_tokens.append(self.allocator, cur_tok);
+                gen_count += 1;
+
+                if (try flushSafeChunk(
+                    self.allocator,
+                    generated_text.items,
+                    &emitted_len,
+                    max_stop_len,
+                    params.stop_seqs,
+                    false,
+                    cb_ctx,
+                    onChunk,
+                )) {
+                    stopped_by_seq = true;
+                    stats.finish_reason = "stop";
+                    break;
+                }
+                if (gen_count >= max_gen) {
+                    stats.finish_reason = "length";
+                    break;
+                }
+                logits = try qwen4.forwardToken(weights, state, pool, cur_tok, true);
+                try self.fed_tokens.append(self.allocator, cur_tok);
+                cur_tok = try samp.sampleWithHistory(self.allocator, logits, gen_tokens.items);
+            }
+
+            if (!stopped_by_seq) {
+                _ = try flushSafeChunk(
+                    self.allocator,
+                    generated_text.items,
+                    &emitted_len,
+                    max_stop_len,
+                    params.stop_seqs,
+                    true,
+                    cb_ctx,
+                    onChunk,
+                );
+            }
+
+            const t_dec1 = Io.Clock.awake.now(io);
+            stats.completion_tokens = gen_count;
+            stats.decode_ms = @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
+            return stats;
+        }
+    }
+};
+
+/// Emits complete UTF-8 text from `full_text[*emitted_len..]`, holding back up to `max_stop_len - 1`
+/// bytes when stop sequences are configured so stop markers are never leaked to the caller.
+/// Returns `true` if a stop sequence matched.
+fn flushSafeChunk(
+    allocator: Allocator,
+    full_text: []const u8,
+    emitted_len: *usize,
+    max_stop_len: usize,
+    stop_seqs: []const []const u8,
+    is_final: bool,
+    cb_ctx: anytype,
+    comptime onChunk: fn (@TypeOf(cb_ctx), []const u8) anyerror!void,
+) !bool {
+    _ = allocator;
+    const unemitted = full_text[emitted_len.*..];
+
+    // Check if any stop sequence appears anywhere inside unemitted text
+    if (stop_seqs.len > 0) {
+        var earliest: ?usize = null;
+        for (stop_seqs) |sq| {
+            if (sq.len == 0) continue;
+            if (std.mem.indexOf(u8, unemitted, sq)) |idx| {
+                if (earliest == null or idx < earliest.?) earliest = idx;
+            }
+        }
+        if (earliest) |cut| {
+            const to_emit = unemitted[0..cut];
+            if (to_emit.len > 0) {
+                try onChunk(cb_ctx, to_emit);
+                emitted_len.* += to_emit.len;
+            }
+            return true;
+        }
+    }
+
+    if (is_final) {
+        if (unemitted.len > 0) {
+            try onChunk(cb_ctx, unemitted);
+            emitted_len.* += unemitted.len;
+        }
+        return false;
+    }
+
+    const holdback = if (max_stop_len > 1) max_stop_len - 1 else 0;
+    if (unemitted.len <= holdback) return false;
+    const avail = unemitted[0 .. unemitted.len - holdback];
+    const safe_n = validUtf8PrefixLen(avail);
+    if (safe_n > 0) {
+        try onChunk(cb_ctx, avail[0..safe_n]);
+        emitted_len.* += safe_n;
+    }
+    return false;
+}
+
+// ============================================================================
+// Resident Interactive Multi-Turn Coding Agent REPL (`airmind repl` / `airmind agent`)
+// ============================================================================
+
+fn freeChatMessage(allocator: Allocator, m: ChatMessage) void {
+    allocator.free(m.content);
+    for (m.tool_calls) |tc| {
+        allocator.free(tc.name);
+        allocator.free(tc.arguments_json);
+    }
+    if (m.tool_calls.len > 0) allocator.free(m.tool_calls);
+}
+
+fn freeChatHistory(allocator: Allocator, history: *std.ArrayList(ChatMessage)) void {
+    for (history.items) |m| freeChatMessage(allocator, m);
+    history.clearRetainingCapacity();
+}
+
+/// Two-stage automatic context compaction for long agent sessions:
+/// Stage 1: Shrink older verbose `role="tool"` outputs (keeping the 2 most recent tool outputs verbatim).
+/// Stage 2: If `drop_oldest` is true, drop the oldest non-system user/assistant/tool turn(s) while keeping
+///          system prompt + the most recent messages so the session never dead-ends on `context full`.
+pub fn compactHistoryStage(allocator: Allocator, history: *std.ArrayList(ChatMessage), drop_oldest: bool) !usize {
+    var freed_bytes: usize = 0;
+
+    // Stage 1: Compact older tool outputs (>200 bytes), preserving the latest 2 tool messages
+    var tool_seen: usize = 0;
+    var idx: usize = history.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        const m = &history.items[idx];
+        if (std.mem.eql(u8, m.role, "tool")) {
+            tool_seen += 1;
+            if (tool_seen > 2 and m.content.len > 220) {
+                const keep = validUtf8PrefixLen(m.content[0..@min(m.content.len, 140)]);
+                const compact = try std.fmt.allocPrint(allocator, "[compacted earlier tool output ({d} bytes): {s}...]", .{ m.content.len, m.content[0..keep] });
+                freed_bytes += m.content.len - @min(m.content.len, compact.len);
+                allocator.free(m.content);
+                m.content = compact;
+            }
+        }
+    }
+
+    if (!drop_oldest) return freed_bytes;
+
+    // Stage 2: Drop oldest non-system turn (from index 1 up to next user message, keeping at least last 4 msgs)
+    const start_idx: usize = if (history.items.len > 0 and std.mem.eql(u8, history.items[0].role, "system")) 1 else 0;
+    if (history.items.len > start_idx + 4) {
+        var drop_end = start_idx + 1;
+        while (drop_end + 4 < history.items.len and !std.mem.eql(u8, history.items[drop_end].role, "user")) : (drop_end += 1) {}
+        var d: usize = start_idx;
+        while (d < drop_end) : (d += 1) {
+            freed_bytes += history.items[start_idx].content.len;
+            freeChatMessage(allocator, history.orderedRemove(start_idx));
+        }
+    }
+    return freed_bytes;
+}
+
+/// Removes the last complete UTF-8 codepoint from `buf` (handles 1..4 byte UTF-8 / Chinese CJK cleanly).
+pub fn utf8PopLastCodepoint(buf: *std.ArrayList(u8)) bool {
+    if (buf.items.len == 0) return false;
+    const prev = utf8PrevBoundary(buf.items, buf.items.len);
+    buf.shrinkRetainingCapacity(prev);
+    return true;
+}
+
+pub fn utf8PrevBoundary(slice: []const u8, pos: usize) usize {
+    if (pos == 0 or slice.len == 0) return 0;
+    var i = @min(pos, slice.len) - 1;
+    while (i > 0 and (slice[i] & 0xC0) == 0x80) : (i -= 1) {}
+    return i;
+}
+
+pub fn utf8NextBoundary(slice: []const u8, pos: usize) usize {
+    if (pos >= slice.len) return slice.len;
+    const b = slice[pos];
+    const seq_len: usize = if (b < 0x80) 1 else if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
+    return @min(slice.len, pos + seq_len);
+}
+
+/// Terminal display width of a Unicode codepoint (2 columns for CJK / Fullwidth / Emoji, 1 for ASCII/Latin).
+pub fn codepointDisplayWidth(cp: u21) usize {
+    if (cp == 0) return 0;
+    // Combining diacritical marks
+    if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0xFE00 and cp <= 0xFE0F) or cp == 0x200D) return 0;
+    // East Asian Wide / Fullwidth + CJK + Hangul + Kana + Common Emoji
+    if ((cp >= 0x1100 and cp <= 0x115F) or
+        (cp >= 0x2E80 and cp <= 0x303E) or
+        (cp >= 0x3041 and cp <= 0x33FF) or
+        (cp >= 0x3400 and cp <= 0x4DBF) or
+        (cp >= 0x4E00 and cp <= 0x9FFF) or
+        (cp >= 0xA000 and cp <= 0xA4CF) or
+        (cp >= 0xAC00 and cp <= 0xD7A3) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE10 and cp <= 0xFE6F) or
+        (cp >= 0xFF00 and cp <= 0xFF60) or
+        (cp >= 0xFFE0 and cp <= 0xFFE6) or
+        (cp >= 0x1F300 and cp <= 0x1FAFF) or
+        (cp >= 0x20000 and cp <= 0x3FFFF))
+    {
+        return 2;
+    }
+    return 1;
+}
+
+pub fn utf8DisplayWidth(slice: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < slice.len) {
+        const next = utf8NextBoundary(slice, i);
+        const cp = std.unicode.utf8Decode(slice[i..next]) catch {
+            cols += 1;
+            i = next;
+            continue;
+        };
+        cols += codepointDisplayWidth(cp);
+        i = next;
+    }
+    return cols;
+}
+
+fn getTerminalCols() usize {
+    if (builtin.os.tag == .macos) {
+        var ws: std.c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        if (std.c.ioctl(1, std.c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0 and ws.col >= 20) {
+            return @intCast(ws.col);
+        }
+    }
+    return 80;
+}
+
+fn readLineRaw(allocator: Allocator, stdin: *Io.Reader, line_buf: *std.ArrayList(u8)) !bool {
+    line_buf.clearRetainingCapacity();
+    var got_eof = false;
+    while (true) {
+        const b = stdin.takeByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                got_eof = true;
+                break;
+            },
+            else => return err,
+        };
+        if (b == '\n') break;
+        if (b != '\r') try line_buf.append(allocator, b);
+    }
+    return got_eof and line_buf.items.len == 0;
+}
+
+/// Full-featured single & multi-line wrapping UTF-8 / CJK redraw with exact cursor positioning!
+fn redrawInteractiveLine(
+    out: *Io.Writer,
+    prompt: []const u8,
+    content: []const u8,
+    cursor: usize,
+    prev_cursor_row: *usize,
+) !void {
+    const term_cols = getTerminalCols();
+    // Move back up to the first row of our prompt
+    if (prev_cursor_row.* > 0) {
+        try out.print("\x1b[{d}A", .{prev_cursor_row.*});
+    }
+    // Clear from start of prompt row through all wrapped lines below
+    try out.writeAll("\r\x1b[J");
+    try out.writeAll(prompt);
+    try out.writeAll(content);
+
+    const prompt_w = utf8DisplayWidth(prompt);
+    const total_w = prompt_w + utf8DisplayWidth(content);
+    const cur_w = prompt_w + utf8DisplayWidth(content[0..@min(cursor, content.len)]);
+
+    // If total_w is an exact multiple of term_cols (>0), terminal cursor sits at deferred wrap on end_row-1
+    const end_row: usize = if (total_w > 0 and total_w % term_cols == 0) (total_w / term_cols) - 1 else total_w / term_cols;
+    const cur_row: usize = cur_w / term_cols;
+    const cur_col: usize = cur_w % term_cols;
+
+    if (end_row > cur_row) {
+        try out.print("\x1b[{d}A", .{end_row - cur_row});
+    } else if (cur_row > end_row) {
+        try out.print("\x1b[{d}B", .{cur_row - end_row});
+    }
+    try out.writeAll("\r");
+    if (cur_col > 0) {
+        try out.print("\x1b[{d}C", .{cur_col});
+    }
+    prev_cursor_row.* = cur_row;
+    try out.flush();
+}
+
+/// UTF-8 / CJK-aware interactive line editor using POSIX `termios` raw mode on TTYs.
+/// Supports Left/Right/Home/End cursor navigation across wrapped Chinese+English lines,
+/// mid-line insert/Backspace/Forward-Delete, Option+Left/Right word jump, Up/Down history,
+/// Ctrl-A/E/K/U/W, and Ctrl-C (cancels line without killing resident model).
+fn readLineInteractive(
+    allocator: Allocator,
+    stdin: *Io.Reader,
+    out: *Io.Writer,
+    prompt: []const u8,
+    line_buf: *std.ArrayList(u8),
+    cmd_history: []const []const u8,
+) !bool {
+    if (builtin.os.tag == .windows or std.c.isatty(0) == 0) {
+        try out.writeAll(prompt);
+        try out.flush();
+        return readLineRaw(allocator, stdin, line_buf);
+    }
+
+    const orig = std.posix.tcgetattr(0) catch {
+        try out.writeAll(prompt);
+        try out.flush();
+        return readLineRaw(allocator, stdin, line_buf);
+    };
+    var raw = orig;
+    raw.iflag.ICRNL = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    raw.lflag.IEXTEN = false;
+    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+    std.posix.tcsetattr(0, .FLUSH, raw) catch {
+        try out.writeAll(prompt);
+        try out.flush();
+        return readLineRaw(allocator, stdin, line_buf);
+    };
+    defer std.posix.tcsetattr(0, .FLUSH, orig) catch {};
+
+    line_buf.clearRetainingCapacity();
+    var cursor: usize = 0;
+    var prev_cursor_row: usize = 0;
+    var hist_idx: usize = cmd_history.len;
+    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+
+    while (true) {
+        const b = stdin.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return line_buf.items.len == 0,
+            else => return err,
+        };
+
+        switch (b) {
+            '\r', '\n' => {
+                // Move cursor to end of wrapped input before emitting newline
+                cursor = line_buf.items.len;
+                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                try out.writeAll("\n");
+                try out.flush();
+                return false;
+            },
+            0x01 => { // Ctrl-A: move to start of line
+                if (cursor > 0) {
+                    cursor = 0;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x02 => { // Ctrl-B: move left one UTF-8 char
+                if (cursor > 0) {
+                    cursor = utf8PrevBoundary(line_buf.items, cursor);
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x03 => { // Ctrl-C: cancel current line without terminating resident engine
+                cursor = line_buf.items.len;
+                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                line_buf.clearRetainingCapacity();
+                try out.writeAll("^C\n");
+                try out.flush();
+                return false;
+            },
+            0x04 => { // Ctrl-D: EOF on empty line, forward-delete when non-empty
+                if (line_buf.items.len == 0) return true;
+                if (cursor < line_buf.items.len) {
+                    const next = utf8NextBoundary(line_buf.items, cursor);
+                    line_buf.replaceRangeAssumeCapacity(cursor, next - cursor, &.{});
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x05 => { // Ctrl-E: move to end of line
+                if (cursor < line_buf.items.len) {
+                    cursor = line_buf.items.len;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x06 => { // Ctrl-F: move right one UTF-8 char
+                if (cursor < line_buf.items.len) {
+                    cursor = utf8NextBoundary(line_buf.items, cursor);
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x0B => { // Ctrl-K: kill from cursor to end of line
+                if (cursor < line_buf.items.len) {
+                    line_buf.shrinkRetainingCapacity(cursor);
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x7F, 0x08 => { // Backspace / DEL: erase one complete UTF-8 codepoint before cursor
+                if (cursor > 0) {
+                    const prev = utf8PrevBoundary(line_buf.items, cursor);
+                    line_buf.replaceRangeAssumeCapacity(prev, cursor - prev, &.{});
+                    cursor = prev;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x15 => { // Ctrl-U: delete from start of line to cursor (or clear whole line)
+                if (cursor > 0) {
+                    line_buf.replaceRangeAssumeCapacity(0, cursor, &.{});
+                    cursor = 0;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                } else if (line_buf.items.len > 0) {
+                    line_buf.clearRetainingCapacity();
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x17 => { // Ctrl-W: delete previous word before cursor
+                if (cursor > 0) {
+                    var p = cursor;
+                    while (p > 0 and line_buf.items[p - 1] == ' ') p = utf8PrevBoundary(line_buf.items, p);
+                    while (p > 0 and line_buf.items[p - 1] != ' ') p = utf8PrevBoundary(line_buf.items, p);
+                    line_buf.replaceRangeAssumeCapacity(p, cursor - p, &.{});
+                    cursor = p;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            0x1B => { // ANSI Escape sequences: arrows, Home/End, Delete, Option+Left/Right
+                const b1 = stdin.takeByte() catch continue;
+                if (b1 == '[') {
+                    const b2 = stdin.takeByte() catch continue;
+                    switch (b2) {
+                        'A' => { // Up arrow (history)
+                            if (cmd_history.len > 0) {
+                                if (hist_idx > 0) hist_idx -= 1;
+                                line_buf.clearRetainingCapacity();
+                                try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
+                                cursor = line_buf.items.len;
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        'B' => { // Down arrow (history)
+                            line_buf.clearRetainingCapacity();
+                            if (hist_idx + 1 < cmd_history.len) {
+                                hist_idx += 1;
+                                try line_buf.appendSlice(allocator, cmd_history[hist_idx]);
+                            } else {
+                                hist_idx = cmd_history.len;
+                            }
+                            cursor = line_buf.items.len;
+                            try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        },
+                        'C' => { // Right arrow
+                            if (cursor < line_buf.items.len) {
+                                cursor = utf8NextBoundary(line_buf.items, cursor);
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        'D' => { // Left arrow
+                            if (cursor > 0) {
+                                cursor = utf8PrevBoundary(line_buf.items, cursor);
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        'H' => { // Home
+                            if (cursor > 0) {
+                                cursor = 0;
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        'F' => { // End
+                            if (cursor < line_buf.items.len) {
+                                cursor = line_buf.items.len;
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        '3' => { // Forward Delete: ESC [ 3 ~
+                            const b3 = stdin.takeByte() catch continue;
+                            if (b3 == '~' and cursor < line_buf.items.len) {
+                                const next = utf8NextBoundary(line_buf.items, cursor);
+                                line_buf.replaceRangeAssumeCapacity(cursor, next - cursor, &.{});
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        '1' => { // Modified arrows e.g. ESC [ 1 ; 3 D (Option+Left) / C (Option+Right)
+                            const b3 = stdin.takeByte() catch continue;
+                            if (b3 == ';') {
+                                _ = stdin.takeByte() catch continue;
+                                const b5 = stdin.takeByte() catch continue;
+                                if (b5 == 'D' and cursor > 0) {
+                                    while (cursor > 0 and line_buf.items[cursor - 1] == ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                                    while (cursor > 0 and line_buf.items[cursor - 1] != ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                } else if (b5 == 'C' and cursor < line_buf.items.len) {
+                                    while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                                    while (cursor < line_buf.items.len and line_buf.items[cursor] == ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                                }
+                            } else if (b3 == '~' and cursor > 0) {
+                                cursor = 0;
+                                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            }
+                        },
+                        else => {},
+                    }
+                } else if (b1 == 'O') {
+                    const b2 = stdin.takeByte() catch continue;
+                    if (b2 == 'H' and cursor > 0) {
+                        cursor = 0;
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    } else if (b2 == 'F' and cursor < line_buf.items.len) {
+                        cursor = line_buf.items.len;
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    }
+                } else if (b1 == 'b' and cursor > 0) { // macOS Option+Left sends ESC b
+                    while (cursor > 0 and line_buf.items[cursor - 1] == ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                    while (cursor > 0 and line_buf.items[cursor - 1] != ' ') cursor = utf8PrevBoundary(line_buf.items, cursor);
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                } else if (b1 == 'f' and cursor < line_buf.items.len) { // macOS Option+Right sends ESC f
+                    while (cursor < line_buf.items.len and line_buf.items[cursor] != ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                    while (cursor < line_buf.items.len and line_buf.items[cursor] == ' ') cursor = utf8NextBoundary(line_buf.items, cursor);
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+            else => {
+                if (b >= 0x20) {
+                    var seq: [4]u8 = undefined;
+                    const seq_len: usize = if (b < 0x80) 1 else if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
+                    seq[0] = b;
+                    var got: usize = 1;
+                    while (got < seq_len) : (got += 1) {
+                        seq[got] = stdin.takeByte() catch break;
+                    }
+                    try line_buf.insertSlice(allocator, cursor, seq[0..got]);
+                    cursor += got;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                }
+            },
+        }
+    }
+}
+
+pub fn runRepl(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    out: *Io.Writer,
+    base_params: GenParams,
+    initial_no_think: bool,
+    system_prompt: ?[]const u8,
+    initial_agent_mode: bool,
+    initial_yolo: bool,
+    model_fp: u64,
+) !void {
+    var no_think = initial_no_think;
+    var agent_mode = initial_agent_mode;
+    var yolo_mode = initial_yolo;
+    var history: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        freeChatHistory(allocator, &history);
+        history.deinit(allocator);
+    }
+
+    const resetSystemPrompt = struct {
+        fn init(alloc: Allocator, hist: *std.ArrayList(ChatMessage), sp: ?[]const u8, is_agent: bool) !void {
+            if (is_agent) {
+                const asp = try agent.buildAgentSystemPrompt(alloc, sp);
+                try hist.append(alloc, .{ .role = "system", .content = asp });
+            } else if (sp) |s| {
+                try hist.append(alloc, .{ .role = "system", .content = try alloc.dupe(u8, s) });
+            }
+        }
+    }.init;
+    try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+
+    // Pre-fill static system prompt + tools into GPU KV/GDN cache right at startup so the first "hello" replies instantly!
+    if (agent_mode) {
+        const pre_prompt = try formatChatPromptWithTools(allocator, history.items, &agent.AGENT_TOOLS_JSON, no_think);
+        defer allocator.free(pre_prompt);
+        // Strip the trailing `<|im_start|>assistant\n<think>...` suffix so it stops cleanly right after system `<|im_end|>\n`!
+        const suffix = if (no_think) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+        const static_prefix = if (std.mem.endsWith(u8, pre_prompt, suffix))
+            pre_prompt[0 .. pre_prompt.len - suffix.len]
+        else
+            pre_prompt;
+        const pre_ids = try session.tok.encode(allocator, static_prefix);
+        defer allocator.free(pre_ids);
+        const t_p0 = Io.Clock.awake.now(io);
+        const from_disk = try session.prefillPrefix(io, pre_ids, model_fp, true);
+        const pre_ms = @as(f64, @floatFromInt(t_p0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+        if (from_disk) {
+            std.debug.print("[airmind-agent] Restored {d} cached system+tool tokens from disk in {d:.0}ms (instant!)\n", .{ pre_ids.len, pre_ms });
+        } else {
+            std.debug.print("[airmind-agent] Ready! Pre-cached {d} system+tool tokens in {d:.1}s (saved for instant future launches)\n", .{ pre_ids.len, pre_ms / 1000.0 });
+        }
+    }
+
+    var cwd_buf: [512]u8 = undefined;
+    const cwd_str = agent.getCwdBuf(&cwd_buf);
+    try out.print(
+        \\AirMind local coding agent REPL (backend={s}, ctx={d}, think={s}, agent={s}, yolo={s})
+        \\Workspace: {s}
+        \\Tools: list_files, read_file, grep_files, web_search, web_fetch, plot_chart (auto) | write_file, edit_file, run_shell (approve)
+        \\Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit
+        \\
+    , .{
+        if (session.use_gpu) "metal" else "cpu",
+        session.max_ctx,
+        if (no_think) "off" else "on",
+        if (agent_mode) "on" else "off",
+        if (yolo_mode) "on" else "off",
+        cwd_str,
+    });
+    try out.flush();
+
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_reader_impl: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    const stdin = &stdin_reader_impl.interface;
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+    var cmd_history: std.ArrayList([]u8) = .empty;
+    defer {
+        for (cmd_history.items) |h| allocator.free(h);
+        cmd_history.deinit(allocator);
+    }
+    var last_stats: ?GenStats = null;
+
+    while (true) {
+        try out.writeAll("\n");
+        try out.flush();
+        const prompt_label: []const u8 = if (agent_mode) "Agent> " else "You> ";
+
+        if (try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items)) {
+            try out.writeAll("\nBye.\n");
+            try out.flush();
+            break;
+        }
+
+        const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (cmd_history.items.len == 0 or !std.mem.eql(u8, cmd_history.items[cmd_history.items.len - 1], trimmed)) {
+            if (cmd_history.items.len >= 50) {
+                allocator.free(cmd_history.orderedRemove(0));
+            }
+            try cmd_history.append(allocator, try allocator.dupe(u8, trimmed));
+        }
+
+        if (std.mem.eql(u8, trimmed, "/quit") or std.mem.eql(u8, trimmed, "/exit")) {
+            try out.writeAll("Bye.\n");
+            try out.flush();
+            break;
+        }
+        if (std.mem.eql(u8, trimmed, "/clear") or std.mem.eql(u8, trimmed, "/reset")) {
+            session.reset();
+            freeChatHistory(allocator, &history);
+            try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+            if (agent_mode) {
+                const pre_p = try formatChatPromptWithTools(allocator, history.items, &agent.AGENT_TOOLS_JSON, no_think);
+                defer allocator.free(pre_p);
+                const sfx = if (no_think) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+                const spref = if (std.mem.endsWith(u8, pre_p, sfx)) pre_p[0 .. pre_p.len - sfx.len] else pre_p;
+                const pids = try session.tok.encode(allocator, spref);
+                defer allocator.free(pids);
+                _ = session.prefillPrefix(io, pids, model_fp, false) catch false;
+            }
+            try out.writeAll("[context cleared (system cache ready)]\n");
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/think")) {
+            no_think = !no_think;
+            try out.print("[thinking mode: {s}]\n", .{if (no_think) "off" else "on"});
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/agent")) {
+            agent_mode = !agent_mode;
+            session.reset();
+            freeChatHistory(allocator, &history);
+            try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+            try out.print("[agent tools: {s} (context reset)]\n", .{if (agent_mode) "on" else "off"});
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/yolo")) {
+            yolo_mode = !yolo_mode;
+            try out.print("[yolo auto-approve: {s}]\n", .{if (yolo_mode) "on" else "off"});
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/stats")) {
+            try out.print("[ctx: {d}/{d} tokens | agent={s} | yolo={s}", .{
+                session.currentPos(), session.max_ctx,
+                if (agent_mode) "on" else "off", if (yolo_mode) "on" else "off",
+            });
+            if (last_stats) |st| {
+                const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+                const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+                try out.print(" | last turn: cached={d}, prefill={d} tok ({d:.1} tok/s), decode={d} tok ({d:.1} tok/s)", .{
+                    st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
+                });
+            }
+            try out.writeAll("]\n");
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/compact")) {
+            const b1 = try compactHistoryStage(allocator, &history, true);
+            session.reset();
+            try out.print("[compacted history: freed ~{d} bytes, {d} messages kept]\n", .{ b1, history.items.len });
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/help")) {
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /compact, /clear, /stats, /quit\n");
+            try out.flush();
+            continue;
+        }
+
+        try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, trimmed) });
+
+        const max_tool_steps: usize = if (agent_mode) 12 else 1;
+        var step_idx: usize = 0;
+        var total_tool_calls: usize = 0;
+
+        while (step_idx < max_tool_steps) : (step_idx += 1) {
+            const tools_slice: []const []const u8 = if (agent_mode) &agent.AGENT_TOOLS_JSON else &.{};
+            var prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+            var prompt_ids = try session.tok.encode(allocator, prompt_str);
+
+            // Auto-compact context cleanly when approaching `max_ctx` (reserves 256 tokens for generation!)
+            const reserve: usize = @min(@as(usize, 256), session.max_ctx / 4);
+            if (prompt_ids.len + reserve >= session.max_ctx) {
+                const before_toks = prompt_ids.len;
+                // Stage 1: shrink old verbose tool outputs first
+                _ = try compactHistoryStage(allocator, &history, false);
+                allocator.free(prompt_str);
+                allocator.free(prompt_ids);
+                prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+                prompt_ids = try session.tok.encode(allocator, prompt_str);
+
+                // Stage 2: drop oldest non-system turns until comfortable (< 80% of max_ctx)
+                var drops: usize = 0;
+                while (prompt_ids.len + reserve >= session.max_ctx and drops < 16) : (drops += 1) {
+                    const freed = try compactHistoryStage(allocator, &history, true);
+                    if (freed == 0) break;
+                    allocator.free(prompt_str);
+                    allocator.free(prompt_ids);
+                    prompt_str = try formatChatPromptWithTools(allocator, history.items, tools_slice, no_think);
+                    prompt_ids = try session.tok.encode(allocator, prompt_str);
+                }
+                if (prompt_ids.len < before_toks) {
+                    std.debug.print("\n\x1b[2m[airmind-agent] Context auto-compacted: {d} -> {d}/{d} tok\x1b[0m\n", .{
+                        before_toks, prompt_ids.len, session.max_ctx,
+                    });
+                }
+            }
+            defer allocator.free(prompt_str);
+            defer allocator.free(prompt_ids);
+
+            if (prompt_ids.len + 32 >= session.max_ctx) {
+                try out.print("[context full ({d}/{d}) even after compaction, use /clear to reset]\n", .{ prompt_ids.len, session.max_ctx });
+                try out.flush();
+                if (step_idx == 0) {
+                    freeChatMessage(allocator, history.pop().?);
+                }
+                break;
+            }
+
+            var raw_reply: std.ArrayList(u8) = .empty;
+            defer raw_reply.deinit(allocator);
+            var streamed_len: usize = 0;
+            var in_tool_call: bool = false;
+            var tc_start_pos: usize = 0;
+            var tc_chunks: usize = 0;
+            var tc_spinner_shown: bool = false;
+            const t_gen_start = Io.Clock.awake.now(io);
+
+            var repl_params = base_params;
+            repl_params.show_progress = true;
+
+            const ReplCb = struct {
+                out: *Io.Writer,
+                io: Io,
+                raw_reply: *std.ArrayList(u8),
+                allocator: Allocator,
+                has_tools: bool,
+                streamed_len: *usize,
+                in_tool_call: *bool,
+                tc_start_pos: *usize,
+                tc_chunks: *usize,
+                tc_spinner_shown: *bool,
+                t_start: Io.Timestamp,
+
+                fn renderToolSpinner(ctx: @This()) void {
+                    const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+                    const frame = frames[ctx.tc_chunks.* % frames.len];
+                    const tc_slice = ctx.raw_reply.items[ctx.tc_start_pos.*..];
+                    var fn_name: []const u8 = "tool";
+                    if (std.mem.indexOf(u8, tc_slice, "<function=")) |fs| {
+                        const ns = fs + "<function=".len;
+                        if (std.mem.indexOfScalar(u8, tc_slice[ns..], '>')) |ne| {
+                            if (ne > 0 and ne <= 32) fn_name = tc_slice[ns .. ns + ne];
+                        }
+                    }
+                    const n_lines = std.mem.count(u8, tc_slice, "\n");
+                    const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
+                    std.debug.print("\r\x1b[2m{s} Preparing {s} ({d} bytes, {d} lines, {d:.1}s)...\x1b[0m\x1b[K", .{
+                        frame, fn_name, tc_slice.len, n_lines, elapsed_s,
+                    });
+                    ctx.tc_spinner_shown.* = true;
+                }
+
+                fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                    try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                    if (!ctx.has_tools) {
+                        try ctx.out.writeAll(chunk);
+                        try ctx.out.flush();
+                        return;
+                    }
+                    if (ctx.in_tool_call.*) {
+                        ctx.tc_chunks.* += 1;
+                        if (ctx.tc_chunks.* == 1 or (ctx.tc_chunks.* % 3 == 0)) {
+                            ctx.renderToolSpinner();
+                        }
+                        return;
+                    }
+                    const full = ctx.raw_reply.items;
+                    const tail = full[ctx.streamed_len.*..];
+                    if (std.mem.indexOf(u8, tail, "<tool_call>")) |tc_rel| {
+                        if (tc_rel > 0) {
+                            try ctx.out.writeAll(tail[0..tc_rel]);
+                            try ctx.out.flush();
+                            ctx.streamed_len.* += tc_rel;
+                        }
+                        if (ctx.streamed_len.* > 0 and ctx.raw_reply.items[ctx.streamed_len.* - 1] != '\n') {
+                            try ctx.out.writeAll("\n");
+                            try ctx.out.flush();
+                        }
+                        ctx.in_tool_call.* = true;
+                        ctx.tc_start_pos.* = ctx.streamed_len.*;
+                        ctx.tc_chunks.* = 1;
+                        ctx.renderToolSpinner();
+                        return;
+                    }
+                    const hold: usize = "<tool_call>".len;
+                    if (tail.len > hold) {
+                        const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
+                        if (safe > 0) {
+                            try ctx.out.writeAll(tail[0..safe]);
+                            try ctx.out.flush();
+                            ctx.streamed_len.* += safe;
+                        }
+                    }
+                }
+            };
+
+            const st = try session.generate(io, prompt_ids, repl_params, ReplCb{
+                .out = out,
+                .io = io,
+                .raw_reply = &raw_reply,
+                .allocator = allocator,
+                .has_tools = agent_mode,
+                .streamed_len = &streamed_len,
+                .in_tool_call = &in_tool_call,
+                .tc_start_pos = &tc_start_pos,
+                .tc_chunks = &tc_chunks,
+                .tc_spinner_shown = &tc_spinner_shown,
+                .t_start = t_gen_start,
+            }, ReplCb.onChunk);
+            if (tc_spinner_shown) {
+                std.debug.print("\r\x1b[K", .{});
+            }
+            last_stats = st;
+
+            if (!agent_mode) {
+                try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
+                const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+                const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+                try out.print("\n[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]\n", .{
+                    st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, session.currentPos(), session.max_ctx,
+                });
+                try out.flush();
+                break;
+            }
+
+            var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+            defer parsed_reply.deinit(allocator);
+
+            if (parsed_reply.tool_calls.len == 0) {
+                if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                    try out.writeAll(raw_reply.items[streamed_len..]);
+                }
+                try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
+                const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+                const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+                try out.print("\n[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
+                    st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
+                });
+                if (st.spec_accepted > 0) {
+                    try out.print(" (+{d} spec)", .{st.spec_accepted});
+                }
+                try out.print(" | tools {d} | ctx {d}/{d}]\n", .{
+                    total_tool_calls, session.currentPos(), session.max_ctx,
+                });
+                try out.flush();
+                break;
+            }
+
+            // Record assistant message with structured tool_calls (matches exact Qwen4 template for 100% prefix cache hit!)
+            var tc_msgs = try allocator.alloc(ToolCallMsg, parsed_reply.tool_calls.len);
+            errdefer allocator.free(tc_msgs);
+            for (parsed_reply.tool_calls, 0..) |tc, ti| {
+                tc_msgs[ti] = .{
+                    .name = try allocator.dupe(u8, tc.name),
+                    .arguments_json = try allocator.dupe(u8, tc.arguments_json),
+                };
+            }
+            try history.append(allocator, .{
+                .role = "assistant",
+                .content = try allocator.dupe(u8, std.mem.trimEnd(u8, parsed_reply.visible_text, " \t\r\n")),
+                .tool_calls = tc_msgs,
+            });
+
+            if (streamed_len > 0) try out.writeAll("\n");
+
+            // Execute each tool call and append `role: "tool"` result
+            for (parsed_reply.tool_calls) |tc| {
+                total_tool_calls += 1;
+                const preview = try agent.formatToolPreview(allocator, tc.name, tc.arguments_json);
+                defer allocator.free(preview);
+
+                var approved = true;
+                if (agent.isMutatingTool(tc.name) and !yolo_mode) {
+                    try out.print("[approve] {s}\n  Allow? [y]es / [n]o / [a]lways: ", .{preview});
+                    try out.flush();
+                    var ans_buf: std.ArrayList(u8) = .empty;
+                    defer ans_buf.deinit(allocator);
+                    const eof_ans = try readLineRaw(allocator, stdin, &ans_buf);
+                    const ans = std.mem.trim(u8, ans_buf.items, " \t\r\n");
+                    if (!eof_ans and ans.len > 0 and (ans[0] == 'a' or ans[0] == 'A')) {
+                        yolo_mode = true;
+                        approved = true;
+                    } else if (!eof_ans and ans.len > 0 and (ans[0] == 'y' or ans[0] == 'Y')) {
+                        approved = true;
+                    } else {
+                        approved = false;
+                    }
+                } else {
+                    try out.print("[tool] {s}\n", .{preview});
+                    try out.flush();
+                }
+
+                if (!approved) {
+                    try out.writeAll("  -> declined by user\n");
+                    try out.flush();
+                    try history.append(allocator, .{
+                        .role = "tool",
+                        .content = try allocator.dupe(u8, "Error: tool execution declined by user."),
+                    });
+                } else {
+                    var res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
+                    defer res.deinit(allocator);
+                    try out.print("  -> {s}: {s}\n", .{ if (res.ok) "ok" else "err", res.summary });
+                    if (res.display) |disp| {
+                        try out.writeAll("\n");
+                        try out.writeAll(disp);
+                        try out.writeAll("\n");
+                    }
+                    try out.flush();
+                    try history.append(allocator, .{
+                        .role = "tool",
+                        .content = try allocator.dupe(u8, res.output),
+                    });
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Resident OpenAI-Compatible HTTP/1.1 Server (`airmind serve`)
+// ============================================================================
+
+const HttpRequest = struct {
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    raw_buf: []u8,
+
+    fn deinit(self: *HttpRequest, allocator: Allocator) void {
+        allocator.free(self.raw_buf);
+    }
+};
+
+fn readHttpRequest(allocator: Allocator, reader: *Io.Reader) !?HttpRequest {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    // 1. Read until "\r\n\r\n" (cap headers at 64 KiB)
+    var header_end: ?usize = null;
+    while (buf.items.len < 65536) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                if (buf.items.len == 0) {
+                    buf.deinit(allocator);
+                    return null;
+                }
+                break;
+            },
+            else => return err,
+        };
+        try buf.append(allocator, b);
+        if (buf.items.len >= 4 and std.mem.eql(u8, buf.items[buf.items.len - 4 ..], "\r\n\r\n")) {
+            header_end = buf.items.len;
+            break;
+        }
+    }
+    const hdr_end = header_end orelse return error.InvalidHttpHeaders;
+
+    // 2. Parse request line: METHOD PATH HTTP/1.x
+    const header_text = buf.items[0..hdr_end];
+    const line_end = std.mem.indexOf(u8, header_text, "\r\n") orelse return error.InvalidHttpRequest;
+    const req_line = header_text[0..line_end];
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method_slice = parts.next() orelse return error.InvalidHttpRequest;
+    const path_raw = parts.next() orelse return error.InvalidHttpRequest;
+    const method_off = @intFromPtr(method_slice.ptr) - @intFromPtr(buf.items.ptr);
+    const method_len = method_slice.len;
+    const path_off = @intFromPtr(path_raw.ptr) - @intFromPtr(buf.items.ptr);
+    const path_no_q = if (std.mem.indexOfScalar(u8, path_raw, '?')) |q| path_raw[0..q] else path_raw;
+    const path_len = path_no_q.len;
+
+    // 3. Parse Content-Length (case-insensitive)
+    var content_len: usize = 0;
+    var lines = std.mem.splitSequence(u8, header_text[line_end + 2 ..], "\r\n");
+    while (lines.next()) |ln| {
+        if (ln.len == 0) break;
+        if (std.mem.indexOfScalar(u8, ln, ':')) |colon| {
+            const name = std.mem.trim(u8, ln[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                const val = std.mem.trim(u8, ln[colon + 1 ..], " \t");
+                content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+            }
+        }
+    }
+    if (content_len > 4 * 1024 * 1024) return error.BodyTooLarge;
+
+    // 4. Read exact body bytes
+    const body_start = buf.items.len;
+    try buf.ensureTotalCapacity(allocator, body_start + content_len);
+    for (0..content_len) |_| {
+        const b = try reader.takeByte();
+        try buf.append(allocator, b);
+    }
+
+    const raw = try buf.toOwnedSlice(allocator);
+    return HttpRequest{
+        .method = raw[method_off .. method_off + method_len],
+        .path = raw[path_off .. path_off + path_len],
+        .body = raw[body_start .. body_start + content_len],
+        .raw_buf = raw,
+    };
+}
+
+fn sendJsonResponse(w: *Io.Writer, status_line: []const u8, body: []const u8) !void {
+    try w.print(
+        "HTTP/1.1 {s}\r\n" ++
+            "Content-Type: application/json; charset=utf-8\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ status_line, body.len },
+    );
+    try w.writeAll(body);
+    try w.flush();
+}
+
+fn sendSseHeaders(w: *Io.Writer) !void {
+    try w.writeAll(
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+            "Cache-Control: no-cache\r\n" ++
+            "Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" ++
+            "Connection: close\r\n\r\n",
+    );
+    try w.flush();
+}
+
+fn extractMessageContent(allocator: Allocator, val: std.json.Value) ![]u8 {
+    switch (val) {
+        .string => |s| return allocator.dupe(u8, s),
+        .array => |arr| {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            for (arr.items) |item| {
+                if (item == .object) {
+                    if (item.object.get("text")) |tv| {
+                        if (tv == .string) try out.appendSlice(allocator, tv.string);
+                    }
+                }
+            }
+            return out.toOwnedSlice(allocator);
+        },
+        else => return allocator.dupe(u8, ""),
+    }
+}
+
+fn parseStopSeqs(allocator: Allocator, val: std.json.Value) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    switch (val) {
+        .string => |s| if (s.len > 0) try list.append(allocator, try allocator.dupe(u8, s)),
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (item == .string and item.string.len > 0) {
+                    try list.append(allocator, try allocator.dupe(u8, item.string));
+                }
+            }
+        },
+        else => {},
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn jsonFloat(obj: std.json.ObjectMap, key: []const u8, default_val: f32) f32 {
+    const v = obj.get(key) orelse return default_val;
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => default_val,
+    };
+}
+
+fn jsonUsize(obj: std.json.ObjectMap, key: []const u8, default_val: usize) usize {
+    const v = obj.get(key) orelse return default_val;
+    return switch (v) {
+        .integer => |i| if (i > 0) @intCast(i) else default_val,
+        .float => |f| if (f > 0) @intFromFloat(f) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
+    const v = obj.get(key) orelse return default_val;
+    return switch (v) {
+        .bool => |b| b,
+        else => default_val,
+    };
+}
+
+pub fn runServe(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    host: []const u8,
+    port: u16,
+    base_params: GenParams,
+    default_no_think: bool,
+    model_name: []const u8,
+) !void {
+    const addr = try Io.net.IpAddress.parseIp4(host, port);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    std.debug.print(
+        "[airmind-serve] Listening on http://{s}:{d} (model={s}, backend={s}, ctx={d}, think={s})\n" ++
+            "[airmind-serve] Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions\n",
+        .{
+            host,
+            port,
+            model_name,
+            if (session.use_gpu) "metal" else "cpu",
+            session.max_ctx,
+            if (default_no_think) "off" else "on",
+        },
+    );
+
+    var req_counter: u64 = 0;
+
+    while (true) {
+        const stream = server.accept(io) catch |err| {
+            std.debug.print("[airmind-serve] accept error: {any}\n", .{err});
+            continue;
+        };
+        defer stream.close(io);
+
+        req_counter += 1;
+        handleConnection(allocator, io, session, stream, base_params, default_no_think, model_name, req_counter) catch |err| {
+            std.debug.print("[airmind-serve] req #{d} error: {any}\n", .{ req_counter, err });
+        };
+    }
+}
+
+fn handleConnection(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    stream: Io.net.Stream,
+    base_params: GenParams,
+    default_no_think: bool,
+    model_name: []const u8,
+    req_id: u64,
+) !void {
+    var rbuf: [8192]u8 = undefined;
+    var wbuf: [8192]u8 = undefined;
+    var reader_impl = Io.net.Stream.Reader.init(stream, io, &rbuf);
+    var writer_impl = Io.net.Stream.Writer.init(stream, io, &wbuf);
+    const r = &reader_impl.interface;
+    const w = &writer_impl.interface;
+
+    var req = (try readHttpRequest(allocator, r)) orelse return;
+    defer req.deinit(allocator);
+
+    if (std.mem.eql(u8, req.method, "OPTIONS")) {
+        try w.writeAll(
+            "HTTP/1.1 204 No Content\r\n" ++
+                "Access-Control-Allow-Origin: *\r\n" ++
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" ++
+                "Content-Length: 0\r\n" ++
+                "Connection: close\r\n\r\n",
+        );
+        try w.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"backend\":\"{s}\",\"ctx\":{d},\"cached_tokens\":{d}}}",
+            .{ model_name, if (session.use_gpu) "metal" else "cpu", session.max_ctx, session.currentPos() },
+        );
+        defer allocator.free(body);
+        try sendJsonResponse(w, "200 OK", body);
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"airmind\"}}]}}",
+            .{model_name},
+        );
+        defer allocator.free(body);
+        try sendJsonResponse(w, "200 OK", body);
+        return;
+    }
+
+    const is_chat = std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions");
+    const is_comp = std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions");
+
+    if (std.mem.eql(u8, req.method, "POST") and (is_chat or is_comp)) {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, req.body, .{}) catch {
+            try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"JSON root must be an object\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+        const obj = parsed.value.object;
+
+        var params = base_params;
+        params.max_tokens = jsonUsize(obj, "max_completion_tokens", jsonUsize(obj, "max_tokens", base_params.max_tokens));
+        params.temperature = jsonFloat(obj, "temperature", base_params.temperature);
+        params.top_p = jsonFloat(obj, "top_p", base_params.top_p);
+        params.top_k = jsonUsize(obj, "top_k", base_params.top_k);
+        const stream_mode = jsonBool(obj, "stream", false);
+        const no_think = if (obj.get("enable_thinking")) |et|
+            (if (et == .bool) !et.bool else default_no_think)
+        else
+            default_no_think;
+
+        var stop_owned: []const []const u8 = &.{};
+        defer {
+            for (stop_owned) |sq| allocator.free(sq);
+            if (stop_owned.len > 0) allocator.free(stop_owned);
+        }
+        if (obj.get("stop")) |sv| {
+            stop_owned = try parseStopSeqs(allocator, sv);
+            params.stop_seqs = stop_owned;
+        }
+
+        var has_tools = false;
+        const prompt_str = if (is_chat) blk: {
+            const msgs_val = obj.get("messages") orelse {
+                try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Missing 'messages' field\",\"type\":\"invalid_request_error\"}}");
+                return;
+            };
+            if (msgs_val != .array) {
+                try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"'messages' must be an array\",\"type\":\"invalid_request_error\"}}");
+                return;
+            }
+            var tools_list: std.ArrayList([]u8) = .empty;
+            defer {
+                for (tools_list.items) |tj| allocator.free(tj);
+                tools_list.deinit(allocator);
+            }
+            if (obj.get("tools")) |tv| {
+                if (tv == .array) {
+                    for (tv.array.items) |t_item| {
+                        var taw: Io.Writer.Allocating = .init(allocator);
+                        defer taw.deinit();
+                        try writeJsonValue(&taw.writer, t_item);
+                        try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
+                    }
+                }
+            }
+            has_tools = tools_list.items.len > 0;
+
+            var msgs: std.ArrayList(ChatMessage) = .empty;
+            defer {
+                for (msgs.items) |m| {
+                    allocator.free(m.content);
+                    for (m.tool_calls) |tc| {
+                        allocator.free(tc.name);
+                        allocator.free(tc.arguments_json);
+                    }
+                    if (m.tool_calls.len > 0) allocator.free(m.tool_calls);
+                }
+                msgs.deinit(allocator);
+            }
+            for (msgs_val.array.items) |item| {
+                if (item != .object) continue;
+                const role = if (item.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+                const content = if (item.object.get("content")) |cv| try extractMessageContent(allocator, cv) else try allocator.dupe(u8, "");
+                var tcs: std.ArrayList(ToolCallMsg) = .empty;
+                errdefer {
+                    for (tcs.items) |tc| {
+                        allocator.free(tc.name);
+                        allocator.free(tc.arguments_json);
+                    }
+                    tcs.deinit(allocator);
+                }
+                if (item.object.get("tool_calls")) |tcv| {
+                    if (tcv == .array) {
+                        for (tcv.array.items) |tc_item| {
+                            if (tc_item != .object) continue;
+                            const fn_obj = if (tc_item.object.get("function")) |fv|
+                                (if (fv == .object) fv.object else tc_item.object)
+                            else
+                                tc_item.object;
+                            const fn_name = if (fn_obj.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                            if (fn_name.len == 0) continue;
+                            var args_str: []u8 = undefined;
+                            if (fn_obj.get("arguments")) |av| {
+                                if (av == .string) {
+                                    args_str = try allocator.dupe(u8, av.string);
+                                } else {
+                                    var aaw: Io.Writer.Allocating = .init(allocator);
+                                    defer aaw.deinit();
+                                    try writeJsonValue(&aaw.writer, av);
+                                    args_str = try allocator.dupe(u8, aaw.written());
+                                }
+                            } else {
+                                args_str = try allocator.dupe(u8, "{}");
+                            }
+                            try tcs.append(allocator, .{
+                                .name = try allocator.dupe(u8, fn_name),
+                                .arguments_json = args_str,
+                            });
+                        }
+                    }
+                }
+                try msgs.append(allocator, .{
+                    .role = role,
+                    .content = content,
+                    .tool_calls = try tcs.toOwnedSlice(allocator),
+                });
+            }
+            break :blk try formatChatPromptWithTools(allocator, msgs.items, tools_list.items, no_think);
+        } else blk: {
+            const pv = obj.get("prompt") orelse {
+                try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Missing 'prompt' field\",\"type\":\"invalid_request_error\"}}");
+                return;
+            };
+            if (pv != .string) {
+                try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"'prompt' must be a string\",\"type\":\"invalid_request_error\"}}");
+                return;
+            }
+            break :blk try allocator.dupe(u8, pv.string);
+        };
+        defer allocator.free(prompt_str);
+
+        const prompt_ids = try session.tok.encode(allocator, prompt_str);
+        defer allocator.free(prompt_ids);
+
+        if (prompt_ids.len >= session.max_ctx) {
+            try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+
+        const created: i64 = 1765000000 + @as(i64, @intCast(req_id));
+        const cid = try std.fmt.allocPrint(allocator, "{s}-{d}", .{ if (is_chat) "chatcmpl-airmind" else "cmpl-airmind", req_id });
+        defer allocator.free(cid);
+
+        if (stream_mode) {
+            try sendSseHeaders(w);
+
+            if (is_chat) {
+                try w.print(
+                    "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                    .{ cid, created, model_name },
+                );
+                try w.flush();
+            }
+
+            var raw_reply: std.ArrayList(u8) = .empty;
+            defer raw_reply.deinit(allocator);
+            var streamed_len: usize = 0;
+            var in_tool_call: bool = false;
+
+            const SseCtx = struct {
+                w: *Io.Writer,
+                allocator: Allocator,
+                cid: []const u8,
+                created: i64,
+                model_name: []const u8,
+                is_chat: bool,
+                has_tools: bool,
+                raw_reply: *std.ArrayList(u8),
+                streamed_len: *usize,
+                in_tool_call: *bool,
+
+                fn emitText(ctx: @This(), text: []const u8) !void {
+                    if (text.len == 0) return;
+                    if (ctx.is_chat) {
+                        try ctx.w.print(
+                            "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":",
+                            .{ ctx.cid, ctx.created, ctx.model_name },
+                        );
+                        try writeJsonString(ctx.w, text);
+                        try ctx.w.writeAll("},\"finish_reason\":null}]}\n\n");
+                    } else {
+                        try ctx.w.print(
+                            "data: {{\"id\":\"{s}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
+                            .{ ctx.cid, ctx.created, ctx.model_name },
+                        );
+                        try writeJsonString(ctx.w, text);
+                        try ctx.w.writeAll(",\"finish_reason\":null}]}\n\n");
+                    }
+                    try ctx.w.flush();
+                }
+
+                fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                    if (!ctx.is_chat or !ctx.has_tools) {
+                        try ctx.emitText(chunk);
+                        return;
+                    }
+                    try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                    if (ctx.in_tool_call.*) return;
+
+                    const full = ctx.raw_reply.items;
+                    const tail = full[ctx.streamed_len.*..];
+                    if (std.mem.indexOf(u8, tail, "<tool_call>")) |tc_rel| {
+                        // Emit any remaining visible text strictly before `<tool_call>` and switch to tool buffering!
+                        if (tc_rel > 0) {
+                            try ctx.emitText(tail[0..tc_rel]);
+                            ctx.streamed_len.* += tc_rel;
+                        }
+                        ctx.in_tool_call.* = true;
+                        return;
+                    }
+                    // Keep 11-byte holdback ("<tool_call>".len) so a split `<tool_call>` tag never leaks into content!
+                    const hold: usize = "<tool_call>".len;
+                    if (tail.len > hold) {
+                        const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
+                        if (safe > 0) {
+                            try ctx.emitText(tail[0..safe]);
+                            ctx.streamed_len.* += safe;
+                        }
+                    }
+                }
+            };
+
+            const sse_ctx = SseCtx{
+                .w = w,
+                .allocator = allocator,
+                .cid = cid,
+                .created = created,
+                .model_name = model_name,
+                .is_chat = is_chat,
+                .has_tools = has_tools,
+                .raw_reply = &raw_reply,
+                .streamed_len = &streamed_len,
+                .in_tool_call = &in_tool_call,
+            };
+
+            const st = try session.generate(io, prompt_ids, params, sse_ctx, SseCtx.onChunk);
+
+            var finish_reason = st.finish_reason;
+            var n_tool_calls: usize = 0;
+
+            if (is_chat and has_tools) {
+                var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+                defer parsed_reply.deinit(allocator);
+                if (parsed_reply.tool_calls.len > 0) {
+                    n_tool_calls = parsed_reply.tool_calls.len;
+                    finish_reason = "tool_calls";
+                    for (parsed_reply.tool_calls, 0..) |tc, tci| {
+                        try w.print(
+                            "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_airmind_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":",
+                            .{ cid, created, model_name, tci, req_id, tci },
+                        );
+                        try writeJsonString(w, tc.name);
+                        try w.writeAll(",\"arguments\":");
+                        try writeJsonString(w, tc.arguments_json);
+                        try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
+                        try w.flush();
+                    }
+                } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                    try sse_ctx.emitText(raw_reply.items[streamed_len..]);
+                }
+            }
+
+            if (is_chat) {
+                try w.print(
+                    "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
+                    .{ cid, created, model_name, finish_reason, st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens },
+                );
+            } else {
+                try w.print(
+                    "data: {{\"id\":\"{s}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\n",
+                    .{ cid, created, model_name, finish_reason },
+                );
+            }
+            try w.writeAll("data: [DONE]\n\n");
+            try w.flush();
+
+            const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+            const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+            std.debug.print(
+                "[airmind-serve] #{d} POST {s} (stream) | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s) | tool_calls={d}\n",
+                .{ req_id, req.path, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, n_tool_calls },
+            );
+            return;
+        } else {
+            var reply: std.ArrayList(u8) = .empty;
+            defer reply.deinit(allocator);
+
+            const CollectCtx = struct {
+                reply: *std.ArrayList(u8),
+                allocator: Allocator,
+
+                fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                    try ctx.reply.appendSlice(ctx.allocator, chunk);
+                }
+            };
+
+            const st = try session.generate(io, prompt_ids, params, CollectCtx{
+                .reply = &reply,
+                .allocator = allocator,
+            }, CollectCtx.onChunk);
+
+            var aw: Io.Writer.Allocating = .init(allocator);
+            defer aw.deinit();
+            const jw = &aw.writer;
+
+            const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
+            const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+
+            if (is_chat) {
+                var parsed_reply = if (has_tools)
+                    try parseQwen4ToolCalls(allocator, reply.items)
+                else
+                    ParsedAssistantReply{
+                        .visible_text = try allocator.dupe(u8, reply.items),
+                        .tool_calls = try allocator.alloc(ParsedToolCall, 0),
+                    };
+                defer parsed_reply.deinit(allocator);
+
+                const finish_reason = if (parsed_reply.tool_calls.len > 0) "tool_calls" else st.finish_reason;
+                try jw.print(
+                    "{{\"id\":\"{s}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
+                    .{ cid, created, model_name },
+                );
+                try writeJsonString(jw, std.mem.trimEnd(u8, parsed_reply.visible_text, " \t\r\n"));
+                if (parsed_reply.tool_calls.len > 0) {
+                    try jw.writeAll(",\"tool_calls\":[");
+                    for (parsed_reply.tool_calls, 0..) |tc, tci| {
+                        if (tci > 0) try jw.writeByte(',');
+                        try jw.print("{{\"id\":\"call_airmind_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":", .{ req_id, tci });
+                        try writeJsonString(jw, tc.name);
+                        try jw.writeAll(",\"arguments\":");
+                        try writeJsonString(jw, tc.arguments_json);
+                        try jw.writeAll("}}");
+                    }
+                    try jw.writeByte(']');
+                }
+                try jw.print(
+                    "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"cached_tokens\":{d},\"prefill_ms\":{d:.2},\"prefill_tok_per_sec\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_per_sec\":{d:.2}}}}}",
+                    .{ finish_reason, st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens, st.cached_tokens, st.prefill_ms, pre_tps, st.decode_ms, dec_tps },
+                );
+            } else {
+                try jw.print(
+                    "{{\"id\":\"{s}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
+                    .{ cid, created, model_name },
+                );
+                try writeJsonString(jw, reply.items);
+                try jw.print(
+                    ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                    .{ st.finish_reason, st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens },
+                );
+            }
+
+            try sendJsonResponse(w, "200 OK", aw.written());
+            std.debug.print(
+                "[airmind-serve] #{d} POST {s} | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s)\n",
+                .{ req_id, req.path, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps },
+            );
+            return;
+        }
+    }
+
+    try sendJsonResponse(w, "404 Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"invalid_request_error\"}}");
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "validUtf8PrefixLen holds back partial multi-byte UTF-8 sequences" {
+    // "你好" = E4 BD A0 E5 A5 BD
+    const full = "你好";
+    try std.testing.expectEqual(@as(usize, 6), validUtf8PrefixLen(full));
+    try std.testing.expectEqual(@as(usize, 3), validUtf8PrefixLen(full[0..4]));
+    try std.testing.expectEqual(@as(usize, 3), validUtf8PrefixLen(full[0..5]));
+    try std.testing.expectEqual(@as(usize, 0), validUtf8PrefixLen(full[0..2]));
+    try std.testing.expectEqual(@as(usize, 5), validUtf8PrefixLen("hello"));
+}
+
+test "writeJsonString escapes quotes, backslashes, and control characters" {
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeJsonString(&aw.writer, "hi \"zig\"\n\\ok\t");
+    try std.testing.expectEqualStrings("\"hi \\\"zig\\\"\\n\\\\ok\\t\"", aw.written());
+}
+
+test "formatChatPrompt renders Qwen4 ChatML with and without thinking" {
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "1+1=?" },
+    };
+    const p1 = try formatChatPrompt(std.testing.allocator, &msgs, true);
+    defer std.testing.allocator.free(p1);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n1+1=?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        p1,
+    );
+    const p2 = try formatChatPrompt(std.testing.allocator, &msgs, false);
+    defer std.testing.allocator.free(p2);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n1+1=?<|im_end|>\n<|im_start|>assistant\n<think>",
+        p2,
+    );
+}
+
+test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
+    const raw =
+        "Let me inspect the workspace.\n" ++
+        "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*.zig\n</parameter>\n" ++
+        "<parameter=limit>\n20\n</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n</function>\n</tool_call>";
+    var res = try parseQwen4ToolCalls(std.testing.allocator, raw);
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("Let me inspect the workspace.\n", res.visible_text);
+    try std.testing.expectEqual(@as(usize, 1), res.tool_calls.len);
+    try std.testing.expectEqualStrings("glob_files", res.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"pattern\":\"**/*.zig\",\"limit\":20,\"recursive\":true}", res.tool_calls[0].arguments_json);
+}
+
+test "utf8PopLastCodepoint, utf8DisplayWidth, and cursor boundaries handle CJK + ASCII" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, "你a好");
+    try std.testing.expectEqual(@as(usize, 5), utf8DisplayWidth(buf.items)); // 2 + 1 + 2
+    const p1 = utf8PrevBoundary(buf.items, buf.items.len);
+    try std.testing.expectEqualStrings("你a", buf.items[0..p1]);
+    const p2 = utf8PrevBoundary(buf.items, p1);
+    try std.testing.expectEqualStrings("你", buf.items[0..p2]);
+    try std.testing.expectEqual(p1, utf8NextBoundary(buf.items, p2));
+
+    try std.testing.expect(utf8PopLastCodepoint(&buf));
+    try std.testing.expectEqualStrings("你a", buf.items);
+    try std.testing.expect(utf8PopLastCodepoint(&buf));
+    try std.testing.expectEqualStrings("你", buf.items);
+    try std.testing.expect(utf8PopLastCodepoint(&buf));
+    try std.testing.expectEqualStrings("", buf.items);
+    try std.testing.expect(!utf8PopLastCodepoint(&buf));
+}
+
+test "compactHistoryStage shrinks old tool outputs and drops oldest turns" {
+    const allocator = std.testing.allocator;
+    var hist: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        freeChatHistory(allocator, &hist);
+        hist.deinit(allocator);
+    }
+    try hist.append(allocator, .{ .role = "system", .content = try allocator.dupe(u8, "sys") });
+    try hist.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "turn1") });
+    const big = try allocator.alloc(u8, 600);
+    @memset(big, 'x');
+    try hist.append(allocator, .{ .role = "tool", .content = big });
+    try hist.append(allocator, .{ .role = "tool", .content = try allocator.dupe(u8, "recent1") });
+    try hist.append(allocator, .{ .role = "tool", .content = try allocator.dupe(u8, "recent2") });
+    try hist.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "turn2") });
+    try hist.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, "ans2") });
+
+    const freed1 = try compactHistoryStage(allocator, &hist, false);
+    try std.testing.expect(freed1 > 300);
+    try std.testing.expect(std.mem.startsWith(u8, hist.items[2].content, "[compacted earlier tool output"));
+    try std.testing.expectEqualStrings("recent2", hist.items[4].content);
+
+    const before_len = hist.items.len;
+    _ = try compactHistoryStage(allocator, &hist, true);
+    try std.testing.expect(hist.items.len < before_len);
+    try std.testing.expectEqualStrings("sys", hist.items[0].content);
+}

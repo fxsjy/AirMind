@@ -63,7 +63,7 @@ const HostProfile = struct {
             .p_cores = @max(1, p_cores),
             .e_cores = e_cores,
             .total_cores = @max(1, total_cores),
-            .default_ctx = if (mem_gib <= 18) 4096 else 8192,
+            .default_ctx = if (mem_gib <= 18) 8192 else if (mem_gib < 36) 16384 else 65536,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib <= 18) 3072 else 4096,
             .default_use_spec = (mem_gib > 18),
@@ -729,7 +729,7 @@ pub fn main(init: std.process.Init) !void {
         var port: u16 = 8080;
         var model_name: []const u8 = "qwen4-35b-a3b";
         var max_tokens: usize = host_prof.default_max_tokens_serve;
-        var max_ctx: usize = if (is_serve) host_prof.default_ctx else @max(host_prof.default_ctx, @as(usize, 6144));
+        var max_ctx: usize = if (is_serve) host_prof.default_ctx else @max(host_prof.default_ctx, @as(usize, 12288));
         var n_threads: usize = host_prof.p_cores;
         var temp: f32 = 0.0;
         var temp_explicit = false;
@@ -1060,7 +1060,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\
         \\Common options (optional — sensible defaults chosen automatically for this machine):
         \\  -m <path.gguf>    Model shard path (repeatable; omitted = auto-discover under models/)
-        \\  -c <ctx>          Context window (auto: 8192 repl/agent, 4096 serve on 16 GiB RAM)
+        \\  -c <ctx>          Context window (auto: 12K on 16 GiB, 16K on 24-32 GiB, 64K on >=36 GiB; Q8_0 KV)
         \\  -n <tokens>       Max tokens to generate per turn (auto: 1024 repl/serve, 512 chat/run)
         \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS streaming
         \\  --smart / --deep  Extra IQ2 depth: --smart (Loop T=2 PS) | --deep (Loop T=2 + 320-tok bounded think)

@@ -1410,6 +1410,12 @@ struct QsaPrepParams {
     float eps;
 };
 
+// Q8_0 Packed KV Head layout (head_dim = 256):
+//   bytes [0..15]   : 8 x half scales (1 scale per 32-element sub-block, matches sgitg 0..7!)
+//   bytes [16..271] : 256 x char int8 quantized values (16-byte aligned for char4 loads!)
+// Total = 272 bytes/head (544 bytes/tok for n_head_kv=2) -> 46.9% less KV memory & DRAM bandwidth vs FP16!
+#define KV_HEAD_BYTES(hd) (((hd) >> 4) + (hd))
+
 kernel void k_qsa_qk_norm_rope_kv(
     device const float *q_full    [[buffer(0)]],
     device const float *k_cur     [[buffer(1)]],
@@ -1419,8 +1425,8 @@ kernel void k_qsa_qk_norm_rope_kv(
     device const float *inv_freq  [[buffer(5)]],
     device float *q_out           [[buffer(6)]],
     device float *gate_out        [[buffer(7)]],
-    device half *kv_k             [[buffer(8)]],
-    device half *kv_v             [[buffer(9)]],
+    device uchar *kv_k            [[buffer(8)]],
+    device uchar *kv_v            [[buffer(9)]],
     constant QsaPrepParams &p     [[buffer(10)]],
     uint h                        [[threadgroup_position_in_grid]],
     uint d                        [[thread_index_in_threadgroup]],
@@ -1431,6 +1437,8 @@ kernel void k_qsa_qk_norm_rope_kv(
     threadgroup float buf[256];
 
     bool is_q = (h < p.n_head);
+    uint head_bytes = KV_HEAD_BYTES(p.head_dim);
+    uint sc_bytes = p.head_dim >> 4; // 16 for head_dim=256
     float val;
     if (is_q) {
         val = q_full[h * 2 * p.head_dim + d];
@@ -1438,8 +1446,14 @@ kernel void k_qsa_qk_norm_rope_kv(
     } else {
         uint kh = h - p.n_head;
         val = k_cur[kh * p.head_dim + d];
-        uint kv_dim = p.n_head_kv * p.head_dim;
-        kv_v[p.pos * kv_dim + kh * p.head_dim + d] = half(v_cur[kh * p.head_dim + d]);
+        // Quantize V directly into Q8_0 (each simdgroup sgitg=0..7 owns 1 exact 32-element block!)
+        float vv = v_cur[kh * p.head_dim + d];
+        float vamax = simd_max(abs(vv));
+        float vscale = vamax * (1.0f / 127.0f);
+        float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+        device uchar *vdst = kv_v + (p.pos * p.n_head_kv + kh) * head_bytes;
+        if (lane == 0) ((device half *)vdst)[sgitg] = half(vscale);
+        ((device char *)(vdst + sc_bytes))[d] = (char)rint(clamp(vv * vinv, -127.0f, 127.0f));
     }
 
     float ss = simd_sum(val * val);
@@ -1472,8 +1486,13 @@ kernel void k_qsa_qk_norm_rope_kv(
         q_out[h * p.head_dim + d] = buf[d];
     } else {
         uint kh = h - p.n_head;
-        uint kv_dim = p.n_head_kv * p.head_dim;
-        kv_k[p.pos * kv_dim + kh * p.head_dim + d] = half(buf[d]);
+        float kv = buf[d];
+        float kamax = simd_max(abs(kv));
+        float kscale = kamax * (1.0f / 127.0f);
+        float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
+        device uchar *kdst = kv_k + (p.pos * p.n_head_kv + kh) * head_bytes;
+        if (lane == 0) ((device half *)kdst)[sgitg] = half(kscale);
+        ((device char *)(kdst + sc_bytes))[d] = (char)rint(clamp(kv * kinv, -127.0f, 127.0f));
     }
 }
 
@@ -1484,13 +1503,21 @@ struct QsaAttnParams {
     uint seq_len;
 };
 
-// ZERO-BARRIER Warp-Level Single-Token QSA Attention + Gate: Grid (16, 1, 1), TG (32, 1, 1)!
-// Eliminates 3 barriers/pos -> 18x faster at ctx=401 (2.83ms -> 0.15ms)!
+struct QsaSplitParams {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint seq_len;
+    uint n_splits;
+};
+
+// ZERO-BARRIER Warp-Level Single-Token Q8_0 QSA Attention + Gate: Grid (16, 1, 1), TG (32, 1, 1)!
+// Reads Q8_0 KV (47% less bandwidth than FP16) for short sequences (< 512 tokens).
 kernel void k_qsa_attn_gate(
     device const float *q_all    [[buffer(0)]],
     device const float *gate_all [[buffer(1)]],
-    device const half *kv_k      [[buffer(2)]],
-    device const half *kv_v      [[buffer(3)]],
+    device const uchar *kv_k     [[buffer(2)]],
+    device const uchar *kv_v     [[buffer(3)]],
     device float *attn_out       [[buffer(4)]],
     constant QsaAttnParams &p    [[buffer(5)]],
     uint h                       [[threadgroup_position_in_grid]],
@@ -1498,8 +1525,10 @@ kernel void k_qsa_attn_gate(
 ) {
     uint group = p.n_head / p.n_head_kv;
     uint kh = h / group;
-    uint kv_dim = p.n_head_kv * p.head_dim;
+    uint head_bytes = KV_HEAD_BYTES(p.head_dim);
+    uint sc_bytes = p.head_dim >> 4;
     uint d_off = lane * 8;
+    uint sb = lane >> 2; // 0..7 (each 4 lanes share 1 32-element Q8_0 block!)
     float kq_scale = rsqrt(float(p.head_dim));
 
     device const float *qp = q_all + h * p.head_dim + d_off;
@@ -1512,23 +1541,148 @@ kernel void k_qsa_attn_gate(
     float4 acc1 = float4(0.0f);
 
     for (uint pos = 0; pos < p.seq_len; ++pos) {
-        uint base = pos * kv_dim + kh * p.head_dim + d_off;
-        half4 kh0 = *(device const half4 *)(kv_k + base);
-        half4 kh1 = *(device const half4 *)(kv_k + base + 4);
-        float score = simd_sum(dot(q0, float4(kh0)) + dot(q1, float4(kh1))) * kq_scale;
+        uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
+        device const uchar *kp = kv_k + h_off;
+        float ks = float(((device const half *)kp)[sb]);
+        char4 kq0 = *(device const char4 *)(kp + sc_bytes + d_off);
+        char4 kq1 = *(device const char4 *)(kp + sc_bytes + d_off + 4);
+        float score = simd_sum((dot(q0, float4(kq0)) + dot(q1, float4(kq1))) * ks) * kq_scale;
 
         float new_max = max(max_s, score);
         float rescale = exp(max_s - new_max);
         float w = exp(score - new_max);
-        half4 vh0 = *(device const half4 *)(kv_v + base);
-        half4 vh1 = *(device const half4 *)(kv_v + base + 4);
-        acc0 = acc0 * rescale + float4(vh0) * w;
-        acc1 = acc1 * rescale + float4(vh1) * w;
+
+        device const uchar *vp = kv_v + h_off;
+        float vs = float(((device const half *)vp)[sb]) * w;
+        char4 vq0 = *(device const char4 *)(vp + sc_bytes + d_off);
+        char4 vq1 = *(device const char4 *)(vp + sc_bytes + d_off + 4);
+        acc0 = acc0 * rescale + float4(vq0) * vs;
+        acc1 = acc1 * rescale + float4(vq1) * vs;
         sum_exp = sum_exp * rescale + w;
         max_s = new_max;
     }
 
     float inv = 1.0f / sum_exp;
+    device const float *gp = gate_all + h * p.head_dim + d_off;
+    float4 g0 = *(device const float4 *)(gp);
+    float4 g1 = *(device const float4 *)(gp + 4);
+    float4 o0 = (acc0 * inv) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
+    float4 o1 = (acc1 * inv) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
+    device float *op = attn_out + h * p.head_dim + d_off;
+    *(device float4 *)(op)     = o0;
+    *(device float4 *)(op + 4) = o1;
+}
+
+// FlashDecoding Split-K Stage 1 (Q8_0 QSA): Grid (n_head=16, n_splits<=16, 1), TG (32, 1, 1)
+// Saturates all GPU cores on M4 / M4 Pro / M4 Max at 4K-128K contexts!
+// Output layout in `split_buf` per (h, s): [max_s, sum_exp, acc[0..head_dim-1]] (stride = 2 + head_dim floats)
+kernel void k_qsa_attn_splitk(
+    device const float *q_all    [[buffer(0)]],
+    device const uchar *kv_k     [[buffer(1)]],
+    device const uchar *kv_v     [[buffer(2)]],
+    device float *split_buf      [[buffer(3)]],
+    constant QsaSplitParams &p   [[buffer(4)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint s = tgid.y;
+    uint chunk = (p.seq_len + p.n_splits - 1) / p.n_splits;
+    uint pos_start = s * chunk;
+    uint pos_end = min(p.seq_len, pos_start + chunk);
+
+    uint out_stride = 2 + p.head_dim;
+    device float *dst = split_buf + (h * p.n_splits + s) * out_stride;
+    uint d_off = lane * 8;
+
+    if (pos_start >= pos_end) {
+        if (lane == 0) {
+            dst[0] = -INFINITY;
+            dst[1] = 0.0f;
+        }
+        *(device float4 *)(dst + 2 + d_off)     = float4(0.0f);
+        *(device float4 *)(dst + 2 + d_off + 4) = float4(0.0f);
+        return;
+    }
+
+    uint group = p.n_head / p.n_head_kv;
+    uint kh = h / group;
+    uint head_bytes = KV_HEAD_BYTES(p.head_dim);
+    uint sc_bytes = p.head_dim >> 4;
+    uint sb = lane >> 2;
+    float kq_scale = rsqrt(float(p.head_dim));
+
+    device const float *qp = q_all + h * p.head_dim + d_off;
+    float4 q0 = *(device const float4 *)(qp);
+    float4 q1 = *(device const float4 *)(qp + 4);
+
+    float max_s = -INFINITY;
+    float sum_exp = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    for (uint pos = pos_start; pos < pos_end; ++pos) {
+        uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
+        device const uchar *kp = kv_k + h_off;
+        float ks = float(((device const half *)kp)[sb]);
+        char4 kq0 = *(device const char4 *)(kp + sc_bytes + d_off);
+        char4 kq1 = *(device const char4 *)(kp + sc_bytes + d_off + 4);
+        float score = simd_sum((dot(q0, float4(kq0)) + dot(q1, float4(kq1))) * ks) * kq_scale;
+
+        float new_max = max(max_s, score);
+        float rescale = exp(max_s - new_max);
+        float w = exp(score - new_max);
+
+        device const uchar *vp = kv_v + h_off;
+        float vs = float(((device const half *)vp)[sb]) * w;
+        char4 vq0 = *(device const char4 *)(vp + sc_bytes + d_off);
+        char4 vq1 = *(device const char4 *)(vp + sc_bytes + d_off + 4);
+        acc0 = acc0 * rescale + float4(vq0) * vs;
+        acc1 = acc1 * rescale + float4(vq1) * vs;
+        sum_exp = sum_exp * rescale + w;
+        max_s = new_max;
+    }
+
+    if (lane == 0) {
+        dst[0] = max_s;
+        dst[1] = sum_exp;
+    }
+    *(device float4 *)(dst + 2 + d_off)     = acc0;
+    *(device float4 *)(dst + 2 + d_off + 4) = acc1;
+}
+
+// FlashDecoding Split-K Stage 2 (Exact Log-Sum-Exp Merge + Sigmoid Gate): Grid (n_head=16, 1, 1), TG (32, 1, 1)
+kernel void k_qsa_attn_reduce(
+    device const float *split_buf [[buffer(0)]],
+    device const float *gate_all  [[buffer(1)]],
+    device float *attn_out        [[buffer(2)]],
+    constant QsaSplitParams &p    [[buffer(3)]],
+    uint h                        [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    uint out_stride = 2 + p.head_dim;
+    uint d_off = lane * 8;
+
+    float g_max = -INFINITY;
+    for (uint s = 0; s < p.n_splits; ++s) {
+        float ms = split_buf[(h * p.n_splits + s) * out_stride + 0];
+        g_max = max(g_max, ms);
+    }
+
+    float g_sum = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    for (uint s = 0; s < p.n_splits; ++s) {
+        device const float *src = split_buf + (h * p.n_splits + s) * out_stride;
+        float ls = src[1];
+        if (ls <= 0.0f) continue;
+        float scale = exp(src[0] - g_max);
+        g_sum += ls * scale;
+        acc0 += (*(device const float4 *)(src + 2 + d_off)) * scale;
+        acc1 += (*(device const float4 *)(src + 2 + d_off + 4)) * scale;
+    }
+
+    float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
     device const float *gp = gate_all + h * p.head_dim + d_off;
     float4 g0 = *(device const float4 *)(gp);
     float4 g1 = *(device const float4 *)(gp + 4);
@@ -2951,7 +3105,7 @@ kernel void k_gdn_norm_gate_batch(
     attn_out[idx] = (v * inv_sh * ssm_norm[j]) * sigmoid_f(z);
 }
 
-// Batched QSA QK-Norm + RoPE + KV Store: Grid (18, M, 1), TG (256, 1, 1)
+// Batched QSA QK-Norm + RoPE + Q8_0 KV Store: Grid (18, M, 1), TG (256, 1, 1)
 kernel void k_qsa_qk_norm_rope_kv_batch(
     device const float *q_full    [[buffer(0)]], // [M][16 * 512]
     device const float *k_cur     [[buffer(1)]], // [M][2 * 256]
@@ -2961,8 +3115,8 @@ kernel void k_qsa_qk_norm_rope_kv_batch(
     device const float *inv_freq  [[buffer(5)]],
     device float *q_out           [[buffer(6)]], // [M][16 * 256]
     device float *gate_out        [[buffer(7)]], // [M][16 * 256]
-    device half *kv_k             [[buffer(8)]],
-    device half *kv_v             [[buffer(9)]],
+    device uchar *kv_k            [[buffer(8)]],
+    device uchar *kv_v            [[buffer(9)]],
     constant QsaPrepParams &p     [[buffer(10)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint d                        [[thread_index_in_threadgroup]],
@@ -2976,6 +3130,8 @@ kernel void k_qsa_qk_norm_rope_kv_batch(
     uint cur_pos = p.pos + m;
     uint q_dim = p.n_head * p.head_dim;
     uint kv_dim = p.n_head_kv * p.head_dim;
+    uint head_bytes = KV_HEAD_BYTES(p.head_dim);
+    uint sc_bytes = p.head_dim >> 4;
 
     bool is_q = (h < p.n_head);
     float val;
@@ -2986,7 +3142,13 @@ kernel void k_qsa_qk_norm_rope_kv_batch(
     } else {
         uint kh = h - p.n_head;
         val = k_cur[m * kv_dim + kh * p.head_dim + d];
-        kv_v[cur_pos * kv_dim + kh * p.head_dim + d] = half(v_cur[m * kv_dim + kh * p.head_dim + d]);
+        float vv = v_cur[m * kv_dim + kh * p.head_dim + d];
+        float vamax = simd_max(abs(vv));
+        float vscale = vamax * (1.0f / 127.0f);
+        float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+        device uchar *vdst = kv_v + (cur_pos * p.n_head_kv + kh) * head_bytes;
+        if (lane == 0) ((device half *)vdst)[sgitg] = half(vscale);
+        ((device char *)(vdst + sc_bytes))[d] = (char)rint(clamp(vv * vinv, -127.0f, 127.0f));
     }
 
     float ss = simd_sum(val * val);
@@ -3019,17 +3181,23 @@ kernel void k_qsa_qk_norm_rope_kv_batch(
         q_out[m * q_dim + h * p.head_dim + d] = buf[d];
     } else {
         uint kh = h - p.n_head;
-        kv_k[cur_pos * kv_dim + kh * p.head_dim + d] = half(buf[d]);
+        float kv = buf[d];
+        float kamax = simd_max(abs(kv));
+        float kscale = kamax * (1.0f / 127.0f);
+        float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
+        device uchar *kdst = kv_k + (cur_pos * p.n_head_kv + kh) * head_bytes;
+        if (lane == 0) ((device half *)kdst)[sgitg] = half(kscale);
+        ((device char *)(kdst + sc_bytes))[d] = (char)rint(clamp(kv * kinv, -127.0f, 127.0f));
     }
 }
 
-// ZERO-BARRIER Warp-Level Batched QSA Causal Attention + Gate: Grid (16, M, 1), TG (32, 1, 1)
+// ZERO-BARRIER Warp-Level Batched Q8_0 QSA Causal Attention + Gate: Grid (16, M, 1), TG (32, 1, 1)
 // 1 SG (32 lanes x 8 elems = 256 head_dim) owns one entire head -> ZERO threadgroup_barriers!
 kernel void k_qsa_attn_gate_batch(
     device const float *q_all    [[buffer(0)]], // [M][16 * 256]
     device const float *gate_all [[buffer(1)]], // [M][16 * 256]
-    device const half *kv_k      [[buffer(2)]],
-    device const half *kv_v      [[buffer(3)]],
+    device const uchar *kv_k     [[buffer(2)]],
+    device const uchar *kv_v     [[buffer(3)]],
     device float *attn_out       [[buffer(4)]], // [M][16 * 256]
     constant QsaAttnParams &p    [[buffer(5)]], // seq_len = pos + 1 (for m=0)
     uint2 tgid                   [[threadgroup_position_in_grid]],
@@ -3038,10 +3206,12 @@ kernel void k_qsa_attn_gate_batch(
     uint h = tgid.x;
     uint m = tgid.y;
     uint q_dim = p.n_head * p.head_dim;
-    uint kv_dim = p.n_head_kv * p.head_dim;
+    uint head_bytes = KV_HEAD_BYTES(p.head_dim);
+    uint sc_bytes = p.head_dim >> 4;
     uint kh = h / (p.n_head / p.n_head_kv);
     uint seq_len = p.seq_len + m;
     uint d_off = lane * 8;
+    uint sb = lane >> 2;
     float kq_scale = rsqrt(float(p.head_dim));
 
     device const float *qp = q_all + m * q_dim + h * p.head_dim + d_off;
@@ -3054,18 +3224,23 @@ kernel void k_qsa_attn_gate_batch(
     float4 acc1 = float4(0.0f);
 
     for (uint pos = 0; pos < seq_len; ++pos) {
-        uint base = pos * kv_dim + kh * p.head_dim + d_off;
-        half4 kh0 = *(device const half4 *)(kv_k + base);
-        half4 kh1 = *(device const half4 *)(kv_k + base + 4);
-        float score = simd_sum(dot(q0, float4(kh0)) + dot(q1, float4(kh1))) * kq_scale;
+        uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
+        device const uchar *kp = kv_k + h_off;
+        float ks = float(((device const half *)kp)[sb]);
+        char4 kq0 = *(device const char4 *)(kp + sc_bytes + d_off);
+        char4 kq1 = *(device const char4 *)(kp + sc_bytes + d_off + 4);
+        float score = simd_sum((dot(q0, float4(kq0)) + dot(q1, float4(kq1))) * ks) * kq_scale;
 
         float new_max = max(max_s, score);
         float rescale = exp(max_s - new_max);
         float w = exp(score - new_max);
-        half4 vh0 = *(device const half4 *)(kv_v + base);
-        half4 vh1 = *(device const half4 *)(kv_v + base + 4);
-        acc0 = acc0 * rescale + float4(vh0) * w;
-        acc1 = acc1 * rescale + float4(vh1) * w;
+
+        device const uchar *vp = kv_v + h_off;
+        float vs = float(((device const half *)vp)[sb]) * w;
+        char4 vq0 = *(device const char4 *)(vp + sc_bytes + d_off);
+        char4 vq1 = *(device const char4 *)(vp + sc_bytes + d_off + 4);
+        acc0 = acc0 * rescale + float4(vq0) * vs;
+        acc1 = acc1 * rescale + float4(vq1) * vs;
         sum_exp = sum_exp * rescale + w;
         max_s = new_max;
     }

@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     const model_choice = b.option(
         []const u8,
         "model",
-        "Model preset for `zig build setup`: auto (default), iq2, iq4, loop, or all",
+        "Model preset for `zig build setup`: auto (default), iq2, iq4, or all",
     ) orelse "auto";
     const dry_run = b.option(
         bool,

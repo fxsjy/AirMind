@@ -8,7 +8,6 @@ const quant = @import("quant.zig");
 const tokenizer = @import("tokenizer.zig");
 const sampler = @import("sampler.zig");
 const qwen4 = @import("qwen4.zig");
-const loop4hc = @import("loop4hc.zig");
 const agent = @import("agent.zig");
 const metal = if (builtin.os.tag == .macos) @import("metal.zig") else struct {};
 
@@ -472,7 +471,6 @@ pub const Session = struct {
 
     pub fn init(
         allocator: Allocator,
-        io: Io,
         model: *const gguf.GgufModel,
         tok: *const tokenizer.Tokenizer,
         cfg: qwen4.Config,
@@ -480,7 +478,6 @@ pub const Session = struct {
         use_gpu: bool,
         n_threads: usize,
         enable_mtp: bool,
-        loop_cfg: loop4hc.LoopConfig,
         cache_mb_override: usize,
         turbo_mode: bool,
     ) !Session {
@@ -492,22 +489,14 @@ pub const Session = struct {
             .use_gpu = use_gpu and (builtin.os.tag == .macos),
         };
         if (builtin.os.tag == .macos and s.use_gpu) {
-            const has_loop = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
-            const mtp_on = enable_mtp and !has_loop;
             // Big-RAM Macs (max_ctx >= 16K, i.e. 24GB/48GB+) use 1024-tok prefill chunks to amortize
-            // 19.1 GiB 4-bit MoE weights 4x better (even with MTP enabled!); 16 GiB Macs use 512-tok chunks.
-            const prefill_hint: usize = if (has_loop and !loop_cfg.prompt_split)
-                @min(metal.LOOP_PREFILL_CHUNK, max_ctx)
-            else if (max_ctx >= 16384)
+            // 19.1 GiB 4-bit MoE weights 4x better; 16 GiB Macs use 512-tok chunks.
+            const prefill_hint: usize = if (max_ctx >= 16384)
                 @min(metal.PREFILL_CHUNK, max_ctx)
             else
                 @min(@as(usize, 512), max_ctx);
-            var eng = try metal.MetalEngine.init(allocator, model, cfg, max_ctx, mtp_on, prefill_hint, cache_mb_override);
+            var eng = try metal.MetalEngine.init(allocator, model, cfg, max_ctx, enable_mtp, prefill_hint, cache_mb_override);
             errdefer eng.deinit();
-            if (has_loop) {
-                const pack = try loop4hc.Loop4HcPack.loadFromFile(allocator, io, loop_cfg);
-                try eng.attachLoop4Hc(pack);
-            }
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
@@ -571,25 +560,22 @@ pub const Session = struct {
 
         if (builtin.os.tag == .macos and self.use_gpu) {
             const eng = &self.gpu_eng.?;
-            const has_loop = (eng.loop != null);
-            const mtp_active = (!has_loop and eng.mtp != null);
+            const mtp_active = (eng.mtp != null);
 
             // Fast path: restore pre-warmed KV+GDN(+MTP) snapshot from disk (~15-50 ms!)
-            if (!has_loop) {
-                if (try metal.MetalEngine.StateSnapshot.readFromFile(self.allocator, io, cache_path, fp, self.max_ctx)) |snap_val| {
-                    var snap = snap_val;
-                    defer snap.deinit(self.allocator);
-                    const mtp_ok = !mtp_active or (snap.mtp_kv_k.len > 0 and snap.mtp_h.len > 0);
-                    if (mtp_ok and snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
-                        eng.restoreSnapshot(&snap);
-                        self.fed_tokens.clearRetainingCapacity();
-                        try self.fed_tokens.appendSlice(self.allocator, prefix_ids);
-                        return true;
-                    }
+            if (try metal.MetalEngine.StateSnapshot.readFromFile(self.allocator, io, cache_path, fp, self.max_ctx)) |snap_val| {
+                var snap = snap_val;
+                defer snap.deinit(self.allocator);
+                const mtp_ok = !mtp_active or (snap.mtp_kv_k.len > 0 and snap.mtp_h.len > 0);
+                if (mtp_ok and snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
+                    eng.restoreSnapshot(&snap);
+                    self.fed_tokens.clearRetainingCapacity();
+                    try self.fed_tokens.appendSlice(self.allocator, prefix_ids);
+                    return true;
                 }
             }
 
-            const max_chunk = if (!has_loop and prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
+            const max_chunk = if (prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < prefix_ids.len) {
                 if (show_progress) printProgressBar("Warming up agent cache", p_off, prefix_ids.len, t0, io);
@@ -600,7 +586,7 @@ pub const Session = struct {
                         if (p_off > 0) _ = eng.mtpFeedKv(prefix_ids[p_off], 0, p_off - 1);
                         eng.saveTrunkH(0);
                     }
-                } else if (!has_loop and chunk <= metal.MAX_BATCH) {
+                } else if (chunk <= metal.MAX_BATCH) {
                     _ = try eng.forwardBatch(prefix_ids[p_off .. p_off + chunk], .none);
                     if (mtp_active) _ = eng.mtpFeedKvBatch(prefix_ids[p_off .. p_off + chunk], p_off);
                     eng.commitBatch(chunk);
@@ -617,13 +603,11 @@ pub const Session = struct {
             }
 
             // Persist snapshot to disk for instant ~40ms future launches!
-            if (!has_loop) {
-                if (eng.saveSnapshot(self.allocator)) |snap_val| {
-                    var snap = snap_val;
-                    defer snap.deinit(self.allocator);
-                    snap.writeToFile(io, cache_path, fp) catch {};
-                } else |_| {}
-            }
+            if (eng.saveSnapshot(self.allocator)) |snap_val| {
+                var snap = snap_val;
+                defer snap.deinit(self.allocator);
+                snap.writeToFile(io, cache_path, fp) catch {};
+            } else |_| {}
             return false;
         } else {
             const weights = &self.cpu_weights.?;
@@ -707,7 +691,7 @@ pub const Session = struct {
                 (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
                 std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
 
-            if (self.enable_snapshots and builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.loop == null) {
+            if (self.enable_snapshots and builtin.os.tag == .macos and self.use_gpu) {
                 const eng = &self.gpu_eng.?;
                 if (can_restore_saved) {
                     const cur_has_state = self.fed_tokens.items.len > 0;
@@ -811,10 +795,9 @@ pub const Session = struct {
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
 
-            const has_loop = (eng.loop != null);
-            const use_mtp = !has_loop and greedy and params.use_spec and params.mtp_k > 0 and eng.mtp != null;
+            const use_mtp = greedy and params.use_spec and params.mtp_k > 0 and eng.mtp != null;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
-            const max_chunk = if (!has_loop and new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
+            const max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < new_prompt.len) {
                 if (params.check_interrupt and isReplInterrupted()) {
@@ -839,7 +822,7 @@ pub const Session = struct {
                         first_next_id = st.argmax_id;
                         last_logits = st.logits;
                     }
-                } else if (!has_loop and chunk <= metal.MAX_BATCH) {
+                } else if (chunk <= metal.MAX_BATCH) {
                     const br = try eng.forwardBatch(new_prompt[p_off .. p_off + chunk], if (is_last) .last_only else .none);
                     gpu_prefill_s += br.gpu_seconds;
                     if (use_mtp) {
@@ -879,7 +862,7 @@ pub const Session = struct {
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
             // Checkpoint the pre-decode state for long prompts in `serve` mode (keeps largest conversation's prefix safe!)
-            if (self.enable_snapshots and eng.loop == null and self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len) {
+            if (self.enable_snapshots and self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len) {
                 if (self.prompt_snap) |*old| old.deinit(self.allocator);
                 self.prompt_snap = try eng.saveSnapshot(self.allocator);
                 self.prompt_tokens_snap.clearRetainingCapacity();
@@ -952,7 +935,7 @@ pub const Session = struct {
                 // Zero-RAM N-gram Speculative Decoding: auto-enabled on fast IQ2-sized resident models (<14 GiB)
                 // where forwardBatch(M=3..4) beats M=1; on 19 GiB 4-bit models, require explicit `--spec` to avoid batch regression!
                 const is_iq2_resident = (eng.exp_cache == null) and (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024);
-                const can_zero_ram_ngram = (!has_loop and (is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
+                const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 if (can_zero_ram_ngram) {
                     const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
                     if (n_ng >= 2) {
@@ -966,7 +949,7 @@ pub const Session = struct {
                         n_draft = n_ng;
                         used_ngram = true;
                     }
-                } else if (!has_loop and greedy and params.use_spec and max_d > 0) {
+                } else if (greedy and params.use_spec and max_d > 0) {
                     const n_ng = if (max_stop_len == 0) eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]) else 0;
                     if (n_ng >= 2) {
                         n_draft = n_ng;

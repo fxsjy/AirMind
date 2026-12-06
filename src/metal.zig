@@ -4,7 +4,6 @@ const gguf = @import("gguf.zig");
 const quant = @import("quant.zig");
 const tables = @import("quant_tables.zig");
 const qwen4 = @import("qwen4.zig");
-const loop4hc = @import("loop4hc.zig");
 const expert_cache = @import("expert_cache.zig");
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
@@ -111,20 +110,6 @@ const MoeDownParams = extern struct {
     type_sh: u32,
 };
 const ArgmaxParams = extern struct { n: u32 };
-const BufCopyParams = extern struct { count: u32 };
-const LoopAttnParams = extern struct {
-    hc_count: u32,
-    hidden_size: u32,
-    query_dim: u32,
-    num_cands: u32,
-    prev_stride: u32,
-    is_entry: u32,
-    M: u32,
-    eps: f32,
-};
-const LoopGemmParams = extern struct { cols: u32, rows: u32, M: u32 };
-const LoopFinishParams = extern struct { hc_count: u32, hidden_size: u32, M: u32, eps: f32 };
-const LoopCdParams = extern struct { hc_count: u32, hidden_size: u32, M: u32, omega: f32, eps: f32 };
 const MoeGateUpCachedParams = extern struct {
     n_embd: u32,
     n_ff: u32,
@@ -152,38 +137,6 @@ const MoeSgmCachedParams = extern struct {
     off_d: u32,
     slot_stride: u32,
     slots_per_slab: u32,
-};
-
-pub const LOOP_PREFILL_CHUNK: usize = 64;
-
-const LoopGpu = struct {
-    pack: loop4hc.Loop4HcPack,
-    core_recr_start: usize,
-    core_n_recr: usize,
-    core_qsa_start: usize,
-    core_n_qsa: usize,
-    act_cap: usize,
-
-    buf_w: *c.MtlBuf,
-    buf_gdn_conv_hist: [2]*c.MtlBuf,
-    buf_gdn_ssm_state: [2]*c.MtlBuf,
-    buf_kv_k: *c.MtlBuf,
-    buf_kv_v: *c.MtlBuf,
-
-    buf_anchor: *c.MtlBuf,
-    buf_exits: *c.MtlBuf,
-    buf_taps: [loop4hc.NUM_MIXERS]*c.MtlBuf,
-    buf_stilde: *c.MtlBuf,
-    buf_cat: *c.MtlBuf,
-    buf_mid: *c.MtlBuf,
-    buf_delta: *c.MtlBuf,
-
-    p_copy_f32: *c.MtlPipe,
-    p_copy_u16: *c.MtlPipe,
-    p_depth_attn: *c.MtlPipe,
-    p_f32_gemm: *c.MtlPipe,
-    p_bridge_finish: *c.MtlPipe,
-    p_cd_hidden: *c.MtlPipe,
 };
 
 const GpuRegion = struct {
@@ -390,7 +343,6 @@ pub const MetalEngine = struct {
     layers: []LayerGpu,
     mtp: ?MtpGpu = null,
     mtp_kv_pos: usize = 0,
-    loop: ?LoopGpu = null,
 
     // Optional Explicit GPU Hot-Expert LRU Cache (auto-enabled when model > working_set, e.g. 4-bit UD-IQ4_XS on 16 GiB Mac!)
     exp_cache: ?*expert_cache.ExpertCache = null,
@@ -1193,80 +1145,7 @@ pub const MetalEngine = struct {
     }
 
     pub fn maxPrefillChunk(self: *const MetalEngine) usize {
-        if (self.loop) |lg| {
-            if (!lg.pack.prompt_split) return @min(self.prefill_cap, LOOP_PREFILL_CHUNK);
-        }
         return self.prefill_cap;
-    }
-
-    /// Attaches a pre-folded Loop4-HC v3.0 recurrent-depth sidecar (takes ownership of `pack`).
-    /// Allocates isolated per-pass GDN/QSA state banks for Core layers L12..27 + pure-FP32 bridge scratch.
-    pub fn attachLoop4Hc(self: *MetalEngine, pack: loop4hc.Loop4HcPack) !void {
-        const cfg = &self.cfg;
-        if (pack.hc_count != cfg.hc_mult or pack.hidden_size != cfg.n_embd) return error.ShapeMismatch;
-        if (pack.core_end > cfg.n_layer) return error.InvalidConfig;
-
-        var core_recr_start: usize = std.math.maxInt(usize);
-        var core_n_recr: usize = 0;
-        var core_qsa_start: usize = std.math.maxInt(usize);
-        var core_n_qsa: usize = 0;
-        for (pack.core_start..pack.core_end) |il| {
-            if (cfg.is_recr[il]) {
-                const ri: usize = @intCast(cfg.recr_idx_of_layer[il]);
-                if (core_recr_start == std.math.maxInt(usize)) core_recr_start = ri;
-                core_n_recr += 1;
-            } else {
-                const qi: usize = @intCast(cfg.qsa_idx_of_layer[il]);
-                if (core_qsa_start == std.math.maxInt(usize)) core_qsa_start = qi;
-                core_n_qsa += 1;
-            }
-        }
-
-        const n_extra = pack.num_passes - 1;
-        const hc_dim = cfg.hc_mult * cfg.n_embd;
-        const key_dim = cfg.ssm_state_size * cfg.ssm_n_k_heads;
-        const val_dim = cfg.ssm_state_size * cfg.ssm_n_v_heads;
-        const conv_dim = key_dim * 2 + val_dim;
-        const act_cap: usize = if (pack.prompt_split) MAX_BATCH else @min(self.prefill_cap, LOOP_PREFILL_CHUNK);
-
-        const buf_w = c.mtl_buf_alloc_shared(self.ctx, pack.weights_f32.len * 4) orelse return error.MetalOutOfMemory;
-        @memcpy(@as([*]f32, @ptrCast(@alignCast(c.mtl_buf_contents(buf_w))))[0..pack.weights_f32.len], pack.weights_f32);
-
-        const conv_bytes = n_extra * core_n_recr * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
-        const ssm_bytes = n_extra * core_n_recr * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
-        const kv_bytes = n_extra * core_n_qsa * self.max_ctx * kvTokenBytes(cfg);
-
-        var buf_taps: [loop4hc.NUM_MIXERS]*c.MtlBuf = undefined;
-        for (0..loop4hc.NUM_MIXERS) |mi| {
-            buf_taps[mi] = try allocZeroed(self.ctx, n_extra * act_cap * hc_dim * 4);
-        }
-
-        self.loop = .{
-            .pack = pack,
-            .core_recr_start = core_recr_start,
-            .core_n_recr = core_n_recr,
-            .core_qsa_start = core_qsa_start,
-            .core_n_qsa = core_n_qsa,
-            .act_cap = act_cap,
-            .buf_w = buf_w,
-            .buf_gdn_conv_hist = .{ try allocZeroed(self.ctx, conv_bytes), try allocZeroed(self.ctx, conv_bytes) },
-            .buf_gdn_ssm_state = .{ try allocZeroed(self.ctx, ssm_bytes), try allocZeroed(self.ctx, ssm_bytes) },
-            .buf_kv_k = try allocZeroed(self.ctx, kv_bytes),
-            .buf_kv_v = try allocZeroed(self.ctx, kv_bytes),
-            .buf_anchor = try allocZeroed(self.ctx, act_cap * hc_dim * 4),
-            .buf_exits = try allocZeroed(self.ctx, n_extra * act_cap * hc_dim * 4),
-            .buf_taps = buf_taps,
-            .buf_stilde = try allocZeroed(self.ctx, act_cap * hc_dim * 4),
-            .buf_cat = try allocZeroed(self.ctx, act_cap * 2 * hc_dim * 4),
-            .buf_mid = try allocZeroed(self.ctx, act_cap * pack.rank * 4),
-            .buf_delta = try allocZeroed(self.ctx, act_cap * hc_dim * 4),
-            .p_copy_f32 = try makePipe(self.ctx, "k_buf_copy_f32"),
-            .p_copy_u16 = try makePipe(self.ctx, "k_buf_copy_u16"),
-            .p_depth_attn = try makePipe(self.ctx, "k_loop_depth_attn"),
-            .p_f32_gemm = try makePipe(self.ctx, "k_loop_f32_gemm"),
-            .p_bridge_finish = try makePipe(self.ctx, "k_loop_bridge_finish"),
-            .p_cd_hidden = try makePipe(self.ctx, "k_loop_cd_hidden"),
-        };
     }
 
     /// Lightweight CPU RAM snapshot of GPU QSA KV + GDN/PLE recurrent state at `pos` tokens.
@@ -1532,15 +1411,6 @@ pub const MetalEngine = struct {
             zeroBuf(self.buf_gdn_conv_hist[b], self.cfg.n_recr_layers * (self.cfg.ssm_conv_kernel - 1) * conv_dim * 4);
             zeroBuf(self.buf_gdn_ssm_state[b], self.cfg.n_recr_layers * self.cfg.ssm_n_v_heads * self.cfg.ssm_state_size * self.cfg.ssm_state_size * 4);
         }
-        if (self.loop) |lg| {
-            const n_extra = lg.pack.num_passes - 1;
-            const conv_bytes = n_extra * lg.core_n_recr * (self.cfg.ssm_conv_kernel - 1) * conv_dim * 4;
-            const ssm_bytes = n_extra * lg.core_n_recr * self.cfg.ssm_n_v_heads * self.cfg.ssm_state_size * self.cfg.ssm_state_size * 4;
-            for (0..2) |b| {
-                zeroBuf(lg.buf_gdn_conv_hist[b], conv_bytes);
-                zeroBuf(lg.buf_gdn_ssm_state[b], ssm_bytes);
-            }
-        }
     }
 
     pub fn deinit(self: *MetalEngine) void {
@@ -1654,29 +1524,6 @@ pub const MetalEngine = struct {
         if (self.buf_slot_of) |b| c.mtl_buf_free(b);
         c.mtl_pipe_free(self.p_moe_top8_shgate_turbo);
         c.mtl_pipe_free(self.p_moe_top8_b_turbo);
-        if (self.loop) |*lg| {
-            c.mtl_pipe_free(lg.p_copy_f32);
-            c.mtl_pipe_free(lg.p_copy_u16);
-            c.mtl_pipe_free(lg.p_depth_attn);
-            c.mtl_pipe_free(lg.p_f32_gemm);
-            c.mtl_pipe_free(lg.p_bridge_finish);
-            c.mtl_pipe_free(lg.p_cd_hidden);
-            c.mtl_buf_free(lg.buf_w);
-            c.mtl_buf_free(lg.buf_gdn_conv_hist[0]);
-            c.mtl_buf_free(lg.buf_gdn_conv_hist[1]);
-            c.mtl_buf_free(lg.buf_gdn_ssm_state[0]);
-            c.mtl_buf_free(lg.buf_gdn_ssm_state[1]);
-            c.mtl_buf_free(lg.buf_kv_k);
-            c.mtl_buf_free(lg.buf_kv_v);
-            c.mtl_buf_free(lg.buf_anchor);
-            c.mtl_buf_free(lg.buf_exits);
-            for (lg.buf_taps) |b| c.mtl_buf_free(b);
-            c.mtl_buf_free(lg.buf_stilde);
-            c.mtl_buf_free(lg.buf_cat);
-            c.mtl_buf_free(lg.buf_mid);
-            c.mtl_buf_free(lg.buf_delta);
-            lg.pack.deinit();
-        }
         for (self.regions[0..self.n_regions]) |mr| {
             if (mr) |r| c.mtl_buf_free(r.buf);
         }
@@ -2172,142 +2019,6 @@ pub const MetalEngine = struct {
         return pb;
     }
 
-    fn encodeBufCopyF32(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LoopGpu, src: *c.MtlBuf, src_off: u64, dst: *c.MtlBuf, dst_off: u64, count: u32) void {
-        _ = self;
-        const bp = BufCopyParams{ .count = count };
-        const bufs = [_]*c.MtlBuf{ src, dst };
-        const offs = [_]u64{ src_off, dst_off };
-        c.mtl_enc_run(enc, lg.p_copy_f32, &bufs, &offs, 2, &bp, @sizeOf(BufCopyParams), (count + 255) / 256, 1, 1, 256, 1, 1);
-    }
-
-    fn encodeBufCopyU16(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LoopGpu, src: *c.MtlBuf, src_off: u64, dst: *c.MtlBuf, dst_off: u64, count: u32) void {
-        _ = self;
-        const bp = BufCopyParams{ .count = count };
-        const bufs = [_]*c.MtlBuf{ src, dst };
-        const offs = [_]u64{ src_off, dst_off };
-        c.mtl_enc_run(enc, lg.p_copy_u16, &bufs, &offs, 2, &bp, @sizeOf(BufCopyParams), (count + 255) / 256, 1, 1, 256, 1, 1);
-    }
-
-    /// Encodes one pure-FP32 Depth-AttnRes bridge (WorkspaceEntry if `is_entry`, CrossPassMixer otherwise).
-    fn encodeLoopBridge(
-        self: *MetalEngine,
-        enc: *c.MtlEnc,
-        lg: *const LoopGpu,
-        mod: *const loop4hc.ModuleOffsets,
-        is_entry: bool,
-        pass_p: usize, // 1..T-1
-        ref_buf: *c.MtlBuf,
-        prev_buf: *c.MtlBuf,
-        out_buf: *c.MtlBuf,
-        M: u32,
-    ) void {
-        _ = self;
-        const pk = &lg.pack;
-        const H: u32 = @intCast(pk.hc_count);
-        const D: u32 = @intCast(pk.hidden_size);
-        const S: u32 = H * D;
-        const Q: u32 = @intCast(pk.query_dim);
-        const R: u32 = @intCast(pk.rank);
-        const po = mod.passes[pass_p - 1];
-
-        // 1. Fused RMS-match + Q/K depth attention + s_tilde + RMSNorm concat!
-        {
-            const ap = LoopAttnParams{
-                .hc_count = H,
-                .hidden_size = D,
-                .query_dim = Q,
-                .num_cands = @intCast(pass_p + 1),
-                .prev_stride = @intCast(lg.act_cap * S),
-                .is_entry = if (is_entry) 1 else 0,
-                .M = M,
-                .eps = pk.rms_eps,
-            };
-            const bufs = [_]*c.MtlBuf{
-                ref_buf,      prev_buf,      lg.buf_w,     lg.buf_w,
-                lg.buf_w,     lg.buf_w,      lg.buf_w,     lg.buf_w,
-                lg.buf_stilde, lg.buf_cat,
-            };
-            const offs = [_]u64{
-                0,            0,             mod.q_proj_t, mod.k_proj_t,
-                po.q_horizon, po.slot_biases, mod.norm_s_w1, if (is_entry) mod.norm_a_w1 else mod.norm_s_w1,
-                0,            0,
-            };
-            c.mtl_enc_run(enc, lg.p_depth_attn, &bufs, &offs, 10, &ap, @sizeOf(LoopAttnParams), H, M, 1, 256, 1, 1);
-        }
-
-        // 2. Pure-FP32 low-rank bridge: mid = cat @ A^T, delta = mid @ B^T
-        {
-            const cat_dim: u32 = if (is_entry) 2 * S else S;
-            const gp_a = LoopGemmParams{ .cols = cat_dim, .rows = R, .M = M };
-            const bufs_a = [_]*c.MtlBuf{ lg.buf_w, lg.buf_cat, lg.buf_mid };
-            const offs_a = [_]u64{ mod.mat_a, 0, 0 };
-            c.mtl_enc_run(enc, lg.p_f32_gemm, &bufs_a, &offs_a, 3, &gp_a, @sizeOf(LoopGemmParams), (R + 3) / 4, (M + 3) / 4, 1, 128, 1, 1);
-
-            const gp_b = LoopGemmParams{ .cols = R, .rows = S, .M = M };
-            const bufs_b = [_]*c.MtlBuf{ lg.buf_w, lg.buf_mid, lg.buf_delta };
-            const offs_b = [_]u64{ mod.mat_b, 0, 0 };
-            c.mtl_enc_run(enc, lg.p_f32_gemm, &bufs_b, &offs_b, 3, &gp_b, @sizeOf(LoopGemmParams), (S + 3) / 4, (M + 3) / 4, 1, 128, 1, 1);
-        }
-
-        // 3. Per-stream RMS-match delta -> ref and apply bounded convex + residual gates!
-        {
-            const fp = LoopFinishParams{ .hc_count = H, .hidden_size = D, .M = M, .eps = pk.rms_eps };
-            const bufs = [_]*c.MtlBuf{ ref_buf, lg.buf_stilde, lg.buf_delta, lg.buf_w, lg.buf_w, out_buf };
-            const offs = [_]u64{ 0, 0, 0, po.g_state_eff, po.g_mix_eff, 0 };
-            c.mtl_enc_run(enc, lg.p_bridge_finish, &bufs, &offs, 6, &fp, @sizeOf(LoopFinishParams), H, M, 1, 256, 1, 1);
-        }
-    }
-
-    fn encodeLoopCdHidden(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LoopGpu, M: u32) void {
-        const pk = &lg.pack;
-        const cp = LoopCdParams{
-            .hc_count = @intCast(pk.hc_count),
-            .hidden_size = @intCast(pk.hidden_size),
-            .M = M,
-            .omega = pk.loop_cd_omega,
-            .eps = pk.rms_eps,
-        };
-        const bufs = [_]*c.MtlBuf{ self.buf_res_hc, lg.buf_exits };
-        const offs = [_]u64{ 0, 0 };
-        c.mtl_enc_run(enc, lg.p_cd_hidden, &bufs, &offs, 2, &cp, @sizeOf(LoopCdParams), @intCast(pk.hc_count), M, 1, 256, 1, 1);
-    }
-
-    /// Prompt-Split state fork: copies Pass-0 Core GDN & QSA KV states into Passes 1..T-1!
-    fn encodeForkCoreStates(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LoopGpu, bank: u1, base_pos: usize, M: usize) void {
-        const cfg = &self.cfg;
-        const key_dim = cfg.ssm_state_size * cfg.ssm_n_k_heads;
-        const val_dim = cfg.ssm_state_size * cfg.ssm_n_v_heads;
-        const conv_dim = key_dim * 2 + val_dim;
-
-        const conv_per_layer = (cfg.ssm_conv_kernel - 1) * conv_dim;
-        const conv_core_elems: u32 = @intCast(lg.core_n_recr * conv_per_layer);
-        const conv_src_off: u64 = @intCast(lg.core_recr_start * conv_per_layer * 4);
-
-        const ssm_per_layer = cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size;
-        const ssm_core_elems: u32 = @intCast(lg.core_n_recr * ssm_per_layer);
-        const ssm_src_off: u64 = @intCast(lg.core_recr_start * ssm_per_layer * 4);
-
-        const kv_row_bytes = kvTokenBytes(cfg);
-        const kv_chunk_elems: u32 = @intCast(M * (kv_row_bytes / 2));
-
-        for (1..lg.pack.num_passes) |p| {
-            const pe = p - 1;
-            const conv_dst_off: u64 = @intCast(pe * lg.core_n_recr * conv_per_layer * 4);
-            const ssm_dst_off: u64 = @intCast(pe * lg.core_n_recr * ssm_per_layer * 4);
-
-            self.encodeBufCopyF32(enc, lg, self.buf_gdn_conv_hist[bank], conv_src_off, lg.buf_gdn_conv_hist[bank], conv_dst_off, conv_core_elems);
-            self.encodeBufCopyF32(enc, lg, self.buf_gdn_ssm_state[bank], ssm_src_off, lg.buf_gdn_ssm_state[bank], ssm_dst_off, ssm_core_elems);
-
-            for (0..lg.core_n_qsa) |qi_rel| {
-                const qi_base = lg.core_qsa_start + qi_rel;
-                const src_off: u64 = @intCast((qi_base * self.max_ctx + base_pos) * kv_row_bytes);
-                const dst_off: u64 = @intCast(((pe * lg.core_n_qsa + qi_rel) * self.max_ctx + base_pos) * kv_row_bytes);
-                self.encodeBufCopyU16(enc, lg, self.buf_kv_k, src_off, lg.buf_kv_k, dst_off, kv_chunk_elems);
-                self.encodeBufCopyU16(enc, lg, self.buf_kv_v, src_off, lg.buf_kv_v, dst_off, kv_chunk_elems);
-            }
-        }
-    }
-
     /// Adaptive single-token Q8_0 QSA Attention + Gate:
     /// - `seq_len < 512`: 1-dispatch zero-barrier warp attention (`k_qsa_attn_gate`)
     /// - `seq_len >= 512`: FlashDecoding Split-K (`k_qsa_attn_splitk` + `k_qsa_attn_reduce`, up to 256 concurrent warps!)
@@ -2342,7 +2053,7 @@ pub const MetalEngine = struct {
         }
     }
 
-    fn encodeSingleLayerToken(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, pass_idx: usize, pos: usize) void {
+    fn encodeSingleLayerToken(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, pos: usize) void {
         var enc = enc_ptr.*;
         const cfg = &self.cfg;
         const lg = &self.layers[il];
@@ -2353,7 +2064,7 @@ pub const MetalEngine = struct {
         const val_dim: u32 = @intCast(cfg.ssm_state_size * cfg.ssm_n_v_heads);
         const conv_dim: u32 = key_dim * 2 + val_dim;
 
-        if (lg.has_ple and pass_idx == 0) {
+        if (lg.has_ple) {
             const b_pk = self.buf_moe_slot_down;
             const b_pg = self.buf_gdn_qkvz;
             const b_pn = self.buf_qsa_qfull;
@@ -2394,15 +2105,11 @@ pub const MetalEngine = struct {
         self.encodeHcMix(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, true);
 
         if (lg.is_recr) {
-            const recr_idx: usize = @intCast(cfg.recr_idx_of_layer[il]);
-            const conv_buf = if (pass_idx == 0) self.buf_gdn_conv_hist[self.bank] else self.loop.?.buf_gdn_conv_hist[self.bank];
-            const ssm_buf = if (pass_idx == 0) self.buf_gdn_ssm_state[self.bank] else self.loop.?.buf_gdn_ssm_state[self.bank];
-            const slot: u64 = if (pass_idx == 0)
-                @intCast(recr_idx)
-            else
-                @intCast((pass_idx - 1) * self.loop.?.core_n_recr + (recr_idx - self.loop.?.core_recr_start));
-            const conv_hist_off = slot * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
-            const ssm_state_off = slot * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
+            const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
+            const conv_buf = self.buf_gdn_conv_hist[self.bank];
+            const ssm_buf = self.buf_gdn_ssm_state[self.bank];
+            const conv_hist_off = recr_idx * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
+            const ssm_state_off = recr_idx * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
 
             self.encodeMatVec(enc, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_gdn_qkvz, 0);
             self.encodeMatVec(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_gdn_ba, 0);
@@ -2443,14 +2150,10 @@ pub const MetalEngine = struct {
 
             self.encodeMatVecHcCombine(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0);
         } else {
-            const qsa_idx: usize = @intCast(cfg.qsa_idx_of_layer[il]);
-            const kv_k_buf = if (pass_idx == 0) self.buf_kv_k else self.loop.?.buf_kv_k;
-            const kv_v_buf = if (pass_idx == 0) self.buf_kv_v else self.loop.?.buf_kv_v;
-            const slot: u64 = if (pass_idx == 0)
-                @intCast(qsa_idx)
-            else
-                @intCast((pass_idx - 1) * self.loop.?.core_n_qsa + (qsa_idx - self.loop.?.core_qsa_start));
-            const kv_layer_off = slot * self.max_ctx * kvTokenBytes(cfg);
+            const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
+            const kv_k_buf = self.buf_kv_k;
+            const kv_v_buf = self.buf_kv_v;
+            const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
             self.encodeMatVec(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0);
             self.encodeMatVec(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0);
@@ -2673,58 +2376,7 @@ pub const MetalEngine = struct {
 
         var enc = c.mtl_enc_begin(self.ctx);
         var gpu_s: f64 = 0.0;
-        const hc_dim_u: u32 = @intCast(n_embd * hc_mult);
-
-        if (self.loop) |*lg| {
-            const pk = &lg.pack;
-            const cs = pk.core_start;
-            const ce = pk.core_end;
-            const T = pk.num_passes;
-            const slot_stride_bytes: u64 = @intCast(lg.act_cap * hc_dim_u * 4);
-
-            // 1. Prelude: L0..cs-1
-            for (0..cs) |il| self.encodeSingleLayerToken(&enc, &gpu_s, il, 0, pos);
-            self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_anchor, 0, hc_dim_u);
-
-            // 2. Core Pass 0: cs..ce-1
-            for (cs..ce) |il| {
-                self.encodeSingleLayerToken(&enc, &gpu_s, il, 0, pos);
-                if (pk.mixerIndexForLayer(il)) |mi| {
-                    self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_taps[mi], 0, hc_dim_u);
-                }
-            }
-            self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_exits, 0, hc_dim_u);
-
-            // 3. Core Passes 1..T-1 (or Prompt-Split state fork when pos == 0)
-            const use_bridges = if (!pk.prompt_split) true else (pos > 0);
-            if (!use_bridges) {
-                self.encodeForkCoreStates(enc, lg, self.bank, pos, 1);
-            } else {
-                for (1..T) |p| {
-                    self.encodeLoopBridge(enc, lg, &pk.we, true, p, lg.buf_anchor, lg.buf_exits, self.buf_res_hc, 1);
-                    for (cs..ce) |il| {
-                        self.encodeSingleLayerToken(&enc, &gpu_s, il, p, pos);
-                        if (pk.mixerIndexForLayer(il)) |mi| {
-                            self.encodeLoopBridge(enc, lg, &pk.mixers[mi], false, p, self.buf_res_hc, lg.buf_taps[mi], self.buf_res_hc, 1);
-                            if (p + 1 < T) {
-                                self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_taps[mi], @as(u64, @intCast(p)) * slot_stride_bytes, hc_dim_u);
-                            }
-                        }
-                    }
-                    if (p + 1 < T) {
-                        self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_exits, @as(u64, @intCast(p)) * slot_stride_bytes, hc_dim_u);
-                    }
-                }
-                if (pk.loop_cd_omega != 0.0) {
-                    self.encodeLoopCdHidden(enc, lg, 1);
-                }
-            }
-
-            // 4. Coda: ce..n_layer-1
-            for (ce..self.layers.len) |il| self.encodeSingleLayerToken(&enc, &gpu_s, il, 0, pos);
-        } else {
-            for (0..self.layers.len) |il| self.encodeSingleLayerToken(&enc, &gpu_s, il, 0, pos);
-        }
+        for (0..self.layers.len) |il| self.encodeSingleLayerToken(&enc, &gpu_s, il, pos);
 
         if (compute_logits) {
             self.encodeHcMix(enc, self.hc_head_norm, self.hc_head_down, self.hc_head_up, false);
@@ -3010,7 +2662,6 @@ pub const MetalEngine = struct {
         enc_ptr: **c.MtlEnc,
         gpu_s_acc: *f64,
         il: usize,
-        pass_idx: usize,
         base_pos: usize,
         M_u: u32,
         src_bank: u1,
@@ -3027,7 +2678,7 @@ pub const MetalEngine = struct {
         const conv_dim: u32 = key_dim * 2 + val_dim;
         const qkvz_stride: u32 = conv_dim + val_dim;
 
-        if (lg.has_ple and pass_idx == 0) {
+        if (lg.has_ple) {
             const b_pk = self.buf_moe_slot_down;
             const b_pg = self.buf_gdn_qkvz;
             const b_pn = self.buf_qsa_qfull;
@@ -3050,17 +2701,13 @@ pub const MetalEngine = struct {
         self.encodeHcMixSgm(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, M_u);
 
         if (lg.is_recr) {
-            const recr_idx: usize = @intCast(cfg.recr_idx_of_layer[il]);
-            const conv_src = if (pass_idx == 0) self.buf_gdn_conv_hist[src_bank] else self.loop.?.buf_gdn_conv_hist[src_bank];
-            const conv_dst = if (pass_idx == 0) self.buf_gdn_conv_hist[dst_bank] else self.loop.?.buf_gdn_conv_hist[dst_bank];
-            const ssm_src = if (pass_idx == 0) self.buf_gdn_ssm_state[src_bank] else self.loop.?.buf_gdn_ssm_state[src_bank];
-            const ssm_dst = if (pass_idx == 0) self.buf_gdn_ssm_state[dst_bank] else self.loop.?.buf_gdn_ssm_state[dst_bank];
-            const slot: u64 = if (pass_idx == 0)
-                @intCast(recr_idx)
-            else
-                @intCast((pass_idx - 1) * self.loop.?.core_n_recr + (recr_idx - self.loop.?.core_recr_start));
-            const conv_hist_off = slot * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
-            const ssm_state_off = slot * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
+            const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
+            const conv_src = self.buf_gdn_conv_hist[src_bank];
+            const conv_dst = self.buf_gdn_conv_hist[dst_bank];
+            const ssm_src = self.buf_gdn_ssm_state[src_bank];
+            const ssm_dst = self.buf_gdn_ssm_state[dst_bank];
+            const conv_hist_off = recr_idx * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
+            const ssm_state_off = recr_idx * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
 
             self.encodeSgmGemm(enc, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_gdn_qkvz, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
             self.encodeSgmGemm(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_gdn_ba, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
@@ -3085,14 +2732,10 @@ pub const MetalEngine = struct {
 
             self.encodeSgmGemm(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
         } else {
-            const qsa_idx: usize = @intCast(cfg.qsa_idx_of_layer[il]);
-            const kv_k_buf = if (pass_idx == 0) self.buf_kv_k else self.loop.?.buf_kv_k;
-            const kv_v_buf = if (pass_idx == 0) self.buf_kv_v else self.loop.?.buf_kv_v;
-            const slot: u64 = if (pass_idx == 0)
-                @intCast(qsa_idx)
-            else
-                @intCast((pass_idx - 1) * self.loop.?.core_n_qsa + (qsa_idx - self.loop.?.core_qsa_start));
-            const kv_layer_off = slot * self.max_ctx * kvTokenBytes(cfg);
+            const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
+            const kv_k_buf = self.buf_kv_k;
+            const kv_v_buf = self.buf_kv_v;
+            const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
             self.encodeSgmGemm(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
             self.encodeSgmGemm(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
@@ -3263,60 +2906,7 @@ pub const MetalEngine = struct {
         const hc_mult_u: u32 = @intCast(hc_mult);
         const hc_dim_u: u32 = @intCast(hc_dim);
 
-        if (self.loop) |*lg| {
-            const pk = &lg.pack;
-            const cs = pk.core_start;
-            const ce = pk.core_end;
-            const T = pk.num_passes;
-
-            // 1. Prelude: L0..cs-1
-            for (0..cs) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, 0, base_pos, M_u, src_bank, dst_bank);
-
-            if (pk.prompt_split) {
-                // Prompt-Split prefill: run Core Pass 0 once, then fork Pass-0 KV/GDN states into Passes 1..T-1!
-                for (cs..ce) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, 0, base_pos, M_u, src_bank, dst_bank);
-                self.encodeForkCoreStates(enc, lg, dst_bank, base_pos, M);
-            } else {
-                const copy_elems: u32 = M_u * hc_dim_u;
-                const slot_stride_bytes: u64 = @intCast(lg.act_cap * hc_dim * 4);
-
-                self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_anchor, 0, copy_elems);
-
-                // 2. Core Pass 0: cs..ce-1
-                for (cs..ce) |il| {
-                    self.encodeSingleLayerPrefill(&enc, &gpu_s, il, 0, base_pos, M_u, src_bank, dst_bank);
-                    if (pk.mixerIndexForLayer(il)) |mi| {
-                        self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_taps[mi], 0, copy_elems);
-                    }
-                }
-                self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_exits, 0, copy_elems);
-
-                // 3. Core Passes 1..T-1 with Depth-AttnRes bridges!
-                for (1..T) |p| {
-                    self.encodeLoopBridge(enc, lg, &pk.we, true, p, lg.buf_anchor, lg.buf_exits, self.buf_res_hc, M_u);
-                    for (cs..ce) |il| {
-                        self.encodeSingleLayerPrefill(&enc, &gpu_s, il, p, base_pos, M_u, src_bank, dst_bank);
-                        if (pk.mixerIndexForLayer(il)) |mi| {
-                            self.encodeLoopBridge(enc, lg, &pk.mixers[mi], false, p, self.buf_res_hc, lg.buf_taps[mi], self.buf_res_hc, M_u);
-                            if (p + 1 < T) {
-                                self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_taps[mi], @as(u64, @intCast(p)) * slot_stride_bytes, copy_elems);
-                            }
-                        }
-                    }
-                    if (p + 1 < T) {
-                        self.encodeBufCopyF32(enc, lg, self.buf_res_hc, 0, lg.buf_exits, @as(u64, @intCast(p)) * slot_stride_bytes, copy_elems);
-                    }
-                }
-                if (pk.loop_cd_omega != 0.0) {
-                    self.encodeLoopCdHidden(enc, lg, M_u);
-                }
-            }
-
-            // 4. Coda: ce..n_layer-1
-            for (ce..self.layers.len) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, 0, base_pos, M_u, src_bank, dst_bank);
-        } else {
-            for (0..self.layers.len) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, 0, base_pos, M_u, src_bank, dst_bank);
-        }
+        for (0..self.layers.len) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, base_pos, M_u, src_bank, dst_bank);
 
         // Only compute LM Head + Argmax on the LAST token (index M-1) of the final chunk!
         if (compute_last_logits) {

@@ -255,10 +255,8 @@ pub fn main(init: std.process.Init) !void {
         var use_spec = host_prof.default_use_spec;
         var mtp_k: usize = 2;
         var use_gpu = (builtin.os.tag == .macos);
-        var loop_cfg: airmind.loop4hc.LoopConfig = .{};
         var cache_mb: usize = 0;
         var turbo_mode = false;
-        const default_loop_sidecar = "models/Loop4-HC-v3.0-Qwen4-35B-A3B/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors";
 
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -312,21 +310,6 @@ pub fn main(init: std.process.Init) !void {
                 prefer_iq2 = false;
             } else if (std.mem.eql(u8, a, "--turbo")) {
                 turbo_mode = true;
-            } else if (std.mem.eql(u8, a, "--loop") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.sidecar_path = args[i];
-                if (loop_cfg.num_passes <= 1) loop_cfg.num_passes = 3;
-            } else if (std.mem.eql(u8, a, "--loop-depth") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.num_passes = try std.fmt.parseInt(usize, args[i], 10);
-                if (loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len == 0) loop_cfg.sidecar_path = default_loop_sidecar;
-            } else if (std.mem.eql(u8, a, "--loop-prompt-split")) {
-                loop_cfg.prompt_split = true;
-                if (loop_cfg.num_passes <= 1) loop_cfg.num_passes = 3;
-                if (loop_cfg.sidecar_path.len == 0) loop_cfg.sidecar_path = default_loop_sidecar;
-            } else if (std.mem.eql(u8, a, "--loop-cd") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.loop_cd_omega = try std.fmt.parseFloat(f32, args[i]);
             } else if (std.mem.eql(u8, a, "--cache-mb") and i + 1 < args.len) {
                 i += 1;
                 cache_mb = try std.fmt.parseInt(usize, args[i], 10);
@@ -382,46 +365,28 @@ pub fn main(init: std.process.Init) !void {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
 
         if (builtin.os.tag == .macos and use_gpu) {
-            const has_loop = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
-            if (has_loop) use_spec = false;
             const enable_mtp = (use_spec and mtp_k > 0 and temp <= 0.0);
             var eng = try airmind.metal.MetalEngine.init(gpa, &gguf_model, cfg, max_ctx, enable_mtp, prompt_ids.len, cache_mb);
             defer eng.deinit();
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
-            const use_chunk_only = has_loop;
-            if (has_loop) {
-                const pack = try airmind.loop4hc.Loop4HcPack.loadFromFile(gpa, io, loop_cfg);
-                try eng.attachLoop4Hc(pack);
-            }
             const load_ms = @as(f64, @floatFromInt(t_load_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-            if (has_loop) {
-                std.debug.print(
-                    "[airmind-metal] Ready in {d:.1}ms: {d} layers ({d} GDN + {d} QSA), ctx={d}, prompt_tokens={d}, loop=T{d} ({s}{s})\n",
-                    .{
-                        load_ms, cfg.n_layer, cfg.n_recr_layers, cfg.n_qsa_layers, max_ctx, prompt_ids.len,
-                        loop_cfg.num_passes, if (loop_cfg.prompt_split) "prompt-split" else "uniform",
-                        if (loop_cfg.loop_cd_omega != 0.0) "+cd" else "",
-                    },
-                );
-            } else {
-                std.debug.print(
-                    "[airmind-metal] Ready in {d:.1}ms: {d} layers ({d} GDN + {d} QSA), ctx={d}, prompt_tokens={d}\n",
-                    .{ load_ms, cfg.n_layer, cfg.n_recr_layers, cfg.n_qsa_layers, max_ctx, prompt_ids.len },
-                );
-            }
+            std.debug.print(
+                "[airmind-metal] Ready in {d:.1}ms: {d} layers ({d} GDN + {d} QSA), ctx={d}, prompt_tokens={d}\n",
+                .{ load_ms, cfg.n_layer, cfg.n_recr_layers, cfg.n_qsa_layers, max_ctx, prompt_ids.len },
+            );
 
             const greedy = (temp <= 0.0);
             const t0 = Io.Clock.awake.now(io);
 
-            // High-throughput hardware simdgroup_matrix Batched Prefill (chunks up to 512 tokens!)
-            // For ultra-short prompts (<= 8 tokens, non-loop), use FP32 M<=4 forwardBatch.
+            // High-throughput hardware simdgroup_matrix Batched Prefill (chunks up to 1024 tokens!)
+            // For ultra-short prompts (<= 8 tokens), use FP32 M<=4 forwardBatch.
             var first_next_id: u32 = 0;
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
             {
-                const max_chunk = if (!use_chunk_only and prompt_ids.len <= 8) airmind.metal.MAX_BATCH else eng.maxPrefillChunk();
+                const max_chunk = if (prompt_ids.len <= 8) airmind.metal.MAX_BATCH else eng.maxPrefillChunk();
                 var p_off: usize = 0;
                 while (p_off < prompt_ids.len) {
                     const chunk = @min(max_chunk, prompt_ids.len - p_off);
@@ -441,7 +406,7 @@ pub fn main(init: std.process.Init) !void {
                             first_next_id = st.argmax_id;
                             last_logits = st.logits;
                         }
-                    } else if (!use_chunk_only and chunk <= airmind.metal.MAX_BATCH) {
+                    } else if (chunk <= airmind.metal.MAX_BATCH) {
                         const br = try eng.forwardBatch(prompt_ids[p_off .. p_off + chunk], if (is_last_chunk) .last_only else .none);
                         gpu_prefill_s += br.gpu_seconds;
                         if (use_spec and mtp_k > 0 and eng.mtp != null) {
@@ -750,16 +715,12 @@ pub fn main(init: std.process.Init) !void {
         var mtp_k: usize = 2;
         var use_gpu = (builtin.os.tag == .macos);
         var do_warmup = true;
-        var loop_cfg: airmind.loop4hc.LoopConfig = .{};
-        var loop_explicit = false;
-        var smart_mode = false;
         var deep_mode = false;
         var cache_mb: usize = 0;
         // Enable Zero-Amputation Soft-Threshold `--turbo` by default in `repl`/`agent` (only activates on 4-bit streaming)
         var turbo_mode = !is_serve;
         var agent_mode = !is_serve;
         var yolo_mode = false;
-        const default_loop_sidecar = "models/Loop4-HC-v3.0-Qwen4-35B-A3B/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors";
 
         var i: usize = arg_start;
         while (i < args.len) : (i += 1) {
@@ -817,12 +778,6 @@ pub fn main(init: std.process.Init) !void {
                 prefer_iq2 = true;
             } else if (std.mem.eql(u8, a, "--iq4")) {
                 prefer_iq2 = false;
-            } else if (std.mem.eql(u8, a, "--fast")) {
-                smart_mode = false;
-                loop_explicit = true;
-                loop_cfg.num_passes = 1;
-            } else if (std.mem.eql(u8, a, "--smart")) {
-                smart_mode = true;
             } else if (std.mem.eql(u8, a, "--deep")) {
                 deep_mode = true;
             } else if (std.mem.eql(u8, a, "--min-p") and i + 1 < args.len) {
@@ -852,24 +807,6 @@ pub fn main(init: std.process.Init) !void {
                 yolo_mode = true;
             } else if (std.mem.eql(u8, a, "--no-warmup")) {
                 do_warmup = false;
-            } else if (std.mem.eql(u8, a, "--loop") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.sidecar_path = args[i];
-                if (loop_cfg.num_passes <= 1) loop_cfg.num_passes = 3;
-                loop_explicit = true;
-            } else if (std.mem.eql(u8, a, "--loop-depth") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.num_passes = try std.fmt.parseInt(usize, args[i], 10);
-                if (loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len == 0) loop_cfg.sidecar_path = default_loop_sidecar;
-                loop_explicit = true;
-            } else if (std.mem.eql(u8, a, "--loop-prompt-split")) {
-                loop_cfg.prompt_split = true;
-                if (loop_cfg.num_passes <= 1) loop_cfg.num_passes = 3;
-                if (loop_cfg.sidecar_path.len == 0) loop_cfg.sidecar_path = default_loop_sidecar;
-                loop_explicit = true;
-            } else if (std.mem.eql(u8, a, "--loop-cd") and i + 1 < args.len) {
-                i += 1;
-                loop_cfg.loop_cd_omega = try std.fmt.parseFloat(f32, args[i]);
             } else if (std.mem.eql(u8, a, "--cache-mb") and i + 1 < args.len) {
                 i += 1;
                 cache_mb = try std.fmt.parseInt(usize, args[i], 10);
@@ -887,24 +824,13 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        // Detect IQ2 model -> Default to Full-Speed T=1 + Zero-Cost SIMD min_p=0.05 + repeat_penalty=1.05!
-        // Pass `--smart` for Loop4-HC T=2 Prompt-Split (8/10 IQ), or `--deep` for Loop T=2 + 320-tok bounded think.
+        // Detect IQ2 model -> Default to Zero-Cost SIMD min_p=0.05 + repeat_penalty=1.05!
         const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
             std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
         if (is_iq2_model) {
             if (!min_p_explicit) min_p = 0.05;
             if (!repeat_explicit) repeat_penalty = 1.05;
             if (!temp_explicit and !is_serve) temp = 0.4;
-        }
-        if (smart_mode or deep_mode) {
-            if (!loop_explicit) {
-                if (Io.Dir.cwd().openFile(io, default_loop_sidecar, .{})) |sf| {
-                    sf.close(io);
-                    loop_cfg.sidecar_path = default_loop_sidecar;
-                    loop_cfg.num_passes = 2;
-                    loop_cfg.prompt_split = true;
-                } else |_| {}
-            }
         }
         if (deep_mode) {
             no_think = false;
@@ -916,7 +842,6 @@ pub fn main(init: std.process.Init) !void {
 
         const t_boot0 = Io.Clock.awake.now(io);
         const th_err = airmind.agent.Theme.detect(2);
-        const has_loop_early = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
         const first_model_base = std.fs.path.basename(model_paths.items[0]);
         std.debug.print(
             "{s}╭─ AirMind {s} ────────────────────────────────────────────────────{s}\n" ++
@@ -941,15 +866,13 @@ pub fn main(init: std.process.Init) !void {
             },
         );
         std.debug.print(
-            "{s}│{s} {s}Engine :{s} {s} | ctx={d} | loop=T{d}({s}) | think={s} | temp={d:.2} | min_p={d:.2}\n" ++
+            "{s}│{s} {s}Engine :{s} {s} | ctx={d} | think={s} | temp={d:.2} | min_p={d:.2}\n" ++
                 "{s}╰──────────────────────────────────────────────────────────────────{s}\n" ++
                 "{s}[airmind] Loading GGUF weights & Metal GPU kernels...{s}\n",
             .{
                 th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
                 if (use_gpu) "Metal GPU" else "CPU",
                 max_ctx,
-                if (has_loop_early) loop_cfg.num_passes else 1,
-                if (!has_loop_early) "off" else if (loop_cfg.prompt_split) "prompt-split" else "uniform",
                 if (no_think) "off" else "on",
                 temp,
                 min_p,
@@ -965,20 +888,16 @@ pub fn main(init: std.process.Init) !void {
         var tok = try airmind.tokenizer.Tokenizer.fromGguf(gpa, &gguf_model);
         defer tok.deinit();
 
-        const has_loop = loop_cfg.num_passes > 1 and loop_cfg.sidecar_path.len > 0;
-        if (has_loop) use_spec = false;
         const enable_mtp = (use_spec and mtp_k > 0);
         std.debug.print(
-            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, loop=T{d}({s}), shards={d}\n",
+            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, shards={d}\n",
             .{
                 host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
                 if (enable_mtp) "on" else "off", if (no_think) "off" else "on",
-                if (has_loop) loop_cfg.num_passes else 1,
-                if (!has_loop) "off" else if (loop_cfg.prompt_split) "prompt-split" else "uniform",
                 model_paths.items.len,
             },
         );
-        var session = try airmind.server.Session.init(gpa, io, &gguf_model, &tok, cfg, max_ctx, use_gpu, n_threads, enable_mtp, loop_cfg, cache_mb, turbo_mode);
+        var session = try airmind.server.Session.init(gpa, &gguf_model, &tok, cfg, max_ctx, use_gpu, n_threads, enable_mtp, cache_mb, turbo_mode);
         defer session.deinit();
 
         if (do_warmup) {
@@ -1064,20 +983,16 @@ fn printUsage(out: *Io.Writer) !void {
         \\  -m <path.gguf>    Model shard path (repeatable; omitted = auto-discover under models/)
         \\  -c <ctx>          Context window (auto: 12K on 16 GiB, 16K on 24-32 GiB, 64K on >=36 GiB; Q8_0 KV)
         \\  -n <tokens>       Max tokens to generate per turn (auto: 1024 repl/serve, 512 chat/run)
-        \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS streaming
-        \\  --smart / --deep  Extra IQ2 depth: --smart (Loop T=2 PS) | --deep (Loop T=2 + 320-tok bounded think)
+        \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS
+        \\  --deep            Enable 320-token bounded <think> reasoning mode
         \\  --agent/--no-agent Toggle built-in agent tools in repl (default: on in repl/agent)
         \\  --yolo            Auto-approve mutating tools (write_file/edit_file/run_shell) in repl
         \\  --think/--no-think Toggle Qwen4 <think> reasoning (default: --no-think)
         \\  --think-budget <N> Enable bounded <think> that auto-closes </think> after N tokens
         \\  --min-p <f>       Min-P sampling noise filter (auto: 0.05 on IQ2)
         \\  --repeat-penalty <f> Sliding-window repetition penalty (auto: 1.05 on IQ2)
-        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (auto: off on 16 GiB, on >=24 GiB)
-        \\  --temp <f>        Sampling temperature (default: 0.0 greedy)
-        \\  --loop-depth <T>  Enable Loop4-HC v3.0 recurrent depth (T=2 or 3; auto-loads local sidecar)
-        \\  --loop <file>     Path to Loop4-HC .safetensors sidecar (defaults to T=3)
-        \\  --loop-prompt-split Prompt-Split mode (T_prompt=1 -> T_gen=T: full prefill speed + looped decode)
-        \\  --loop-cd <f>     Optional LoopCD-Hidden extrapolation omega (e.g. 0.15)
+        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (default: off)
+        \\  --temp <f>        Sampling temperature (default: 0.0 greedy, 0.4 on IQ2 repl)
         \\  --cache-mb <MiB>  Override GPU Expert LRU cache budget (auto-enabled for 4-bit models > RAM)
         \\  --turbo/--no-turbo Zero-Amputation soft-threshold 4-bit mode (default: on in repl/agent)
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend

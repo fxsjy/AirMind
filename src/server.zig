@@ -2207,9 +2207,14 @@ fn readLineInteractive(
                 }
             },
             0x0F => { // Ctrl-O: toggle agent execution details (thinking + tool args/outputs)
-                cursor = line_buf.items.len;
-                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
-                try out.writeAll("\n");
+                if (line_buf.items.len == 0) {
+                    // Erase the empty prompt line in-place so toggling doesn't leave orphan `Agent>` lines!
+                    try out.writeAll("\r\x1b[K");
+                } else {
+                    cursor = line_buf.items.len;
+                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    try out.writeAll("\n");
+                }
                 try out.flush();
                 return .toggle_details;
             },
@@ -2613,8 +2618,14 @@ pub fn runRepl(
     }
     var last_stats: ?GenStats = null;
     var show_details: bool = false;
+    var expanded_prompt_rows: usize = 0; // Visual rows of last Ctrl-O expanded block (for in-place collapse!)
+    var last_turn_inline_rows: usize = 0; // Visual rows of last turn if it rendered inline thinking/tool boxes
     var last_turn_trace: std.ArrayList(u8) = .empty;
     defer last_turn_trace.deinit(allocator);
+    var turn_screen_buf: std.ArrayList(u8) = .empty;
+    defer turn_screen_buf.deinit(allocator);
+    var turn_compact_buf: std.ArrayList(u8) = .empty;
+    defer turn_compact_buf.deinit(allocator);
 
     // Lazy native Qwen4 Vision Encoder (loads models/mmproj-F16.gguf on first image paste/drag; 0 RAM for pure text!)
     var vis_enc: if (builtin.os.tag == .macos) ?vision.VisionEncoder else ?void = null;
@@ -2683,23 +2694,74 @@ pub fn runRepl(
         }
         if (rl_res == .toggle_details) {
             show_details = !show_details;
-            try out.print("{s}[execution details (Ctrl-O): {s}]{s}\n", .{
-                th.cyan,
-                if (show_details) "expanded" else "collapsed",
-                th.reset,
-            });
-            if (show_details) {
-                if (last_turn_trace.items.len > 0) {
-                    try out.print("{s}── Last Turn Execution Details ──{s}\n{s}{s}─────────────────────────────────{s}\n", .{
-                        th.dim, th.reset, last_turn_trace.items, th.dim, th.reset,
-                    });
-                } else {
-                    try out.print("{s}(no execution details recorded yet; future turns will stream thinking & tool outputs){s}\n", .{ th.dim, th.reset });
+            const ts = getTerminalSize();
+            const is_tty_out = (builtin.os.tag != .windows and std.c.isatty(1) != 0);
+            const prompt_pad_rows: usize = if (line_buf.items.len == 0) 1 else 2;
+            if (!show_details and expanded_prompt_rows > 0 and is_tty_out) {
+                // In-place collapse of a freshly expanded `Last Turn Execution Details` block
+                const up_rows = expanded_prompt_rows + prompt_pad_rows;
+                if (up_rows < ts.rows) {
+                    try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
                 }
+                expanded_prompt_rows = 0;
+            } else if (!show_details and last_turn_inline_rows > 0 and is_tty_out) {
+                // In-place collapse of the just-finished turn that had inline [thinking] / tool output boxes!
+                // Rewrites the turn cleanly in compact form (tool 1-liners + final answer + stats), hiding details.
+                const up_rows = last_turn_inline_rows + prompt_pad_rows;
+                if (up_rows < ts.rows) {
+                    try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
+                    try out.writeAll(turn_compact_buf.items);
+                }
+                last_turn_inline_rows = 0;
+                expanded_prompt_rows = 0;
+            } else {
+                expanded_prompt_rows = 0;
+            }
+            if (show_details) {
+                var blk_aw: Io.Writer.Allocating = .init(allocator);
+                defer blk_aw.deinit();
+                try blk_aw.writer.print("{s}[execution details (Ctrl-O): expanded]{s}\n", .{ th.cyan, th.reset });
+                if (last_turn_trace.items.len > 0) {
+                    try blk_aw.writer.print("{s}── Last Turn Execution Details ──{s}\n", .{ th.dim, th.reset });
+                    // Cap displayed trace to half-screen (<=18 rows) so the previous answer stays visible above AND Ctrl-O always collapses cleanly in-place!
+                    const max_trace_rows: usize = @min(@as(usize, 18), if (ts.rows > 12) ts.rows / 2 else 6);
+                    var used_rows: usize = 0;
+                    var hidden_lines: usize = 0;
+                    var lit = std.mem.splitScalar(u8, last_turn_trace.items, '\n');
+                    while (lit.next()) |ln| {
+                        // Skip trailing empty element after final '\n'
+                        if (ln.len == 0 and lit.peek() == null) break;
+                        const ln_rows: usize = calcVisualPos(0, ln, ts.cols).row + 1;
+                        if (used_rows + ln_rows <= max_trace_rows) {
+                            try blk_aw.writer.writeAll(ln);
+                            try blk_aw.writer.writeAll("\x1b[0m\n");
+                            used_rows += ln_rows;
+                        } else {
+                            hidden_lines += 1;
+                        }
+                    }
+                    if (hidden_lines > 0) {
+                        try blk_aw.writer.print("{s}... (+{d} more lines clipped to fit terminal height){s}\n", .{ th.dim, hidden_lines, th.reset });
+                    }
+                    try blk_aw.writer.print("{s}─────────────────────────────────{s}\n", .{ th.dim, th.reset });
+                } else {
+                    try blk_aw.writer.print("{s}(no execution details recorded yet; future turns will stream thinking & tool outputs){s}\n", .{ th.dim, th.reset });
+                }
+                const rendered = blk_aw.written();
+                try out.writeAll(rendered);
+                const vis_rows = calcVisualPos(0, rendered, ts.cols).row;
+                if (is_tty_out and vis_rows > 0) {
+                    expanded_prompt_rows = @min(vis_rows, if (ts.rows > 3) ts.rows - 3 else 1);
+                }
+            } else {
+                try out.print("{s}[execution details (Ctrl-O): collapsed]{s}\n", .{ th.cyan, th.reset });
             }
             try out.flush();
             continue;
         }
+        // Any non-toggle input clears the in-place collapse anchors
+        expanded_prompt_rows = 0;
+        last_turn_inline_rows = 0;
 
         const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
         if (trimmed.len == 0) continue;
@@ -2925,6 +2987,9 @@ pub fn runRepl(
             try allocator.dupe(u8, effective_prompt);
         try history.append(allocator, .{ .role = "user", .content = user_msg_content });
         last_turn_trace.clearRetainingCapacity();
+        turn_screen_buf.clearRetainingCapacity();
+        turn_compact_buf.clearRetainingCapacity();
+        var turn_had_inline_details: bool = false;
 
         var repl_params_turn_reset = false;
         _ = &repl_params_turn_reset;
@@ -3097,6 +3162,13 @@ pub fn runRepl(
                 key_watcher: *LiveKeyWatcher,
                 think_header_printed: *bool,
                 think_streamed: *usize,
+                think_vis_start: *usize,
+                think_screen_mark: *usize,
+                tool_expanded_rows: *usize,
+                tool_screen_mark: *usize,
+                turn_screen_buf: *std.ArrayList(u8),
+                turn_compact_buf: *std.ArrayList(u8),
+                turn_had_inline_details: *bool,
                 streamed_len: *usize,
                 printed_visible: *bool,
                 in_think: *bool,
@@ -3144,41 +3216,79 @@ pub fn runRepl(
                         std.debug.print("\r\x1b[K", .{});
                         ctx.tc_spinner_shown.* = false;
                     }
+                    const ts = getTerminalSize();
+                    const is_tty_out = (builtin.os.tag != .windows and std.c.isatty(1) != 0);
                     if (ctx.show_details.*) {
                         if (ctx.in_think.*) {
-                            // Immediately flush all accumulated thinking so far and stream the rest live!
+                            // Immediately flush all accumulated thinking from start and stream the rest live!
                             if (!ctx.think_header_printed.*) {
+                                ctx.think_screen_mark.* = ctx.turn_screen_buf.items.len;
                                 try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\x1b[2m[thinking] ");
                                 ctx.think_header_printed.* = true;
+                                ctx.turn_had_inline_details.* = true;
+                                ctx.think_streamed.* = 0;
+                                ctx.think_vis_start.* = 0;
                             }
                             const hold_t: usize = "</think>".len;
                             if (ctx.raw_reply.items.len > ctx.think_streamed.* + hold_t) {
                                 const safe_t = validUtf8PrefixLen(ctx.raw_reply.items[ctx.think_streamed.* .. ctx.raw_reply.items.len - hold_t]);
                                 if (safe_t > 0) {
-                                    try ctx.out.writeAll(ctx.raw_reply.items[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                    const s = ctx.raw_reply.items[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t];
+                                    try ctx.out.writeAll(s);
+                                    try ctx.turn_screen_buf.appendSlice(ctx.allocator, s);
                                     ctx.think_streamed.* += safe_t;
                                 }
                             }
                             try ctx.out.flush();
                         } else if (ctx.in_tool_call.*) {
+                            ctx.tool_screen_mark.* = ctx.turn_screen_buf.items.len;
                             const tc_slice = ctx.raw_reply.items[ctx.tc_start_pos.*..];
-                            try ctx.out.print("\x1b[2m[details expanded — preparing tool]\n{s}\x1b[0m\n", .{tc_slice});
+                            var tw: Io.Writer.Allocating = .init(ctx.allocator);
+                            defer tw.deinit();
+                            try tw.writer.print("\x1b[2m[details expanded — preparing tool]\n{s}\x1b[0m\n", .{tc_slice});
+                            try ctx.out.writeAll(tw.written());
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, tw.written());
+                            ctx.turn_had_inline_details.* = true;
                             try ctx.out.flush();
+                            const vr = calcVisualPos(0, tw.written(), ts.cols).row;
+                            ctx.tool_expanded_rows.* = if (is_tty_out and vr + 2 < ts.rows) vr else 0;
                         } else {
                             std.debug.print("\x1b[38;5;81m[details: expanded]\x1b[0m\n", .{});
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, "[details: expanded]\n");
                         }
                     } else {
                         if (ctx.in_think.* and ctx.think_header_printed.*) {
-                            try ctx.out.writeAll("\x1b[0m\n\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                            // In-place collapse: erase the streamed `[thinking] ...` block (clamped to viewport height)
+                            const printed = ctx.raw_reply.items[ctx.think_vis_start.*..ctx.think_streamed.*];
+                            const vp = calcVisualPos("[thinking] ".len, printed, ts.cols);
+                            if (is_tty_out) {
+                                const up = @min(vp.row, if (ts.rows > 2) ts.rows - 2 else 0);
+                                try ctx.out.writeAll("\x1b[0m");
+                                if (up > 0) try ctx.out.print("\x1b[{d}A", .{up});
+                                try ctx.out.writeAll("\r\x1b[J");
+                                ctx.turn_screen_buf.shrinkRetainingCapacity(ctx.think_screen_mark.*);
+                            } else {
+                                try ctx.out.writeAll("\x1b[0m\n\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                                try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\n[details: collapsed]\n");
+                            }
                             try ctx.out.flush();
                             ctx.think_header_printed.* = false;
                             ctx.renderThinkSpinner();
                         } else if (ctx.in_tool_call.*) {
-                            try ctx.out.writeAll("\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                            if (ctx.tool_expanded_rows.* > 0 and is_tty_out) {
+                                try ctx.out.print("\x1b[{d}A\r\x1b[J", .{ctx.tool_expanded_rows.*});
+                                ctx.tool_expanded_rows.* = 0;
+                                ctx.turn_screen_buf.shrinkRetainingCapacity(ctx.tool_screen_mark.*);
+                            } else {
+                                try ctx.out.writeAll("\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                                try ctx.turn_screen_buf.appendSlice(ctx.allocator, "[details: collapsed]\n");
+                            }
                             try ctx.out.flush();
                             ctx.renderToolSpinner();
                         } else {
                             std.debug.print("\x1b[38;5;81m[details: collapsed]\x1b[0m\n", .{});
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, "[details: collapsed]\n");
                         }
                     }
                 }
@@ -3198,15 +3308,21 @@ pub fn runRepl(
                         if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
                             if (ctx.show_details.*) {
                                 if (!ctx.think_header_printed.* and end_idx > 0) {
+                                    ctx.think_screen_mark.* = ctx.turn_screen_buf.items.len;
                                     try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                    try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\x1b[2m[thinking] ");
                                     ctx.think_header_printed.* = true;
+                                    ctx.turn_had_inline_details.* = true;
                                 }
                                 if (end_idx > ctx.think_streamed.*) {
-                                    try ctx.out.writeAll(full_t[ctx.think_streamed.*..end_idx]);
+                                    const s = full_t[ctx.think_streamed.*..end_idx];
+                                    try ctx.out.writeAll(s);
+                                    try ctx.turn_screen_buf.appendSlice(ctx.allocator, s);
                                     ctx.think_streamed.* = end_idx;
                                 }
                                 if (ctx.think_header_printed.*) {
                                     try ctx.out.writeAll("\x1b[0m\n");
+                                    try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\x1b[0m\n");
                                     try ctx.out.flush();
                                 }
                             } else if (ctx.tc_spinner_shown.*) {
@@ -3220,15 +3336,20 @@ pub fn runRepl(
                         } else {
                             if (ctx.show_details.*) {
                                 if (!ctx.think_header_printed.*) {
+                                    ctx.think_screen_mark.* = ctx.turn_screen_buf.items.len;
                                     try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                    try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\x1b[2m[thinking] ");
                                     ctx.think_header_printed.* = true;
+                                    ctx.turn_had_inline_details.* = true;
                                 }
                                 // Hold back up to 8 bytes so a split `</think>` tag isn't printed raw
                                 const hold_t: usize = "</think>".len;
                                 if (full_t.len > ctx.think_streamed.* + hold_t) {
                                     const safe_t = validUtf8PrefixLen(full_t[ctx.think_streamed.* .. full_t.len - hold_t]);
                                     if (safe_t > 0) {
-                                        try ctx.out.writeAll(full_t[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                        const s = full_t[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t];
+                                        try ctx.out.writeAll(s);
+                                        try ctx.turn_screen_buf.appendSlice(ctx.allocator, s);
                                         try ctx.out.flush();
                                         ctx.think_streamed.* += safe_t;
                                     }
@@ -3247,6 +3368,8 @@ pub fn runRepl(
                         const tail_p = ctx.raw_reply.items[ctx.streamed_len.*..];
                         if (tail_p.len > 0) {
                             try ctx.out.writeAll(tail_p);
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, tail_p);
+                            try ctx.turn_compact_buf.appendSlice(ctx.allocator, tail_p);
                             try ctx.out.flush();
                             ctx.streamed_len.* = ctx.raw_reply.items.len;
                             ctx.printed_visible.* = true;
@@ -3266,12 +3389,16 @@ pub fn runRepl(
                         const tc_rel = tc_abs - ctx.streamed_len.*;
                         if (tc_rel > 0) {
                             try ctx.out.writeAll(tail[0..tc_rel]);
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, tail[0..tc_rel]);
+                            try ctx.turn_compact_buf.appendSlice(ctx.allocator, tail[0..tc_rel]);
                             try ctx.out.flush();
                             ctx.streamed_len.* += tc_rel;
                             ctx.printed_visible.* = true;
                         }
                         if (ctx.printed_visible.* and ctx.streamed_len.* > 0 and ctx.raw_reply.items[ctx.streamed_len.* - 1] != '\n') {
                             try ctx.out.writeAll("\n");
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, "\n");
+                            try ctx.turn_compact_buf.appendSlice(ctx.allocator, "\n");
                             try ctx.out.flush();
                         }
                         ctx.in_tool_call.* = true;
@@ -3286,6 +3413,8 @@ pub fn runRepl(
                         const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
                         if (safe > 0) {
                             try ctx.out.writeAll(tail[0..safe]);
+                            try ctx.turn_screen_buf.appendSlice(ctx.allocator, tail[0..safe]);
+                            try ctx.turn_compact_buf.appendSlice(ctx.allocator, tail[0..safe]);
                             try ctx.out.flush();
                             ctx.streamed_len.* += safe;
                             ctx.printed_visible.* = true;
@@ -3296,6 +3425,10 @@ pub fn runRepl(
 
             var think_header_printed: bool = false;
             var think_streamed: usize = 0;
+            var think_vis_start: usize = 0;
+            var think_screen_mark: usize = 0;
+            var tool_expanded_rows: usize = 0;
+            var tool_screen_mark: usize = 0;
             show_details = key_watcher.desiredDetails();
             // Instant feedback right after Enter so short-prefill PLE lookups never look unresponsive!
             if (step_idx == 0 and !show_details) {
@@ -3314,6 +3447,13 @@ pub fn runRepl(
                 .key_watcher = &key_watcher,
                 .think_header_printed = &think_header_printed,
                 .think_streamed = &think_streamed,
+                .think_vis_start = &think_vis_start,
+                .think_screen_mark = &think_screen_mark,
+                .tool_expanded_rows = &tool_expanded_rows,
+                .tool_screen_mark = &tool_screen_mark,
+                .turn_screen_buf = &turn_screen_buf,
+                .turn_compact_buf = &turn_compact_buf,
+                .turn_had_inline_details = &turn_had_inline_details,
                 .streamed_len = &streamed_len,
                 .printed_visible = &printed_visible,
                 .in_think = &in_think,
@@ -3405,9 +3545,16 @@ pub fn runRepl(
                 }
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
-                try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]{s}\n", .{
+                const stats_line = try std.fmt.allocPrint(allocator, "\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]{s}\n", .{
                     th.dim, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, session.currentPos(), session.max_ctx, th.reset,
                 });
+                defer allocator.free(stats_line);
+                try out.writeAll(stats_line);
+                try turn_screen_buf.appendSlice(allocator, stats_line);
+                try turn_compact_buf.appendSlice(allocator, stats_line);
+                if (turn_had_inline_details) {
+                    last_turn_inline_rows = calcVisualPos(0, turn_screen_buf.items, getTerminalSize().cols).row;
+                }
                 try out.flush();
                 break;
             }
@@ -3449,7 +3596,11 @@ pub fn runRepl(
                 } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
                     const rem = raw_reply.items[streamed_len..];
                     const clean_rem = if (in_think) std.mem.trim(u8, rem, " \t\r\n") else rem;
-                    if (clean_rem.len > 0) try out.writeAll(clean_rem);
+                    if (clean_rem.len > 0) {
+                        try out.writeAll(clean_rem);
+                        try turn_screen_buf.appendSlice(allocator, clean_rem);
+                        try turn_compact_buf.appendSlice(allocator, clean_rem);
+                    }
                 }
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
                 if (std.mem.eql(u8, st.finish_reason, "stop")) {
@@ -3461,15 +3612,23 @@ pub fn runRepl(
                 }
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
-                try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
+                var st_aw: Io.Writer.Allocating = .init(allocator);
+                defer st_aw.deinit();
+                try st_aw.writer.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
                     th.dim, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
                 });
                 if (st.spec_accepted > 0) {
-                    try out.print(" {s}(+{d} spec){s}", .{ th.cyan, st.spec_accepted, th.dim });
+                    try st_aw.writer.print(" {s}(+{d} spec){s}", .{ th.cyan, st.spec_accepted, th.dim });
                 }
-                try out.print(" | tools {d} | ctx {d}/{d}]{s}\n", .{
+                try st_aw.writer.print(" | tools {d} | ctx {d}/{d}]{s}\n", .{
                     total_tool_calls, session.currentPos(), session.max_ctx, th.reset,
                 });
+                try out.writeAll(st_aw.written());
+                try turn_screen_buf.appendSlice(allocator, st_aw.written());
+                try turn_compact_buf.appendSlice(allocator, st_aw.written());
+                if (turn_had_inline_details) {
+                    last_turn_inline_rows = calcVisualPos(0, turn_screen_buf.items, getTerminalSize().cols).row;
+                }
                 try out.flush();
                 break;
             }
@@ -3496,7 +3655,11 @@ pub fn runRepl(
                 need_close_assistant = false;
             }
 
-            if (printed_visible) try out.writeAll("\n");
+            if (printed_visible) {
+                try out.writeAll("\n");
+                try turn_screen_buf.appendSlice(allocator, "\n");
+                try turn_compact_buf.appendSlice(allocator, "\n");
+            }
 
             // Execute each tool call and append `role: "tool"` result
             var interrupted_in_tools = false;
@@ -3514,12 +3677,20 @@ pub fn runRepl(
                 if (agent.isMutatingTool(tc.name) and !yolo_mode) {
                     key_watcher.pause();
                     defer key_watcher.resumeWatch();
-                    try out.print("{s}[approve]{s} {s}\n  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{ th.gold_b, th.reset, preview, th.cyan, th.reset });
+                    const app_hdr = try std.fmt.allocPrint(allocator, "{s}[approve]{s} {s}\n  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{ th.gold_b, th.reset, preview, th.cyan, th.reset });
+                    defer allocator.free(app_hdr);
+                    try out.writeAll(app_hdr);
                     try out.flush();
                     var ans_buf: std.ArrayList(u8) = .empty;
                     defer ans_buf.deinit(allocator);
                     const eof_ans = try readLineRaw(allocator, stdin, &ans_buf);
                     const ans = std.mem.trim(u8, ans_buf.items, " \t\r\n");
+                    try turn_screen_buf.appendSlice(allocator, app_hdr);
+                    try turn_screen_buf.appendSlice(allocator, ans);
+                    try turn_screen_buf.appendSlice(allocator, "\n");
+                    try turn_compact_buf.appendSlice(allocator, app_hdr);
+                    try turn_compact_buf.appendSlice(allocator, ans);
+                    try turn_compact_buf.appendSlice(allocator, "\n");
                     if (!eof_ans and ans.len > 0 and (ans[0] == 'a' or ans[0] == 'A')) {
                         yolo_mode = true;
                         approved = true;
@@ -3529,12 +3700,20 @@ pub fn runRepl(
                         approved = false;
                     }
                 } else {
-                    try out.print("{s}[tool]{s} {s}\n", .{ th.gold_b, th.reset, preview });
+                    const tool_hdr = try std.fmt.allocPrint(allocator, "{s}[tool]{s} {s}\n", .{ th.gold_b, th.reset, preview });
+                    defer allocator.free(tool_hdr);
+                    try out.writeAll(tool_hdr);
+                    try turn_screen_buf.appendSlice(allocator, tool_hdr);
+                    try turn_compact_buf.appendSlice(allocator, tool_hdr);
                     try out.flush();
                 }
 
                 if (!approved) {
-                    try out.print("  {s}-> declined by user{s}\n", .{ th.red_b, th.reset });
+                    const dec_ln = try std.fmt.allocPrint(allocator, "  {s}-> declined by user{s}\n", .{ th.red_b, th.reset });
+                    defer allocator.free(dec_ln);
+                    try out.writeAll(dec_ln);
+                    try turn_screen_buf.appendSlice(allocator, dec_ln);
+                    try turn_compact_buf.appendSlice(allocator, dec_ln);
                     try out.flush();
                     try history.append(allocator, .{
                         .role = "tool",
@@ -3545,7 +3724,7 @@ pub fn runRepl(
                     defer res.deinit(allocator);
                     // Sync any live Ctrl-O toggle that fired while the tool was running!
                     show_details = key_watcher.desiredDetails();
-                    try out.print("  {s}-> {s}:{s} {s}{s}{s}\n", .{
+                    const res_ln = try std.fmt.allocPrint(allocator, "  {s}-> {s}:{s} {s}{s}{s}\n", .{
                         if (res.ok) th.green_b else th.red_b,
                         if (res.ok) "ok" else "err",
                         th.reset,
@@ -3553,6 +3732,10 @@ pub fn runRepl(
                         res.summary,
                         th.reset,
                     });
+                    defer allocator.free(res_ln);
+                    try out.writeAll(res_ln);
+                    try turn_screen_buf.appendSlice(allocator, res_ln);
+                    try turn_compact_buf.appendSlice(allocator, res_ln);
                     // Record full tool call + output into `last_turn_trace` for Ctrl-O toggle, and print inline if expanded!
                     {
                         const cap_args = validUtf8PrefixLen(tc.arguments_json[0..@min(tc.arguments_json.len, 600)]);
@@ -3571,24 +3754,37 @@ pub fn runRepl(
                         defer allocator.free(trace_entry);
                         try last_turn_trace.appendSlice(allocator, trace_entry);
                         if (show_details and res.output.len > 0) {
-                            try out.print("{s}  ┌─ tool output ({s}) ─{s}\n", .{ th.dim, tc.name, th.reset });
+                            turn_had_inline_details = true;
+                            const ts_box = getTerminalSize();
+                            const max_box_lines: usize = @min(@as(usize, 18), if (ts_box.rows > 16) ts_box.rows / 2 else 8);
+                            var box_aw: Io.Writer.Allocating = .init(allocator);
+                            defer box_aw.deinit();
+                            try box_aw.writer.print("{s}  ┌─ tool output ({s}) ─{s}\n", .{ th.dim, tc.name, th.reset });
                             var line_it = std.mem.splitScalar(u8, res.output[0..cap_out], '\n');
                             var shown_lines: usize = 0;
                             while (line_it.next()) |ln| {
-                                if (shown_lines >= 30) {
-                                    try out.print("{s}  │ ... (truncated; {d} bytes total){s}\n", .{ th.dim, res.output.len, th.reset });
+                                if (shown_lines >= max_box_lines) {
+                                    try box_aw.writer.print("{s}  │ ... (truncated; {d} bytes total){s}\n", .{ th.dim, res.output.len, th.reset });
                                     break;
                                 }
-                                try out.print("{s}  │ {s}{s}\n", .{ th.dim, ln, th.reset });
+                                try box_aw.writer.print("{s}  │ {s}{s}\n", .{ th.dim, ln, th.reset });
                                 shown_lines += 1;
                             }
-                            try out.print("{s}  └────────────────────{s}\n", .{ th.dim, th.reset });
+                            try box_aw.writer.print("{s}  └────────────────────{s}\n", .{ th.dim, th.reset });
+                            try out.writeAll(box_aw.written());
+                            try turn_screen_buf.appendSlice(allocator, box_aw.written());
                         }
                     }
                     if (res.display) |disp| {
                         try out.writeAll("\n");
                         try out.writeAll(disp);
                         try out.writeAll("\n");
+                        try turn_screen_buf.appendSlice(allocator, "\n");
+                        try turn_screen_buf.appendSlice(allocator, disp);
+                        try turn_screen_buf.appendSlice(allocator, "\n");
+                        try turn_compact_buf.appendSlice(allocator, "\n");
+                        try turn_compact_buf.appendSlice(allocator, disp);
+                        try turn_compact_buf.appendSlice(allocator, "\n");
                     }
                     try out.flush();
                     // Prevent runaway read loops (tighter on 12K 16GB Macs, roomier on 64K 48GB Macs)

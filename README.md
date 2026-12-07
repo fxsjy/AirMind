@@ -20,16 +20,19 @@ AirMind compiles to a single native binary with **zero external runtime dependen
   - **10 built-in tools**:
     - Auto-run read-only: `list_files`, `read_outline` (fast multi-language codebase map), `read_file`, `grep_files`, `web_search` (no API key), `web_fetch`, `plot_chart` (Unicode sparkline + bar chart).
     - Interactive approval (`[y]es / [n]o / [a]lways` or `--yolo`): `write_file`, `edit_file`, `run_shell`.
-  - **UTF-8 / CJK-aware terminal line editor**: full Left/Right/Home/End cursor navigation, mid-line insert/delete across wrapped Chinese + English text, Up/Down history, `Ctrl-C` live reply interrupt without exiting the REPL, 256-color Tokyo Night theme, and automatic two-stage context compaction.
+  - **UTF-8 / CJK-aware terminal line editor**: full Left/Right/Home/End cursor navigation, mid-line insert/delete across wrapped Chinese + English text, Up/Down history, live `Ctrl-O` in-place expand/collapse of `<think>` & tool details, `Ctrl-C` interrupt that preserves 100% of KV+GDN cache, 256-color Tokyo Night theme, and automatic two-stage context compaction.
+- **Native Multimodal Vision (Zero-Dependency Metal ViT)**
+  - Built-in 27-layer Qwen4 FP16 Vision Encoder (`models/mmproj-F16.gguf`, 858 MiB) using native macOS `ImageIO` / `CoreGraphics` / `NSPasteboard`.
+  - Paste screenshots with `Ctrl-V` or `/paste`, drag image files directly into the terminal, or run `/image <path> [question]` — lazy-loaded (+0 MiB RAM for pure text) with automatic `MADV_DONTNEED` page release on ≤18 GiB Macs.
 - **Long-Context Q8_0 KV Cache, FlashAttention & Instant Startup**
   - **Q8_0 quantized KV cache** (`10.6 MiB / 1K` ctx, 47% smaller than FP16) + **GPU QSA Lightning Indexer (`top_k=2048`)** + **FlashAttention-2** prefill + **16-split FlashDecoding** — adaptive defaults of **24K** (16 GiB), **32K** (24–32 GiB), and **128K** (≥36 GiB).
-  - **Disk-persisted KV+GDN prefix cache** (`/tmp/airmind_prefix_*.zqs`): restores 1,300+ system + tool tokens in **~15–55 ms** on repeat launches (~1s cold boot to ready).
-  - **Zero-RAM Stochastic N-gram Speculative Decoding**: exact Leviathan rejection sampling compatible with `temperature`, `min_p`, and `repeat_penalty` — accepts up to **~40% free tokens** when generating code & unit tests with **0 MiB** extra weights.
+  - **L1+L2 disk-persisted KV+GDN prefix cache** (`/tmp/airmind_prefix_*.zqs`): restores 1,100+ (Agent) to 11,000+ (Claude Code) static + repo tokens in **~15–60 ms** on repeat launches (~1s cold boot to ready).
+  - **Lossless Speculative Decoding (`blk.40` MTP & Zero-RAM N-gram)**: exact distribution-preserving Leviathan verification compatible with `temperature`, `min_p`, and `repeat_penalty` — default-on `blk.40` MTP (`k=2`) on ≥36 GiB Macs (`61–78 tok/s` on 4-bit `UD-IQ4_XS`) and 0-MiB N-gram speculation on 16 GiB resident `UD-IQ2_XXS`.
 - **Fits 16 GiB to 48+ GiB Apple Silicon Without Swap**
-  - **IQ2 Resident Mode (default on ≤18 GiB Macs)**: 10.6 GiB `UD-IQ2_XXS` fully resident in unified memory (`250–324 tok/s` prefill, `25–36 tok/s` decode).
-  - **4-Bit Mode (`--iq4`, default on ≥24 GiB Macs)**: 100% resident zero-copy on ≥24 GiB Macs, or explicit 2-slab GPU Hot-Expert LRU Cache + 8-thread `F_NOCACHE` NVMe streaming on 16 GiB RAM (`14–18 tok/s` decode, zero desktop lag).
-- **OpenAI-Compatible HTTP Server (`airmind serve`)**
-  - Full SSE streaming, OpenAI `tools` / `delta.tool_calls` / `role: "tool"`, and multi-conversation KV+GDN state snapshotting.
+  - **IQ2 Resident Mode (default on ≤18 GiB Macs)**: 10.6 GiB `UD-IQ2_XXS` fully resident in unified memory (`230–324 tok/s` prefill, `28–36 tok/s` decode).
+  - **4-Bit Mode (`--iq4`, default on ≥24 GiB Macs)**: 100% resident zero-copy on ≥24 GiB Macs, or explicit 2-slab GPU Hot-Expert LRU Cache + 8-thread `F_NOCACHE` NVMe streaming on 16 GiB RAM (`15–18 tok/s` decode, zero desktop lag).
+- **OpenAI & Anthropic (`/v1/messages`) HTTP Server (`airmind serve`)**
+  - Drop-in local backend for **Claude Code** and OpenAI SDKs: SSE streaming, native Anthropic `thinking` blocks & OpenAI `reasoning_content`, `tools` / `tool_choice` (`auto` / `none` / named tool), and multi-conversation KV+GDN state snapshotting.
 
 ---
 
@@ -56,7 +59,8 @@ Other build & setup options:
 ```zsh
 zig build setup -Dmodel=iq2      # Force 2-bit full-resident model
 zig build setup -Dmodel=iq4      # Force 4-bit UD-IQ4_XS (hardlinks Shard 2 if IQ2 exists)
-zig build setup -Dmodel=all      # Download both IQ2 and IQ4 (hardlinks identical Shard 2)
+zig build setup -Dmodel=all      # Download both IQ2, IQ4, and mmproj-F16.gguf vision weights
+./scripts/download_models.sh mmproj  # Download optional 858 MiB Qwen4 vision projector only
 zig build                        # Offline build only (defaults to ReleaseFast)
 zig build test                   # Run full unit test suite (Debug safety checks)
 ```
@@ -70,24 +74,30 @@ zig build test                   # Run full unit test suite (Debug safety checks
 ./zig-out/bin/airmind
 
 # Common presets
-./zig-out/bin/airmind --deep             # Enable 320-token bounded <think> reasoning chain
+./zig-out/bin/airmind --think            # Full unbounded <think> reasoning (default on >=36 GiB: bounded 384-tok low think)
+./zig-out/bin/airmind --no-think         # Disable <think> reasoning for instant replies
+./zig-out/bin/airmind --spec             # Force blk.40 MTP speculative decoding (default on >=36 GiB)
 ./zig-out/bin/airmind --iq4              # Force true 4-bit UD-IQ4_XS (resident on >=24 GiB, NVMe LRU on 16 GiB)
 ./zig-out/bin/airmind --iq2              # Force 2-bit full-resident UD-IQ2_XXS
 ./zig-out/bin/airmind --yolo             # Auto-approve write_file / edit_file / run_shell
 ./zig-out/bin/airmind --no-agent         # Plain interactive chat REPL without tools
 
-# OpenAI-compatible HTTP Server (SSE + tool calling + multi-slot KV/GDN cache)
-./zig-out/bin/airmind serve --port 8080 -c 16384
+# OpenAI & Anthropic (/v1/messages) HTTP Server for Claude Code / OpenAI clients
+./zig-out/bin/airmind serve --port 8080
 
 # Single-turn CLI chat / raw completion
 ./zig-out/bin/airmind chat -p "Explain Fermat's Little Theorem briefly"
 ./zig-out/bin/airmind --help
 ```
 
-### Interactive Slash Commands
+### Interactive Slash Commands & Shortcuts
 
-| Command | Action |
+| Command / Key | Action |
 | --- | --- |
+| `Ctrl-O` / `/details` | Expand or collapse `<think>` & tool outputs in-place (works live mid-turn and post-turn) |
+| `Ctrl-V` / `/paste [q]` | Attach screenshot or image from macOS clipboard for native vision analysis |
+| `/image <path> [q]` | Analyze a local image file (or simply drag an image file path into the terminal) |
+| `Ctrl-C` | Interrupt current generation without losing KV+GDN conversation cache |
 | `/agent` | Toggle built-in agent tools ON / OFF |
 | `/yolo` | Toggle auto-approval for `write_file`, `edit_file`, `run_shell` |
 | `/think` | Toggle Qwen4 `<think>` reasoning mode |

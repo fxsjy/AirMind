@@ -740,10 +740,10 @@ pub fn main(init: std.process.Init) !void {
         var presence_penalty: f32 = 0.0;
         var think_budget: usize = 0;
         var seed: u64 = 0; // 0 = auto fresh entropy seed per turn/restart; pass --seed <N> for reproducibility
-        // Big-RAM Macs (>=36 GiB running full 4-bit IQ4 @ ~38 tok/s) default to Qwen4's native balanced `low` reasoning
-        // effort in interactive REPL (smart + fast, hidden behind a clean spinner, bounded to 384 think tok!).
-        // Smaller Macs (16 GiB) and HTTP `serve` default to `off` for minimal latency; `/think` cycles off/low/high anytime.
-        var effort: airmind.server.ReasoningEffort = if (!is_serve and host_prof.mem_gib >= 36) .low else .off;
+        // Big-RAM Macs (>=36 GiB running full 4-bit IQ4 @ 61-78 tok/s with MTP) default to Qwen4's native balanced
+        // `low` reasoning effort (bounded to 384 think tok) in BOTH interactive REPL and `serve` (Claude Code / OpenAI)!
+        // Smaller Macs (<=32 GiB) keep `off` by default for minimal latency; `--think` / `--no-think` overrides anytime.
+        var effort: airmind.server.ReasoningEffort = if (host_prof.mem_gib >= 36) .low else .off;
         var effort_explicit = false;
         var prefer_iq2: bool = (host_prof.mem_gib <= 18);
         var use_spec = host_prof.default_use_spec;
@@ -980,7 +980,11 @@ pub fn main(init: std.process.Init) !void {
         if (is_serve) {
             session.enable_snapshots = true;
             session.model_fp = model_fp;
-            try airmind.server.runServe(gpa, io, &session, host, port, params, effort == .off, model_name);
+            var serve_params = params;
+            if (effort == .low and serve_params.think_budget == 0) {
+                serve_params.think_budget = 384;
+            }
+            try airmind.server.runServe(gpa, io, &session, host, port, serve_params, effort == .off, model_name);
         } else {
             try airmind.server.runRepl(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp);
         }

@@ -3828,6 +3828,19 @@ const ToolChoiceMode = union(enum) {
     only_name: []const u8,
 };
 
+/// Split a raw Qwen4 reply (when prompt ended with `<think>`) into `(thinking, visible_after_think)`.
+/// If `</think>` is missing (e.g. hit max_tokens while still thinking), treats all text as thinking when `expect_think` is true.
+fn splitThinkReply(raw: []const u8, expect_think: bool) struct { thinking: []const u8, visible: []const u8 } {
+    if (!expect_think) return .{ .thinking = "", .visible = raw };
+    if (std.mem.indexOf(u8, raw, "</think>")) |end_idx| {
+        const th = std.mem.trim(u8, raw[0..end_idx], " \t\r\n");
+        var after = end_idx + "</think>".len;
+        while (after < raw.len and (raw[after] == '\r' or raw[after] == '\n')) : (after += 1) {}
+        return .{ .thinking = th, .visible = raw[after..] };
+    }
+    return .{ .thinking = std.mem.trim(u8, raw, " \t\r\n"), .visible = "" };
+}
+
 fn parseToolChoice(obj: std.json.ObjectMap) ToolChoiceMode {
     const tcv = obj.get("tool_choice") orelse return .auto;
     switch (tcv) {
@@ -3956,10 +3969,27 @@ fn handleConnection(
         params.top_p = jsonFloat(obj, "top_p", base_params.top_p);
         params.top_k = jsonUsize(obj, "top_k", base_params.top_k);
         const stream_mode = jsonBool(obj, "stream", false);
-        const no_think = if (obj.get("enable_thinking")) |et|
-            (if (et == .bool) !et.bool else default_no_think)
-        else
-            default_no_think;
+        var no_think = default_no_think;
+        if (obj.get("enable_thinking")) |et| {
+            if (et == .bool) no_think = !et.bool;
+        }
+        if (obj.get("reasoning_effort")) |rev| {
+            if (rev == .string) {
+                if (std.mem.eql(u8, rev.string, "none") or std.mem.eql(u8, rev.string, "off")) {
+                    no_think = true;
+                } else if (std.mem.eql(u8, rev.string, "low")) {
+                    no_think = false;
+                    params.think_budget = 384;
+                } else if (std.mem.eql(u8, rev.string, "medium")) {
+                    no_think = false;
+                    params.think_budget = 1024;
+                } else if (std.mem.eql(u8, rev.string, "high")) {
+                    no_think = false;
+                    params.think_budget = 2048;
+                }
+            }
+        }
+        if (no_think) params.think_budget = 0;
 
         var stop_owned: []const []const u8 = &.{};
         defer {
@@ -4121,6 +4151,8 @@ fn handleConnection(
             var raw_reply: std.ArrayList(u8) = .empty;
             defer raw_reply.deinit(allocator);
             var streamed_len: usize = 0;
+            var think_streamed: usize = 0;
+            var in_think: bool = is_chat and !no_think;
             var in_tool_call: bool = false;
 
             const SseCtx = struct {
@@ -4133,7 +4165,20 @@ fn handleConnection(
                 has_tools: bool,
                 raw_reply: *std.ArrayList(u8),
                 streamed_len: *usize,
+                think_streamed: *usize,
+                in_think: *bool,
                 in_tool_call: *bool,
+
+                fn emitReasoning(ctx: @This(), text: []const u8) !void {
+                    if (text.len == 0) return;
+                    try ctx.w.print(
+                        "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":",
+                        .{ ctx.cid, ctx.created, ctx.model_name },
+                    );
+                    try writeJsonString(ctx.w, text);
+                    try ctx.w.writeAll("},\"finish_reason\":null}]}\n\n");
+                    try ctx.w.flush();
+                }
 
                 fn emitText(ctx: @This(), text: []const u8) !void {
                     if (text.len == 0) return;
@@ -4156,11 +4201,49 @@ fn handleConnection(
                 }
 
                 fn onChunk(ctx: @This(), chunk: []const u8) !void {
-                    if (!ctx.is_chat or !ctx.has_tools) {
+                    if (!ctx.is_chat or (!ctx.has_tools and !ctx.in_think.*)) {
                         try ctx.emitText(chunk);
                         return;
                     }
                     try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                    if (ctx.in_think.*) {
+                        const full_t = ctx.raw_reply.items;
+                        if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
+                            if (end_idx > ctx.think_streamed.*) {
+                                try ctx.emitReasoning(full_t[ctx.think_streamed.*..end_idx]);
+                                ctx.think_streamed.* = end_idx;
+                            }
+                            ctx.in_think.* = false;
+                            var after = end_idx + "</think>".len;
+                            while (after < full_t.len and (full_t[after] == '\r' or full_t[after] == '\n')) : (after += 1) {}
+                            ctx.streamed_len.* = after;
+                            if (!ctx.has_tools) {
+                                if (after < full_t.len) {
+                                    try ctx.emitText(full_t[after..]);
+                                    ctx.streamed_len.* = full_t.len;
+                                }
+                                return;
+                            }
+                        } else {
+                            const hold_t: usize = "</think>".len;
+                            if (full_t.len > ctx.think_streamed.* + hold_t) {
+                                const safe_t = validUtf8PrefixLen(full_t[ctx.think_streamed.* .. full_t.len - hold_t]);
+                                if (safe_t > 0) {
+                                    try ctx.emitReasoning(full_t[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                    ctx.think_streamed.* += safe_t;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    if (!ctx.has_tools) {
+                        const rem = ctx.raw_reply.items[ctx.streamed_len.*..];
+                        if (rem.len > 0) {
+                            try ctx.emitText(rem);
+                            ctx.streamed_len.* = ctx.raw_reply.items.len;
+                        }
+                        return;
+                    }
                     if (ctx.in_tool_call.*) return;
 
                     const full = ctx.raw_reply.items;
@@ -4197,6 +4280,8 @@ fn handleConnection(
                 .has_tools = has_tools,
                 .raw_reply = &raw_reply,
                 .streamed_len = &streamed_len,
+                .think_streamed = &think_streamed,
+                .in_think = &in_think,
                 .in_tool_call = &in_tool_call,
             };
 
@@ -4205,8 +4290,11 @@ fn handleConnection(
             var finish_reason = if (std.mem.eql(u8, st.finish_reason, "repeat_loop")) "length" else st.finish_reason;
             var n_tool_calls: usize = 0;
 
-            if (is_chat and has_tools) {
-                var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+            if (in_think and think_streamed < raw_reply.items.len) {
+                try sse_ctx.emitReasoning(raw_reply.items[think_streamed..]);
+            } else if (is_chat and has_tools) {
+                const split_s = splitThinkReply(raw_reply.items, !no_think);
+                var parsed_reply = try parseQwen4ToolCalls(allocator, split_s.visible);
                 defer parsed_reply.deinit(allocator);
                 if (parsed_reply.tool_calls.len > 0) {
                     n_tool_calls = parsed_reply.tool_calls.len;
@@ -4274,20 +4362,27 @@ fn handleConnection(
             const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
 
             if (is_chat) {
+                const split_r = splitThinkReply(reply.items, !no_think);
                 var parsed_reply = if (has_tools)
-                    try parseQwen4ToolCalls(allocator, reply.items)
+                    try parseQwen4ToolCalls(allocator, split_r.visible)
                 else
                     ParsedAssistantReply{
-                        .visible_text = try allocator.dupe(u8, reply.items),
+                        .visible_text = try allocator.dupe(u8, split_r.visible),
                         .tool_calls = try allocator.alloc(ParsedToolCall, 0),
                     };
                 defer parsed_reply.deinit(allocator);
 
                 const finish_reason = if (parsed_reply.tool_calls.len > 0) "tool_calls" else st.finish_reason;
                 try jw.print(
-                    "{{\"id\":\"{s}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
+                    "{{\"id\":\"{s}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",",
                     .{ cid, created, model_name },
                 );
+                if (split_r.thinking.len > 0) {
+                    try jw.writeAll("\"reasoning_content\":");
+                    try writeJsonString(jw, split_r.thinking);
+                    try jw.writeByte(',');
+                }
+                try jw.writeAll("\"content\":");
                 try writeJsonString(jw, std.mem.trimEnd(u8, parsed_reply.visible_text, " \t\r\n"));
                 if (parsed_reply.tool_calls.len > 0) {
                     try jw.writeAll(",\"tool_calls\":[");
@@ -4367,10 +4462,24 @@ fn handleAnthropicMessages(
     if (obj.get("thinking")) |thv| {
         if (thv == .object) {
             if (thv.object.get("type")) |tv| {
-                if (tv == .string and std.mem.eql(u8, tv.string, "disabled")) no_think = true;
+                if (tv == .string) {
+                    if (std.mem.eql(u8, tv.string, "disabled")) {
+                        no_think = true;
+                        params.think_budget = 0;
+                    } else if (std.mem.eql(u8, tv.string, "enabled") or std.mem.eql(u8, tv.string, "adaptive")) {
+                        no_think = false;
+                        const req_b = jsonUsize(thv.object, "budget_tokens", 0);
+                        if (req_b > 0) {
+                            params.think_budget = @min(req_b, 2048);
+                        } else if (params.think_budget == 0) {
+                            params.think_budget = 384;
+                        }
+                    }
+                }
             }
         }
     }
+    if (no_think) params.think_budget = 0;
 
     var stop_seqs: []const []const u8 = &.{};
     defer {
@@ -4509,10 +4618,16 @@ fn handleAnthropicMessages(
                 }
                 tcs.deinit(allocator);
             }
+            var think_buf: std.ArrayList(u8) = .empty;
+            defer think_buf.deinit(allocator);
             for (content_val.array.items) |blk| {
                 if (blk != .object) continue;
                 const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-                if (std.mem.eql(u8, btype, "text")) {
+                if (std.mem.eql(u8, btype, "thinking")) {
+                    if (blk.object.get("thinking")) |tx| {
+                        if (tx == .string and tx.string.len > 0) try think_buf.appendSlice(allocator, tx.string);
+                    }
+                } else if (std.mem.eql(u8, btype, "text")) {
                     if (blk.object.get("text")) |tx| {
                         if (tx == .string) try text_buf.appendSlice(allocator, tx.string);
                     }
@@ -4532,9 +4647,17 @@ fn handleAnthropicMessages(
                     });
                 }
             }
+            const final_content = if (think_buf.items.len > 0) blk_c: {
+                const cstr = if (text_buf.items.len > 0)
+                    try std.fmt.allocPrint(allocator, "<think>{s}</think>\n\n{s}", .{ think_buf.items, text_buf.items })
+                else
+                    try std.fmt.allocPrint(allocator, "<think>{s}</think>", .{think_buf.items});
+                text_buf.deinit(allocator);
+                break :blk_c cstr;
+            } else try text_buf.toOwnedSlice(allocator);
             try msgs.append(allocator, .{
                 .role = "assistant",
-                .content = try text_buf.toOwnedSlice(allocator),
+                .content = final_content,
                 .tool_calls = try tcs.toOwnedSlice(allocator),
             });
         } else {
@@ -4627,6 +4750,9 @@ fn handleAnthropicMessages(
         var raw_reply: std.ArrayList(u8) = .empty;
         defer raw_reply.deinit(allocator);
         var streamed_len: usize = 0;
+        var think_streamed: usize = 0;
+        var in_think: bool = !no_think;
+        var think_block_open: bool = false;
         var in_tool_call: bool = false;
         var text_block_open: bool = false;
         var next_block_idx: usize = 0;
@@ -4637,9 +4763,42 @@ fn handleAnthropicMessages(
             has_tools: bool,
             raw_reply: *std.ArrayList(u8),
             streamed_len: *usize,
+            think_streamed: *usize,
+            in_think: *bool,
+            think_block_open: *bool,
             in_tool_call: *bool,
             text_block_open: *bool,
             next_block_idx: *usize,
+
+            fn emitThinking(ctx: @This(), text: []const u8) !void {
+                if (text.len == 0) return;
+                if (!ctx.think_block_open.*) {
+                    try ctx.w.print(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n",
+                        .{ctx.next_block_idx.*},
+                    );
+                    ctx.think_block_open.* = true;
+                }
+                try ctx.w.print(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":",
+                    .{ctx.next_block_idx.*},
+                );
+                try writeJsonString(ctx.w, text);
+                try ctx.w.writeAll("}}\n\n");
+                try ctx.w.flush();
+            }
+
+            fn closeThinkingBlock(ctx: @This()) !void {
+                if (!ctx.think_block_open.*) return;
+                try ctx.w.print(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"airmind\"}}}}\n\n" ++
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n",
+                    .{ ctx.next_block_idx.*, ctx.next_block_idx.* },
+                );
+                try ctx.w.flush();
+                ctx.think_block_open.* = false;
+                ctx.next_block_idx.* += 1;
+            }
 
             fn emitText(ctx: @This(), text: []const u8) !void {
                 if (text.len == 0) return;
@@ -4660,11 +4819,50 @@ fn handleAnthropicMessages(
             }
 
             fn onChunk(ctx: @This(), chunk: []const u8) !void {
-                if (!ctx.has_tools) {
+                if (!ctx.has_tools and !ctx.in_think.*) {
                     try ctx.emitText(chunk);
                     return;
                 }
                 try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                if (ctx.in_think.*) {
+                    const full_t = ctx.raw_reply.items;
+                    if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
+                        if (end_idx > ctx.think_streamed.*) {
+                            try ctx.emitThinking(full_t[ctx.think_streamed.*..end_idx]);
+                            ctx.think_streamed.* = end_idx;
+                        }
+                        try ctx.closeThinkingBlock();
+                        ctx.in_think.* = false;
+                        var after = end_idx + "</think>".len;
+                        while (after < full_t.len and (full_t[after] == '\r' or full_t[after] == '\n')) : (after += 1) {}
+                        ctx.streamed_len.* = after;
+                        if (!ctx.has_tools) {
+                            if (after < full_t.len) {
+                                try ctx.emitText(full_t[after..]);
+                                ctx.streamed_len.* = full_t.len;
+                            }
+                            return;
+                        }
+                    } else {
+                        const hold_t: usize = "</think>".len;
+                        if (full_t.len > ctx.think_streamed.* + hold_t) {
+                            const safe_t = validUtf8PrefixLen(full_t[ctx.think_streamed.* .. full_t.len - hold_t]);
+                            if (safe_t > 0) {
+                                try ctx.emitThinking(full_t[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                ctx.think_streamed.* += safe_t;
+                            }
+                        }
+                        return;
+                    }
+                }
+                if (!ctx.has_tools) {
+                    const rem = ctx.raw_reply.items[ctx.streamed_len.*..];
+                    if (rem.len > 0) {
+                        try ctx.emitText(rem);
+                        ctx.streamed_len.* = ctx.raw_reply.items.len;
+                    }
+                    return;
+                }
                 if (ctx.in_tool_call.*) return;
 
                 const full = ctx.raw_reply.items;
@@ -4695,6 +4893,9 @@ fn handleAnthropicMessages(
             .has_tools = has_tools,
             .raw_reply = &raw_reply,
             .streamed_len = &streamed_len,
+            .think_streamed = &think_streamed,
+            .in_think = &in_think,
+            .think_block_open = &think_block_open,
             .in_tool_call = &in_tool_call,
             .text_block_open = &text_block_open,
             .next_block_idx = &next_block_idx,
@@ -4708,8 +4909,14 @@ fn handleAnthropicMessages(
             "end_turn";
         var n_tool_calls: usize = 0;
 
-        if (has_tools) {
-            var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+        if (in_think) {
+            if (think_streamed < raw_reply.items.len) {
+                try actx.emitThinking(raw_reply.items[think_streamed..]);
+            }
+            try actx.closeThinkingBlock();
+        } else if (has_tools) {
+            const split_a = splitThinkReply(raw_reply.items, !no_think);
+            var parsed_reply = try parseQwen4ToolCalls(allocator, split_a.visible);
             defer parsed_reply.deinit(allocator);
             if (!in_tool_call and streamed_len < raw_reply.items.len) {
                 try actx.emitText(raw_reply.items[streamed_len..]);
@@ -4770,6 +4977,7 @@ fn handleAnthropicMessages(
         };
         const st = try session.generate(io, prompt_ids, params, CapCtx{ .allocator = allocator, .buf = &full_text }, CapCtx.onChunk);
 
+        const split_ns = splitThinkReply(full_text.items, !no_think);
         var stop_reason: []const u8 = if (std.mem.eql(u8, st.finish_reason, "length") or std.mem.eql(u8, st.finish_reason, "repeat_loop"))
             "max_tokens"
         else
@@ -4777,10 +4985,10 @@ fn handleAnthropicMessages(
         var parsed_opt: ?ParsedAssistantReply = null;
         defer if (parsed_opt) |*p| p.deinit(allocator);
         if (has_tools) {
-            parsed_opt = try parseQwen4ToolCalls(allocator, full_text.items);
+            parsed_opt = try parseQwen4ToolCalls(allocator, split_ns.visible);
             if (parsed_opt.?.tool_calls.len > 0) stop_reason = "tool_use";
         }
-        const vis_text = if (parsed_opt) |p| p.visible_text else full_text.items;
+        const vis_text = if (parsed_opt) |p| p.visible_text else split_ns.visible;
 
         var aw: Io.Writer.Allocating = .init(allocator);
         defer aw.deinit();
@@ -4789,7 +4997,14 @@ fn handleAnthropicMessages(
         try writeJsonString(jw, resp_model);
         try jw.writeAll(",\"content\":[");
         var wrote_block = false;
-        if (vis_text.len > 0 or parsed_opt == null or parsed_opt.?.tool_calls.len == 0) {
+        if (split_ns.thinking.len > 0) {
+            try jw.writeAll("{\"type\":\"thinking\",\"thinking\":");
+            try writeJsonString(jw, split_ns.thinking);
+            try jw.writeAll(",\"signature\":\"airmind\"}");
+            wrote_block = true;
+        }
+        if (vis_text.len > 0 or (!wrote_block and (parsed_opt == null or parsed_opt.?.tool_calls.len == 0))) {
+            if (wrote_block) try jw.writeAll(",");
             try jw.writeAll("{\"type\":\"text\",\"text\":");
             try writeJsonString(jw, vis_text);
             try jw.writeAll("}");
@@ -4988,6 +5203,13 @@ test "calcVisualPos tracks explicit newlines, CJK widths, and deferred wrap accu
     try std.testing.expectEqual(@as(usize, 1), p3.row);
     try std.testing.expectEqual(@as(usize, 2), p3.col);
     try std.testing.expect(!p3.deferred_wrap);
+
+    const s1 = splitThinkReply("step 1\n</think>\n\nFinal answer", true);
+    try std.testing.expectEqualStrings("step 1", s1.thinking);
+    try std.testing.expectEqualStrings("Final answer", s1.visible);
+    const s2 = splitThinkReply("Direct answer", false);
+    try std.testing.expectEqualStrings("", s2.thinking);
+    try std.testing.expectEqualStrings("Direct answer", s2.visible);
 }
 
 test "parseToolChoice handles OpenAI and Anthropic tool_choice modes" {

@@ -603,7 +603,7 @@ pub fn main(init: std.process.Init) !void {
             try formatted_buf.appendSlice(gpa, prompt);
             try formatted_buf.appendSlice(gpa, "<|im_end|>\n<|im_start|>assistant\n<think>");
             if (no_think) {
-                try formatted_buf.appendSlice(gpa, "</think>");
+                try formatted_buf.appendSlice(gpa, "</think>\n");
             }
             break :blk formatted_buf.items;
         } else prompt;
@@ -981,10 +981,10 @@ pub fn main(init: std.process.Init) !void {
         var presence_penalty: f32 = 0.0;
         var think_budget: usize = 0;
         var seed: u64 = 0; // 0 = auto fresh entropy seed per turn/restart; pass --seed <N> for reproducibility
-        // Big-RAM Macs (>=36 GiB running full 4-bit IQ4 @ 61-78 tok/s with MTP) default to Qwen4's native balanced
-        // `low` reasoning effort (bounded to 384 think tok) in BOTH interactive REPL and `serve` (Claude Code / OpenAI)!
-        // Smaller Macs (<=32 GiB) keep `off` by default for minimal latency; `--think` / `--no-think` overrides anytime.
-        var effort: airmind.server.ReasoningEffort = if (host_prof.mem_gib >= 36) .low else .off;
+        // Consistent smart+fast default across ALL Macs (16G/24G/48G+) in BOTH interactive REPL and HTTP `serve`:
+        // Qwen4 native balanced `low` reasoning effort (256-tok budget on <=18 GiB, 384-tok on >=24 GiB) + `blk.40` MTP!
+        // Override anytime via `/think`, `--think`, `--no-think`, or HTTP `thinking: {type: "disabled"}`.
+        var effort: airmind.server.ReasoningEffort = .low;
         var effort_explicit = false;
         var prefer_iq2: bool = (host_prof.mem_gib <= 18);
         var use_spec = host_prof.default_use_spec;
@@ -1145,7 +1145,7 @@ pub fn main(init: std.process.Init) !void {
         if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
         if (!temp_explicit) temp = if (is_iq2_model) 0.45 else 0.60;
         if (effort == .low and think_budget == 0) {
-            think_budget = 384;
+            think_budget = if (host_prof.mem_gib <= 18) 256 else 384;
         }
         if (deep_mode) {
             effort = .high;
@@ -1306,7 +1306,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\  -c <ctx>          Context window (auto: 24K on 16 GiB, 32K on 24-32 GiB, 128K on >=36 GiB; Q8_0 KV)
         \\  -n <tokens>       Max tokens per turn (auto: 8192 on <=32 GiB, 16384 on >=36 GiB in repl/serve)
         \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS (default >=24 GiB)
-        \\  --low-think       Balanced Qwen4 low-effort thinking (default on >=36 GiB REPL; 384-tok budget)
+        \\  --low-think       Balanced Qwen4 low-effort thinking (default on all Macs: 256-tok 16G / 384-tok >=24G)
         \\  --think/--no-think Toggle full Qwen4 <think> reasoning on/off
         \\  --deep            Enable 512-token bounded high-effort <think> reasoning mode
         \\  --agent/--no-agent Toggle built-in agent tools in repl (default: on in repl/agent)

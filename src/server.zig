@@ -246,7 +246,7 @@ pub fn formatChatPromptWithEffort(
                 try buf.appendSlice(allocator, "<think>");
                 try buf.appendSlice(allocator, msg.content);
             } else {
-                try buf.appendSlice(allocator, "<think></think>");
+                try buf.appendSlice(allocator, "<think></think>\n");
                 try buf.appendSlice(allocator, msg.content);
             }
             for (msg.tool_calls) |tc| {
@@ -288,7 +288,7 @@ pub fn formatChatPromptWithEffort(
     }
     try buf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
     if (effort == .off) {
-        try buf.appendSlice(allocator, "</think>");
+        try buf.appendSlice(allocator, "</think>\n");
     }
     return buf.toOwnedSlice(allocator);
 }
@@ -1403,6 +1403,9 @@ pub const Session = struct {
                             hit_stop = true;
                             stats.finish_reason = "stop";
                             break;
+                        }
+                        if (in_think_budget and acc_tok == think_close_id.?) {
+                            in_think_budget = false;
                         }
                         tok_bytes.clearRetainingCapacity();
                         try self.tok.decodeToken(acc_tok, &tok_bytes, self.allocator);
@@ -2561,7 +2564,7 @@ pub fn runRepl(
         const pre_prompt = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
         defer allocator.free(pre_prompt);
         // Strip the trailing `<|im_start|>assistant\n<think>...` suffix so it stops cleanly right after system `<|im_end|>\n`!
-        const suffix = if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+        const suffix = if (effort == .off) "<|im_start|>assistant\n<think></think>\n" else "<|im_start|>assistant\n<think>";
         const static_prefix = if (std.mem.endsWith(u8, pre_prompt, suffix))
             pre_prompt[0 .. pre_prompt.len - suffix.len]
         else
@@ -2792,7 +2795,7 @@ pub fn runRepl(
             if (agent_mode) {
                 const pre_p = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
                 defer allocator.free(pre_p);
-                const sfx = if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>";
+                const sfx = if (effort == .off) "<|im_start|>assistant\n<think></think>\n" else "<|im_start|>assistant\n<think>";
                 const spref = if (std.mem.endsWith(u8, pre_p, sfx)) pre_p[0 .. pre_p.len - sfx.len] else pre_p;
                 const pids = try session.tok.encode(allocator, spref);
                 defer allocator.free(pids);
@@ -3049,7 +3052,7 @@ pub fn runRepl(
                 }
                 try dbuf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
                 if (effort == .off) {
-                    try dbuf.appendSlice(allocator, "</think>");
+                    try dbuf.appendSlice(allocator, "</think>\n");
                 }
                 const delta_ids = try session.tok.encode(allocator, dbuf.items);
                 defer allocator.free(delta_ids);
@@ -3529,7 +3532,7 @@ pub fn runRepl(
                         // Mid-prefill interrupt after >=1 chunk: close partial user turn cleanly so prior cache stays valid!
                         synced_hist_len = history.items.len;
                         need_close_assistant = true;
-                        interrupt_close_prefix = "\n[interrupted by user]<|im_end|>\n<|im_start|>assistant\n<think></think>Interrupted.";
+                        interrupt_close_prefix = "\n[interrupted by user]<|im_end|>\n<|im_start|>assistant\n<think></think>\nInterrupted.";
                     }
                 }
                 try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
@@ -5330,7 +5333,7 @@ test "formatChatPrompt renders Qwen4 ChatML with and without thinking" {
     const p1 = try formatChatPrompt(std.testing.allocator, &msgs, true);
     defer std.testing.allocator.free(p1);
     try std.testing.expectEqualStrings(
-        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n1+1=?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n1+1=?<|im_end|>\n<|im_start|>assistant\n<think></think>\n",
         p1,
     );
     const p2 = try formatChatPrompt(std.testing.allocator, &msgs, false);

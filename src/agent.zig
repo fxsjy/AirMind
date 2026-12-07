@@ -105,7 +105,7 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
     try buf.appendSlice(allocator, cwd);
     try buf.appendSlice(allocator,
         "\nRules:\n" ++
-            "- Reply directly, concisely, and in the user's language (no meta-commentary about instructions).\n" ++
+            "- Reply directly, concisely, and in the user's language.\n" ++
             "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
             "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading.\n" ++
             "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",

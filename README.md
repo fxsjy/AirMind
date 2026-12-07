@@ -6,7 +6,7 @@
   <img src="assets/demo.gif" alt="AirMind Local Coding Agent Demo on Apple M4 16 GiB" width="880" />
 </p>
 
-AirMind compiles to a single native binary with **zero external runtime dependencies** (no Python runtime required for inference, no llama.cpp, no PyTorch, no HTTP hop between the agent and the model). Just run `./zig-out/bin/airmind` to launch a resident in-process coding & web agent powered by custom Metal shaders.
+AirMind compiles to a single native binary with **zero external runtime dependencies** (no Python runtime required for inference, no llama.cpp, no PyTorch, no HTTP hop between the agent and the model). Install in 1 second via Homebrew (`brew install fxsjy/tap/airmind`) and run `airmind` to launch a resident in-process coding & web agent powered by custom Metal shaders.
 
 ---
 
@@ -16,7 +16,7 @@ AirMind compiles to a single native binary with **zero external runtime dependen
   - Custom `simdgroup_matrix` hardware GEMM prefill, 0-barrier warp QSA attention, 128-TG in-register GDN recurrence, and adaptive expert-grouped MoE.
   - Full 13-format GGML quantization support (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`), bit-exact against `libggml`.
 - **Built-In In-Process Coding & Web Agent (Default Mode)**
-  - Bare `./zig-out/bin/airmind` launches directly into an interactive coding agent with **zero HTTP overhead** between the agent loop and the GPU engine.
+  - Bare `airmind` launches directly into an interactive coding agent with **zero HTTP overhead** between the agent loop and the GPU engine.
   - **10 built-in tools**:
     - Auto-run read-only: `list_files`, `read_outline` (fast multi-language codebase map), `read_file`, `grep_files`, `web_search` (no API key), `web_fetch`, `plot_chart` (Unicode sparkline + bar chart).
     - Interactive approval (`[y]es / [n]o / [a]lways` or `--yolo`): `write_file`, `edit_file`, `run_shell`.
@@ -29,7 +29,7 @@ AirMind compiles to a single native binary with **zero external runtime dependen
   - **L1+L2 disk-persisted KV+GDN prefix cache** (`/tmp/airmind_prefix_*.zqs`): restores 1,100+ (Agent) to 11,000+ (Claude Code) static + repo tokens in **~15–60 ms** on repeat launches (~1s cold boot to ready).
   - **Lossless Speculative Decoding (`blk.40` MTP & Zero-RAM N-gram)**: exact distribution-preserving Leviathan verification compatible with `temperature`, `min_p`, and `repeat_penalty` — default-on `blk.40` MTP (`k=2`) on ≥36 GiB Macs (`61–78 tok/s` on 4-bit `UD-IQ4_XS`) and 0-MiB N-gram speculation on 16 GiB resident `UD-IQ2_XXS`.
 - **Fits 16 GiB to 48+ GiB Apple Silicon Without Swap**
-  - **IQ2 Resident Mode (default on ≤18 GiB Macs)**: 10.6 GiB `UD-IQ2_XXS` fully resident in unified memory (`230–324 tok/s` prefill, `28–36 tok/s` decode).
+  - **IQ2 Resident Mode (default on ≤18 GiB Macs)**: 10.6 GiB `UD-IQ2_XXS` fully resident in unified memory (`350–365 tok/s` prefill, `33–43 tok/s` decode).
   - **4-Bit Mode (`--iq4`, default on ≥24 GiB Macs)**: 100% resident zero-copy on ≥24 GiB Macs, or explicit 2-slab GPU Hot-Expert LRU Cache + 8-thread `F_NOCACHE` NVMe streaming on 16 GiB RAM (`15–18 tok/s` decode, zero desktop lag).
 - **OpenAI & Anthropic (`/v1/messages`) HTTP Server (`airmind serve`)**
   - Drop-in local backend for **Claude Code** and OpenAI SDKs: SSE streaming, native Anthropic `thinking` blocks & OpenAI `reasoning_content`, `tools` / `tool_choice` (`auto` / `none` / named tool), and multi-conversation KV+GDN state snapshotting.
@@ -38,8 +38,8 @@ AirMind compiles to a single native binary with **zero external runtime dependen
 
 ## Requirements
 
-- **macOS on Apple Silicon** (M1/M2/M3/M4, 16 GiB+ Unified Memory recommended; pure-Zig CPU fallback included)
-- **Zig `0.17.1`** (`brew install zig`)
+- **macOS 14+ on Apple Silicon** (M1/M2/M3/M4, 16 GiB+ Unified Memory recommended)
+- **Zig `0.17.1`** — *optional*, only required if building from source (`brew install fxsjy/tap/airmind` ships a prebuilt binary)
 
 ---
 
@@ -91,24 +91,40 @@ zig build test                   # Run full unit test suite (Debug safety checks
 ## Usage & Presets
 
 ```zsh
-# Default: Built-in Local Coding Agent (auto-detects Apple Silicon RAM/cores & local models)
-./zig-out/bin/airmind
+# Default: Built-in Local Coding Agent (auto-detects Apple Silicon RAM/cores & models)
+airmind
 
 # Common presets
-./zig-out/bin/airmind --think            # Full unbounded <think> reasoning (default on >=36 GiB: bounded 384-tok low think)
-./zig-out/bin/airmind --no-think         # Disable <think> reasoning for instant replies
-./zig-out/bin/airmind --spec             # Force blk.40 MTP speculative decoding (default on >=36 GiB)
-./zig-out/bin/airmind --iq4              # Force true 4-bit UD-IQ4_XS (resident on >=24 GiB, NVMe LRU on 16 GiB)
-./zig-out/bin/airmind --iq2              # Force 2-bit full-resident UD-IQ2_XXS
-./zig-out/bin/airmind --yolo             # Auto-approve write_file / edit_file / run_shell
-./zig-out/bin/airmind --no-agent         # Plain interactive chat REPL without tools
+airmind --low-think      # Balanced Qwen4 low-effort thinking (default on >=36 GiB REPL; 384-tok budget)
+airmind --think          # Full unbounded <think> reasoning
+airmind --no-think       # Disable <think> reasoning for instant replies
+airmind --spec           # Force blk.40 MTP speculative decoding (default on >=36 GiB)
+airmind --iq4            # Force true 4-bit UD-IQ4_XS (resident on >=24 GiB, NVMe LRU on 16 GiB)
+airmind --iq2            # Force 2-bit full-resident UD-IQ2_XXS
+airmind --yolo           # Auto-approve write_file / edit_file / run_shell
+airmind --no-agent       # Plain interactive chat REPL without tools
 
-# OpenAI & Anthropic (/v1/messages) HTTP Server for Claude Code / OpenAI clients
-./zig-out/bin/airmind serve --port 8080
+# OpenAI & Anthropic (/v1/messages) HTTP Server
+airmind serve --port 8080
 
-# Single-turn CLI chat / raw completion
-./zig-out/bin/airmind chat -p "Explain Fermat's Little Theorem briefly"
-./zig-out/bin/airmind --help
+# Single-turn CLI chat / version / help
+airmind chat -p "Explain Fermat's Little Theorem briefly"
+airmind --version
+airmind --help
+```
+
+### Use with Claude Code (Zero Proxy)
+
+```zsh
+# Terminal 1: start AirMind server (native Anthropic /v1/messages + disk prefix cache)
+airmind serve --port 8080
+
+# Terminal 2: point Claude Code directly to AirMind
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_AUTH_TOKEN=airmind \
+ANTHROPIC_API_KEY="" \
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+claude --model qwen4-35b-a3b
 ```
 
 ### Interactive Slash Commands & Shortcuts
@@ -121,7 +137,7 @@ zig build test                   # Run full unit test suite (Debug safety checks
 | `Ctrl-C` | Interrupt current generation without losing KV+GDN conversation cache |
 | `/agent` | Toggle built-in agent tools ON / OFF |
 | `/yolo` | Toggle auto-approval for `write_file`, `edit_file`, `run_shell` |
-| `/think` | Toggle Qwen4 `<think>` reasoning mode |
+| `/think` | Cycle Qwen4 `<think>` reasoning effort (`off` / `low` / `high`) |
 | `/compact` | Compact older tool outputs / conversation history |
 | `/clear` | Clear conversation & instantly restore disk-cached system prompt |
 | `/stats` | Show context usage and last-turn speed |
@@ -144,7 +160,7 @@ zig build test                   # Run full unit test suite (Debug safety checks
 
 | Mode | Memory Strategy | Prefill | Decode | Notes |
 | --- | --- | ---: | ---: | --- |
-| `UD-IQ2_XXS` (default 16 GiB) | 10.6 GiB RAM resident | 230–324 tok/s | 28–36 tok/s | Q8_0 KV + GPU QSA Indexer + FlashAttention-2; ~40% free tokens via 0-MiB N-gram spec |
+| `UD-IQ2_XXS` (default 16 GiB) | 10.6 GiB RAM resident | 350–365 tok/s | 33–43 tok/s | Q8_0 KV + GPU QSA Indexer + FlashAttention-2; 33–36 tok/s default, up to 43 tok/s `--spec` |
 | `UD-IQ4_XS --iq4` (16 GiB) | 1.96 GiB dense + GPU LRU cache | 74–120 tok/s | 15–18 tok/s | Soft-threshold 4-bit streaming, zero swap on 16 GiB |
 | Repeat agent startup | Disk KV+GDN+QSA snapshot | **15–55 ms** restore | — | Cold boot to interactive `Agent> ` in ~1s |
 

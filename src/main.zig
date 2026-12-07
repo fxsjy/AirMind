@@ -767,17 +767,18 @@ pub fn main(init: std.process.Init) !void {
                 var n_draft: usize = 0;
                 var used_ngram = false;
                 if (use_spec and max_d > 0 and (greedy or (mtp_k > 0 and eng.mtp != null))) {
-                    // Trick #3: Hybrid N-gram (0.001ms, free up to 3 tok on code/boilerplate) + Native blk.40 MTP!
-                    const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
+                    // Hybrid strong N-gram (min 3-gram when MTP is active so noisy 2-grams don't preempt blk.40!) + Confidence-gated Adaptive blk.40 MTP (k=1..3)!
+                    const min_ng: usize = if (mtp_k > 0 and eng.mtp != null) 3 else 2;
+                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng);
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (mtp_k > 0 and eng.mtp != null) {
-                        const k_use: usize = @min(max_d, mtp_k);
-                        const dt_d = eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
-                        gpu_draft_s += dt_d;
-                        gpu_dec_s += dt_d;
-                        n_draft = k_use;
+                        const adaptive_max: usize = @min(max_d, if (mtp_k == 2) 3 else mtp_k);
+                        const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, mtp_k >= 2);
+                        gpu_draft_s += mr.gpu_seconds;
+                        gpu_dec_s += mr.gpu_seconds;
+                        n_draft = mr.n_draft;
                     } else if (greedy and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;

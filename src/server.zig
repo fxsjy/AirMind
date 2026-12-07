@@ -1318,27 +1318,31 @@ pub const Session = struct {
                 const is_iq2_resident = (eng.exp_cache == null) and (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024);
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 if (can_zero_ram_ngram) {
-                    const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
+                    const min_ng: usize = if (use_mtp and params.use_spec) 3 else 2;
+                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng);
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (use_mtp and params.use_spec) {
-                        const k_use: usize = @min(max_d, params.mtp_k);
-                        gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
-                        n_draft = k_use;
+                        const adaptive_max: usize = @min(max_d, if (params.mtp_k == 2) 3 else params.mtp_k);
+                        const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
+                        gpu_dec_s += mr.gpu_seconds;
+                        n_draft = mr.n_draft;
                     } else if (greedy and params.use_spec and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;
                     }
                 } else if (params.use_spec and max_d > 0 and (greedy or use_mtp)) {
-                    const n_ng = if (max_stop_len == 0) eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]) else 0;
+                    const min_ng: usize = if (use_mtp) 3 else 2;
+                    const n_ng = if (max_stop_len == 0) eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng) else 0;
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (use_mtp) {
-                        const k_use: usize = @min(max_d, params.mtp_k);
-                        gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
-                        n_draft = k_use;
+                        const adaptive_max: usize = @min(max_d, if (params.mtp_k == 2) 3 else params.mtp_k);
+                        const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
+                        gpu_dec_s += mr.gpu_seconds;
+                        n_draft = mr.n_draft;
                     } else if (greedy and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;

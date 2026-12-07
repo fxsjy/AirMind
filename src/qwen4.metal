@@ -733,7 +733,7 @@ kernel void k_matvec_1row(
     uint sgitg                 [[simdgroup_index_in_threadgroup]],
     uint lane                  [[thread_index_in_simdgroup]]
 ) {
-    uint r0 = (tgid * 2 + sgitg) * ((FC_TYPE0 == 0) ? 4 : 2);
+    uint r0 = (tgid * 2 + sgitg) * ((FC_TYPE0 == 0 || FC_TYPE0 == 1) ? 4 : 2);
     if (r0 >= p.rows) return;
     uint rb = p.row_bytes;
     device const uchar *row0 = W + uint64_t(r0) * rb;
@@ -757,6 +757,32 @@ kernel void k_matvec_1row(
             a1 += dot(w1[i], xv);
             a2 += dot(w2[i], xv);
             a3 += dot(w3[i], xv);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            y[r0] = a0;
+            if (r0 + 1 < p.rows) y[r0 + 1] = a1;
+            if (r0 + 2 < p.rows) y[r0 + 2] = a2;
+            if (r0 + 3 < p.rows) y[r0 + 3] = a3;
+        }
+        return;
+    } else if (FC_TYPE0 == 1) {
+        // 4-row-per-SG coalesced F16 fast path (half bandwidth vs F32 for load-time F16-repacked MoE Routers!)
+        device const uchar *row2 = (r0 + 2 < p.rows) ? (row1 + rb) : row0;
+        device const uchar *row3 = (r0 + 3 < p.rows) ? (row2 + rb) : row0;
+        device const half4 *w0 = (device const half4 *)row0;
+        device const half4 *w1 = (device const half4 *)row1;
+        device const half4 *w2 = (device const half4 *)row2;
+        device const half4 *w3 = (device const half4 *)row3;
+        device const float4 *x4 = (device const float4 *)x;
+        uint n4 = p.cols >> 2;
+        float a2 = 0.0f, a3 = 0.0f;
+        for (uint i = lane; i < n4; i += 32) {
+            float4 xv = x4[i];
+            a0 += dot(float4(w0[i]), xv);
+            a1 += dot(float4(w1[i]), xv);
+            a2 += dot(float4(w2[i]), xv);
+            a3 += dot(float4(w3[i]), xv);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
         if (lane == 0) {
@@ -2614,6 +2640,16 @@ kernel void k_matmul_generic_batch(
         uint n4 = p.cols >> 2;
         for (uint i = lane; i < n4; i += 32) {
             float4 wv = w4[i];
+            #pragma unroll
+            for (uint m = 0; m < M_MAX; ++m) {
+                if (m < M) acc[m] += dot(wv, ((device const float4 *)(X + m * p.cols))[i]);
+            }
+        }
+    } else if (FC_TYPE0 == 1) {
+        device const half4 *w4 = (device const half4 *)row;
+        uint n4 = p.cols >> 2;
+        for (uint i = lane; i < n4; i += 32) {
+            float4 wv = float4(w4[i]);
             #pragma unroll
             for (uint m = 0; m < M_MAX; ++m) {
                 if (m < M) acc[m] += dot(wv, ((device const float4 *)(X + m * p.cols))[i]);

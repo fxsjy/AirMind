@@ -104,8 +104,8 @@ zig build test                   # Run full unit test suite (Debug safety checks
 
 | Mode | Memory Strategy | Prefill | Decode | Notes |
 | --- | --- | ---: | ---: | --- |
-| `UD-IQ4_XS` (default ≥24 GiB, 1K–16K ctx) | 18.6 GiB RAM resident | 650–717 tok/s | 52–59 tok/s | FP16 SGM GEMM + packed FP16 MoE (`BM=64`) + coalesced K-quant/Q8_0/IQ4_XS decode + PLE prefetch |
-| `UD-IQ4_XS` (46.5K long-context NIAH) | 18.6 GiB RAM resident | 646–652 tok/s | 46–52 tok/s | Native GPU QSA Lightning Indexer (`top_k=2048`), exact needle recall |
+| `UD-IQ4_XS` (default ≥36 GiB, MTP on, 1K–16K ctx) | 19.2 GiB RAM resident (+`blk.40` MTP) | 650–790 tok/s | 61–78 tok/s | Native `blk.40` MTP (`k=2`, lossless Leviathan verify; 55–61 tok/s `--no-spec`) |
+| `UD-IQ4_XS` (46.5K long-context NIAH) | 19.2 GiB RAM resident | 646–652 tok/s | 46–55 tok/s | Native GPU QSA Lightning Indexer (`top_k=2048`), exact needle recall |
 | `UD-IQ2_XXS --iq2` (48 GiB) | 10.6 GiB RAM resident | 718–734 tok/s | 62–65 tok/s | 100% resident zero-copy; 4K–24K flat prefill |
 | Claude Code / Agent repeat startup | L1+L2 disk KV+GDN+QSA snapshot | **18–60 ms** restore | — | Restores ~1,500 (Agent) to ~11,100 (Claude Code) static+repo tokens from disk instantly |
 
@@ -132,7 +132,8 @@ src/
 ├── sampler.zig        # 8-wide SIMD sampler (min_p, top_p, repeat_penalty, Leviathan spec verify)
 ├── qwen4.zig          # Qwen4-35B-A3B architecture (GDN, QSA, Engram PLE, HC, MoE) CPU reference
 ├── metal.zig          # Apple Metal GPU engine, FlashAttention-2, FlashDecoding, state snapshots
-├── qwen4.metal        # Custom Metal compute shaders (simdgroup_matrix, Q8_0 KV, fused GDN/QSA/MoE)
+├── vision.zig         # Native Qwen4 27-layer FP16 ViT vision encoder + macOS clipboard/drag image support
+├── qwen4.metal        # Custom Metal compute shaders (simdgroup_matrix, Q8_0 KV, fused GDN/QSA/MoE, ViT)
 ├── metal_bridge.h/.m  # Minimal Objective-C ARC Metal C-ABI bridge
 ├── expert_cache.zig   # O(1) 2-slab GPU Hot-Expert LRU Cache + 8-thread F_NOCACHE NVMe streamer
 ├── agent.zig          # Built-in 10-tool local coding, outline, web search/fetch & chart agent

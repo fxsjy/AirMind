@@ -148,10 +148,15 @@ fn getIntArg(obj: std.json.ObjectMap, key: []const u8, default_val: i64) i64 {
 
 /// Produce a short one-line human-readable preview for approval prompts.
 pub fn formatToolPreview(allocator: Allocator, name: []const u8, args_json: []const u8) ![]u8 {
-    if (std.json.parseFromSlice(std.json.Value, allocator, args_json, .{})) |parsed| {
+    if (std.json.parseFromSlice(std.json.Value, allocator, args_json, .{ .duplicate_field_behavior = .use_last })) |parsed| {
         defer parsed.deinit();
         if (parsed.value == .object) {
             const obj = parsed.value.object;
+            if (std.mem.eql(u8, name, "plot_chart")) {
+                const title = getStrArg(obj, "title") orelse "Trend Chart";
+                const n_pts: usize = if (obj.get("values")) |vv| (if (vv == .array) vv.array.items.len else 0) else 0;
+                return std.fmt.allocPrint(allocator, "plot_chart: \"{s}\" ({d} pts)", .{ title, n_pts });
+            }
             if (std.mem.eql(u8, name, "run_shell")) {
                 const cmd = getStrArg(obj, "command") orelse "";
                 return std.fmt.allocPrint(allocator, "run_shell: {s}", .{cmd});
@@ -175,11 +180,11 @@ pub fn formatToolPreview(allocator: Allocator, name: []const u8, args_json: []co
 
 /// Execute one built-in agent tool call.
 pub fn executeTool(allocator: Allocator, io: Io, name: []const u8, args_json: []const u8) !ToolExecResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{}) catch |err| {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{ .duplicate_field_behavior = .use_last }) catch |err| {
         return .{
             .output = try std.fmt.allocPrint(allocator, "Error: invalid JSON arguments ({s}): {s}", .{ @errorName(err), args_json }),
             .ok = false,
-            .summary = try allocator.dupe(u8, "invalid JSON arguments"),
+            .summary = try std.fmt.allocPrint(allocator, "invalid JSON arguments ({s})", .{@errorName(err)}),
         };
     };
     defer parsed.deinit();
@@ -1094,6 +1099,41 @@ fn parseJsonNumber(v: std.json.Value) ?f64 {
     };
 }
 
+/// Strip trailing commas before `]` or `}` inside a JSON snippet (common LLM slip on long arrays).
+fn stripTrailingCommas(allocator: Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var in_str = false;
+    var esc = false;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const ch = raw[i];
+        if (in_str) {
+            try out.append(allocator, ch);
+            if (esc) {
+                esc = false;
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+            try out.append(allocator, ch);
+            continue;
+        }
+        if (ch == ',') {
+            var j = i + 1;
+            while (j < raw.len and (raw[j] == ' ' or raw[j] == '\t' or raw[j] == '\r' or raw[j] == '\n')) : (j += 1) {}
+            if (j < raw.len and (raw[j] == ']' or raw[j] == '}')) continue;
+        }
+        try out.append(allocator, ch);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
     const title = getStrArg(obj, "title") orelse "Trend Chart";
     const unit = getStrArg(obj, "unit") orelse "";
@@ -1103,10 +1143,46 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
     const values_v = obj.get("values") orelse {
         return .{ .output = try allocator.dupe(u8, "Error: missing 'values' array"), .ok = false, .summary = try allocator.dupe(u8, "missing values") };
     };
-    if (labels_v != .array or values_v != .array) {
+    // Tolerate stringified JSON arrays (e.g. if LLM slipped a trailing comma and XML parser wrapped it as a string)
+    var parsed_labels: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed_labels) |*p| p.deinit();
+    var parsed_values: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed_values) |*p| p.deinit();
+
+    const eff_labels: std.json.Value = blk_l: {
+        if (labels_v == .array) break :blk_l labels_v;
+        if (labels_v == .string) {
+            const clean = try stripTrailingCommas(allocator, std.mem.trim(u8, labels_v.string, " \t\r\n"));
+            defer allocator.free(clean);
+            if (std.json.parseFromSlice(std.json.Value, allocator, clean, .{})) |pl| {
+                if (pl.value == .array) {
+                    parsed_labels = pl;
+                    break :blk_l parsed_labels.?.value;
+                }
+                pl.deinit();
+            } else |_| {}
+        }
+        break :blk_l labels_v;
+    };
+    const eff_values: std.json.Value = blk_v: {
+        if (values_v == .array) break :blk_v values_v;
+        if (values_v == .string) {
+            const clean = try stripTrailingCommas(allocator, std.mem.trim(u8, values_v.string, " \t\r\n"));
+            defer allocator.free(clean);
+            if (std.json.parseFromSlice(std.json.Value, allocator, clean, .{})) |pv| {
+                if (pv.value == .array) {
+                    parsed_values = pv;
+                    break :blk_v parsed_values.?.value;
+                }
+                pv.deinit();
+            } else |_| {}
+        }
+        break :blk_v values_v;
+    };
+    if (eff_labels != .array or eff_values != .array) {
         return .{ .output = try allocator.dupe(u8, "Error: 'labels' and 'values' must be JSON arrays"), .ok = false, .summary = try allocator.dupe(u8, "invalid arrays") };
     }
-    const n = @min(labels_v.array.items.len, values_v.array.items.len);
+    const n = @min(eff_labels.array.items.len, eff_values.array.items.len);
     if (n == 0) {
         return .{ .output = try allocator.dupe(u8, "Error: empty data series"), .ok = false, .summary = try allocator.dupe(u8, "empty series") };
     }
@@ -1124,7 +1200,7 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
     var max_lbl: usize = 0;
 
     for (0..n) |i| {
-        const v = parseJsonNumber(values_v.array.items[i]) orelse 0.0;
+        const v = parseJsonNumber(eff_values.array.items[i]) orelse 0.0;
         vals[i] = v;
         if (v < min_v) min_v = v;
         if (v > max_v) max_v = v;
@@ -1132,7 +1208,7 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
 
         // Auto-convert Unix sec (10-digit) or ms (13-digit) timestamps to exact UTC MM-DD!
         var dbuf: [16]u8 = undefined;
-        const lv = labels_v.array.items[i];
+        const lv = eff_labels.array.items[i];
         var lbl_str: []u8 = undefined;
         if (lv == .integer and lv.integer >= 1_000_000_000) {
             const sec = if (lv.integer >= 1_000_000_000_000) @divFloor(lv.integer, 1000) else lv.integer;
@@ -1310,5 +1386,11 @@ test "agent tools: list_files, write_file, read_file, edit_file, grep_files, run
     try std.testing.expect(pres.display != null);
     try std.testing.expect(std.mem.indexOf(u8, pres.display.?, "11-23 |") != null);
     try std.testing.expect(std.mem.indexOf(u8, pres.display.?, "Sparkline:") != null);
+
+    // Lenient plot_chart: tolerates duplicate keys and stringified arrays with trailing commas!
+    var pres2 = try executeTool(allocator, io, "plot_chart", "{\"title\":\"BTC\",\"title\":\"BTC2\",\"labels\":\"[\\\"1795392000000\\\", \\\"D2\\\",]\",\"values\":\"[100, 120,]\",\"unit\":\"USD\"}");
+    defer pres2.deinit(allocator);
+    try std.testing.expect(pres2.ok);
+    try std.testing.expect(pres2.display != null);
     try std.testing.expect(std.mem.indexOf(u8, pres.output, "+10.00%") != null);
 }

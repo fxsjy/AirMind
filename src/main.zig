@@ -66,9 +66,11 @@ const HostProfile = struct {
             .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else 131072,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib <= 18) 4096 else 8192,
-            // Off by default: on 4-bit UD-IQ4_XS, ungrouped forwardBatch(M=3) takes 3.6x single-token decode (18 vs 37.5 tok/s).
-            // Users can still opt in with `--spec` on IQ2 when desired.
-            .default_use_spec = false,
+            // Auto-enable native blk.40 MTP speculative decoding on >=36 GiB Macs (48G/64G/128G):
+            // With half4 X_T + deduplicated small-M MoE, M=3 verify takes only ~1.36x M=1 (25.5ms vs 18.7ms),
+            // giving +15%..+36% lossless decode speedup (61-77 tok/s) under both greedy and temp=0.6 sampling!
+            // Kept off by default on <=32 GiB Macs to save ~550 MiB blk.40 weight + MTP KV memory.
+            .default_use_spec = (mem_gib >= 36),
         };
         prof.chip_len = readSysctlStr("machdep.cpu.brand_string", &prof.chip_buf);
         prof.os_len = readSysctlStr("kern.osproductversion", &prof.os_buf);
@@ -372,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
 
         if (builtin.os.tag == .macos and use_gpu) {
-            const enable_mtp = (use_spec and mtp_k > 0 and temp <= 0.0);
+            const enable_mtp = (use_spec and mtp_k > 0);
             var eng = try airmind.metal.MetalEngine.init(gpa, &gguf_model, cfg, max_ctx, enable_mtp, prompt_ids.len, cache_mb);
             defer eng.deinit();
             if (turbo_mode and eng.exp_cache != null) {
@@ -525,7 +527,7 @@ pub fn main(init: std.process.Init) !void {
                 const max_d: usize = @min(@as(usize, airmind.metal.MAX_BATCH - 1), max_tokens - gen_count);
                 var n_draft: usize = 0;
                 var used_ngram = false;
-                if (greedy and use_spec and max_d > 0) {
+                if (use_spec and max_d > 0 and (greedy or (mtp_k > 0 and eng.mtp != null))) {
                     // Trick #3: Hybrid N-gram (0.001ms, free up to 3 tok on code/boilerplate) + Native blk.40 MTP!
                     const n_ng = eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]);
                     if (n_ng >= 2) {
@@ -537,7 +539,7 @@ pub fn main(init: std.process.Init) !void {
                         gpu_draft_s += dt_d;
                         gpu_dec_s += dt_d;
                         n_draft = k_use;
-                    } else if (n_ng > 0) {
+                    } else if (greedy and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;
                     }
@@ -554,8 +556,30 @@ pub fn main(init: std.process.Init) !void {
                     gpu_dec_s += br.gpu_seconds;
 
                     var n_match: usize = 0;
-                    while (n_match < n_draft) : (n_match += 1) {
-                        if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) break;
+                    var next_after_batch: u32 = 0;
+                    if (greedy) {
+                        while (n_match < n_draft) : (n_match += 1) {
+                            if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) break;
+                        }
+                        next_after_batch = br.argmax_ids[n_match];
+                    } else {
+                        // Exact distribution-preserving Leviathan verification on GPU batch logits[0..M]!
+                        const all_logits: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
+                        const nv = cfg.n_vocab;
+                        var rejected = false;
+                        while (n_match < n_draft) : (n_match += 1) {
+                            const row_logits = all_logits[n_match * nv .. (n_match + 1) * nv];
+                            const vr = try samp.verifyDraftWithHistory(gpa, row_logits, &.{}, draft_buf[1 + n_match]);
+                            if (!vr.accepted) {
+                                next_after_batch = vr.token;
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if (!rejected) {
+                            const bonus_logits = all_logits[n_draft * nv .. (n_draft + 1) * nv];
+                            next_after_batch = try samp.sample(gpa, bonus_logits);
+                        }
                     }
                     spec_accepted += n_match;
 
@@ -596,7 +620,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (hit_eos) break;
 
-                    cur_tok = br.argmax_ids[n_match];
+                    cur_tok = next_after_batch;
                 } else {
                     const step = try eng.forwardToken(cur_tok, true, greedy);
                     gpu_dec_s += step.gpu_seconds;

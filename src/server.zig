@@ -93,23 +93,58 @@ pub fn validUtf8PrefixLen(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Write a JSON-escaped string (including surrounding quotes) to `w`.
+/// Write a JSON-escaped string (including surrounding quotes) to `w`, sanitizing any invalid UTF-8 bytes
+/// so downstream strict JSON parsers (e.g. `executeTool`) can never fail on stray model bytes.
 pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |ch| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const ch = s[i];
         switch (ch) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
+            '"' => {
+                try w.writeAll("\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try w.writeAll("\\\\");
+                i += 1;
+            },
+            '\n' => {
+                try w.writeAll("\\n");
+                i += 1;
+            },
+            '\r' => {
+                try w.writeAll("\\r");
+                i += 1;
+            },
+            '\t' => {
+                try w.writeAll("\\t");
+                i += 1;
+            },
+            0x08 => {
+                try w.writeAll("\\b");
+                i += 1;
+            },
+            0x0c => {
+                try w.writeAll("\\f");
+                i += 1;
+            },
             else => {
                 if (ch < 0x20) {
                     try w.print("\\u{x:0>4}", .{ch});
-                } else {
+                    i += 1;
+                } else if (ch < 0x80) {
                     try w.writeByte(ch);
+                    i += 1;
+                } else {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+                    if (seq_len >= 2 and i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                        try w.writeAll(s[i .. i + seq_len]);
+                        i += seq_len;
+                    } else {
+                        try w.writeByte('?');
+                        i += 1;
+                    }
                 }
             },
         }
@@ -1140,7 +1175,8 @@ pub const Session = struct {
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
 
-            const use_mtp = greedy and params.use_spec and params.mtp_k > 0 and eng.mtp != null;
+            // Native blk.40 MTP works for BOTH greedy (temp=0) AND sampling (temp>0 via exact Leviathan verification)!
+            const use_mtp = params.use_spec and params.mtp_k > 0 and eng.mtp != null;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
             const max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
@@ -1286,7 +1322,7 @@ pub const Session = struct {
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
-                    } else if (greedy and use_mtp and params.use_spec) {
+                    } else if (use_mtp and params.use_spec) {
                         const k_use: usize = @min(max_d, params.mtp_k);
                         gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
                         n_draft = k_use;
@@ -1294,7 +1330,7 @@ pub const Session = struct {
                         n_draft = n_ng;
                         used_ngram = true;
                     }
-                } else if (greedy and params.use_spec and max_d > 0) {
+                } else if (params.use_spec and max_d > 0 and (greedy or use_mtp)) {
                     const n_ng = if (max_stop_len == 0) eng.draftNgram(cur_tok, draft_buf[1 .. 1 + max_d]) else 0;
                     if (n_ng >= 2) {
                         n_draft = n_ng;
@@ -1303,7 +1339,7 @@ pub const Session = struct {
                         const k_use: usize = @min(max_d, params.mtp_k);
                         gpu_dec_s += eng.draftMtp(cur_tok, draft_buf[1 .. 1 + k_use]);
                         n_draft = k_use;
-                    } else if (n_ng > 0) {
+                    } else if (greedy and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;
                     }

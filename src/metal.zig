@@ -290,7 +290,14 @@ const PipeKind = struct {
     const moe_gemm_sgm_cached: u8 = 29;
     const moe_gate_up_cached_m4: u8 = 30;
     const moe_down_cached_m4: u8 = 31;
+    // Deduplicated small-M (M <= 4) MoE for fast speculative verification
+    const moe_gate_up_dedup_m4: u8 = 32;
+    const moe_down_dedup_m4: u8 = 33;
 };
+
+const MoeDedupM4Params = extern struct { M: u32, k_used: u32 };
+const MoeGateUpDedupM4Params = extern struct { n_embd: u32, n_ff: u32, row_bytes_g: u32, row_bytes_u: u32, exp_bytes_g: u32, exp_bytes_u: u32, M: u32 };
+const MoeDownDedupM4Params = extern struct { n_ff: u32, n_embd: u32, row_bytes_d: u32, exp_bytes_d: u32, row_bytes_sh: u32, M: u32 };
 
 const MtpPrepParams = extern struct { n_embd: u32, hc_dim: u32, eps: f32 };
 
@@ -496,6 +503,7 @@ pub const MetalEngine = struct {
     p_argmax_b_s1: *c.MtlPipe,
     p_argmax_b_s2: *c.MtlPipe,
     p_moe_group_experts: *c.MtlPipe,
+    p_moe_dedup_m4: *c.MtlPipe,
     p_moe_gather_x_f16: *c.MtlPipe,
     p_moe_reduce_hc_grp: *c.MtlPipe,
     p_silu_mul_b: *c.MtlPipe,
@@ -958,8 +966,8 @@ pub const MetalEngine = struct {
 
             .buf_ple_key = try allocZeroed(ctx, 4),    // aliased to buf_moe_slot_down during PLE!
             .buf_ple_val = try allocZeroed(ctx, prefill_cap * cfg.n_embd * 4),
-            .buf_ple_gated = try allocZeroed(ctx, 4),  // aliased to buf_gdn_qkvz during PLE!
-            .buf_ple_normed = try allocZeroed(ctx, 4), // aliased to buf_qsa_qfull during PLE!
+            .buf_ple_gated = try allocZeroed(ctx, MAX_BATCH * hc_dim * 4),  // 256 KiB: preserved across layers for exact rollbackBatch()!
+            .buf_ple_normed = try allocZeroed(ctx, MAX_BATCH * hc_dim * 4), // 256 KiB: preserved across layers for exact rollbackBatch()!
             .buf_ple_conv_hist = .{
                 try allocZeroed(ctx, ple_hist_len * hc_dim * 4),
                 try allocZeroed(ctx, ple_hist_len * hc_dim * 4),
@@ -1061,6 +1069,7 @@ pub const MetalEngine = struct {
             .p_argmax_b_s1 = try makePipe(ctx, "k_argmax_batch_s1"),
             .p_argmax_b_s2 = try makePipe(ctx, "k_argmax_batch_s2"),
             .p_moe_group_experts = try makePipe(ctx, "k_moe_group_experts"),
+            .p_moe_dedup_m4 = try makePipe(ctx, "k_moe_dedup_m4"),
             .p_moe_gather_x_f16 = try makePipe(ctx, "k_moe_gather_x_f16"),
             .p_moe_reduce_hc_grp = try makePipe(ctx, "k_moe_reduce_hc_grouped"),
             .p_silu_mul_b = try makePipe(ctx, "k_silu_mul_batch"),
@@ -1143,6 +1152,8 @@ pub const MetalEngine = struct {
             lg.p_moe_gate_up_b = self.getSpecPipe(PipeKind.moe_gate_up_b, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
             lg.p_moe_shexp_gate_up_b = self.getSpecPipe(PipeKind.moe_shexp_gate_up_b, @intFromEnum(lg.moe_gate_shexp.ggml_type), @intFromEnum(lg.moe_up_shexp.ggml_type));
             lg.p_moe_down_b = self.getSpecPipe(PipeKind.moe_down_b, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
+            _ = self.getSpecPipe(PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
+            _ = self.getSpecPipe(PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
             if (self.exp_cache != null) {
                 lg.p_moe_gate_up_cached = self.getSpecPipe(PipeKind.moe_gate_up_cached, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
                 lg.p_moe_down_cached = self.getSpecPipe(PipeKind.moe_down_cached, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
@@ -1258,6 +1269,8 @@ pub const MetalEngine = struct {
             PipeKind.moe_gemm_sgm_cached => "k_moe_gemm_sgm_cached",
             PipeKind.moe_gate_up_cached_m4 => "k_moe_gate_up_cached_m4",
             PipeKind.moe_down_cached_m4 => "k_moe_down_cached_m4",
+            PipeKind.moe_gate_up_dedup_m4 => "k_moe_gate_up_dedup_m4",
+            PipeKind.moe_down_dedup_m4 => "k_moe_down_combine_dedup_m4",
             else => unreachable,
         };
         const pipe = c.mtl_pipe_create_spec(self.ctx, name, fc0, fc1) orelse @panic("Metal specialized pipeline failed");
@@ -1649,6 +1662,7 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_mtp_prep_eh_b);
         c.mtl_pipe_free(self.p_transpose_m4);
         c.mtl_pipe_free(self.p_moe_group_experts);
+        c.mtl_pipe_free(self.p_moe_dedup_m4);
         c.mtl_pipe_free(self.p_moe_gather_x_f16);
         c.mtl_pipe_free(self.p_moe_reduce_hc_grp);
         c.mtl_pipe_free(self.p_silu_mul_b);
@@ -3525,10 +3539,22 @@ pub const MetalEngine = struct {
             const ple_dst_all: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_ple_emb)));
             const ple_dim = cfg.ple_n_heads * cfg.ple_head_dim;
 
+            for (0..M) |m| self.tok_history[base_pos + m] = tokens[m];
+            // Fire async kernel page prefetch for all M * 16 PLE rows up-front to hide NVMe random-read latency!
+            if (self.ple_tok_embd) |ple_tbl| {
+                for (0..M) |m| {
+                    var rows: [32]u64 = @splat(0);
+                    qwen4.computePleRows(cfg, self.tok_history, base_pos + m, rows[0..cfg.ple_n_heads]);
+                    for (0..cfg.ple_n_heads) |h| {
+                        const rb = ple_tbl.rowBytes(@intCast(rows[h]));
+                        const page_addr = @intFromPtr(rb.ptr) & ~@as(usize, 16383);
+                        const page_end = (@intFromPtr(rb.ptr) + rb.len + 16383) & ~@as(usize, 16383);
+                        _ = madvise(@ptrFromInt(page_addr), page_end - page_addr, MADV_WILLNEED_MACOS);
+                    }
+                }
+            }
             for (0..M) |m| {
                 const tok_id = tokens[m];
-                self.tok_history[base_pos + m] = tok_id;
-
                 const dst_m = res_ptr + m * hc_dim;
                 quant.dequantizeRow(self.tok_embd_cpu.ggml_type, self.tok_embd_cpu.rowBytes(tok_id), dst_m[0..n_embd]);
                 for (1..hc_mult) |s| {
@@ -3564,8 +3590,8 @@ pub const MetalEngine = struct {
         for (self.layers, 0..) |*lg, il| {
             if (lg.has_ple) {
                 const b_pk = self.buf_moe_slot_down;
-                const b_pg = self.buf_gdn_qkvz;
-                const b_pn = self.buf_qsa_qfull;
+                const b_pg = self.buf_ple_gated;
+                const b_pn = self.buf_ple_normed;
                 self.encodeMatMulBatch(enc, lg.ple_key, self.buf_ple_emb, 0, b_pk, 0, M_u);
                 self.encodeMatMulBatch(enc, lg.ple_value, self.buf_ple_emb, 0, self.buf_ple_val, 0, M_u);
 
@@ -3710,6 +3736,61 @@ pub const MetalEngine = struct {
 
                 if (self.exp_cache != null) {
                     self.encodeStreamedGroupedMoe(&enc, &gpu_s, il, M_u);
+                } else if (M_u <= 4 and @intFromEnum(lg.moe_gate_exps.ggml_type) == 23 and @intFromEnum(lg.moe_up_exps.ggml_type) == 23) {
+                    // Ultra-fast Deduplicated Small-M MoE (0 extra RAM, reuses buf_moe_exp_cnt/off/packed & buf_x_trans):
+                    // Pre-transposes cur[M][2048] -> cur_T[2048] float4 (2us), then reads each UNIQUE expert ONCE!
+                    {
+                        const tp = TransParams{ .cols = n_embd_u, .M = M_u };
+                        const tbufs_tr = [_]*c.MtlBuf{ self.buf_cur, self.buf_x_trans };
+                        const toffs_tr = [_]u64{ 0, 0 };
+                        c.mtl_enc_run(enc, self.p_transpose_m4, &tbufs_tr, &toffs_tr, 2, &tp, @sizeOf(TransParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+
+                        const dp = MoeDedupM4Params{ .M = M_u, .k_used = @intCast(cfg.n_expert_used) };
+                        const dbufs = [_]*c.MtlBuf{ self.buf_moe_top_idx, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed };
+                        const doffs = [_]u64{ 0, 0, 0, 0 };
+                        c.mtl_enc_run(enc, self.p_moe_dedup_m4, &dbufs, &doffs, 4, &dp, @sizeOf(MoeDedupM4Params), 1, 1, 1, 32, 1, 1);
+                    }
+                    {
+                        const pipe_gu = self.getSpecPipe(PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
+                        const gup = MoeGateUpDedupM4Params{
+                            .n_embd = n_embd_u,
+                            .n_ff = @intCast(cfg.n_ff_exp),
+                            .row_bytes_g = lg.moe_gate_exps.row_bytes,
+                            .row_bytes_u = lg.moe_up_exps.row_bytes,
+                            .exp_bytes_g = lg.moe_gate_exps.exp_bytes,
+                            .exp_bytes_u = lg.moe_up_exps.exp_bytes,
+                            .M = M_u,
+                        };
+                        const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_x_trans, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
+                        const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0 };
+                        c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 7, &gup, @sizeOf(MoeGateUpDedupM4Params), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
+                    }
+                    {
+                        const sbp = BatchShExpParams{
+                            .n_embd = n_embd_u,
+                            .n_ff = @intCast(cfg.n_ff_shexp),
+                            .row_bytes_g = lg.moe_gate_shexp.row_bytes,
+                            .row_bytes_u = lg.moe_up_shexp.row_bytes,
+                            .M = M_u,
+                        };
+                        const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
+                        const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
+                        c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
+                    }
+                    {
+                        const pipe_dn = self.getSpecPipe(PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
+                        const dnp = MoeDownDedupM4Params{
+                            .n_ff = @intCast(cfg.n_ff_exp),
+                            .n_embd = n_embd_u,
+                            .row_bytes_d = lg.moe_down_exps.row_bytes,
+                            .exp_bytes_d = lg.moe_down_exps.exp_bytes,
+                            .row_bytes_sh = lg.moe_down_shexp.row_bytes,
+                            .M = M_u,
+                        };
+                        const dbufs = [_]*c.MtlBuf{ lg.moe_down_exps.buf, lg.moe_down_shexp.buf, self.buf_moe_act, self.buf_moe_sh_act, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_top_w, self.buf_moe_sh_gate, self.buf_hc_inject, self.buf_res_hc, self.buf_tables };
+                        const doffs = [_]u64{ lg.moe_down_exps.offset, lg.moe_down_shexp.offset, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                        c.mtl_enc_run(enc, pipe_dn, &dbufs, &doffs, 12, &dnp, @sizeOf(MoeDownDedupM4Params), (n_embd_u + 7) / 8, 1, 1, 64, 1, 1);
+                    }
                 } else {
                     const mgup = MoeGateUpParams{
                         .n_embd = n_embd_u,
@@ -4193,7 +4274,7 @@ pub const MetalEngine = struct {
             const pipe = self.getSpecPipe(PipeKind.matmul_kquant_m4, gt, 0);
             const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, y_buf, self.buf_tables };
             const offs = [_]u64{ w.offset, 0, y_off, 0 };
-            c.mtl_enc_run(enc, pipe, &bufs, &offs, 4, &p, @sizeOf(BatchMatParams), (w.rows + 1) / 2, 1, 1, 64, 1, 1);
+            c.mtl_enc_run(enc, pipe, &bufs, &offs, 4, &p, @sizeOf(BatchMatParams), (w.rows + 3) / 4, 1, 1, 64, 1, 1);
             return;
         }
         const kind: u8 = if (is_kq) PipeKind.matmul_kquant_b else PipeKind.matmul_generic_b;
@@ -4216,7 +4297,7 @@ pub const MetalEngine = struct {
             .ggml_type = gt,
             .M = M,
         };
-        if (gt == 14 and M <= 4) {
+        if ((gt == 14 or gt == 8) and M <= 4) {
             const tp = TransParams{ .cols = w.cols, .M = M };
             const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
             const toffs = [_]u64{ x_off, 0 };
@@ -4225,7 +4306,7 @@ pub const MetalEngine = struct {
             const pipe = self.getSpecPipe(PipeKind.matmul_hc_combine_m4, gt, 0);
             const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, self.buf_res_hc, self.buf_hc_inject, self.buf_tables };
             const offs = [_]u64{ w.offset, 0, 0, 0, 0 };
-            c.mtl_enc_run(enc, pipe, &bufs, &offs, 5, &p, @sizeOf(BatchMatParams), (w.rows + 1) / 2, 1, 1, 64, 1, 1);
+            c.mtl_enc_run(enc, pipe, &bufs, &offs, 5, &p, @sizeOf(BatchMatParams), (w.rows + 3) / 4, 1, 1, 64, 1, 1);
             return;
         }
         const pipe = self.getSpecPipe(PipeKind.matmul_hc_combine_b, gt, M);

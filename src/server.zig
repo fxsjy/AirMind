@@ -3366,7 +3366,10 @@ pub fn runRepl(
                 break;
             }
 
-            var parsed_reply = try parseQwen4ToolCalls(allocator, raw_reply.items);
+            // Only parse tool calls AFTER `</think>` so any example `<tool_call>` mentioned inside
+            // thinking scratchpad (especially if closed mid-thought by `think_budget`) is never executed!
+            const split_repl = splitThinkReply(raw_reply.items, effort != .off);
+            var parsed_reply = try parseQwen4ToolCalls(allocator, split_repl.visible);
             defer parsed_reply.deinit(allocator);
 
             if (parsed_reply.tool_calls.len == 0) {

@@ -1061,7 +1061,11 @@ fn toolWebFetch(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
             "s = raw.strip()\n" ++
             "if s.startswith('{') or s.startswith('['):\n" ++
             "    try:\n" ++
-            "        print(json.dumps(json.loads(s), ensure_ascii=False, indent=2)[:6000])\n" ++
+            "        js = json.dumps(json.loads(s), ensure_ascii=False, separators=(',', ':'))\n" ++
+            "        if len(js) > 12000:\n" ++
+            "            print(js[:12000] + f'\\n[truncated: {len(js)} bytes total]')\n" ++
+            "        else:\n" ++
+            "            print(js)\n" ++
             "        sys.exit(0)\n" ++
             "    except Exception:\n" ++
             "        pass\n" ++
@@ -1069,13 +1073,16 @@ fn toolWebFetch(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
             "txt = html.unescape(re.sub(r'<[^>]+>', ' ', txt))\n" ++
             "txt = re.sub(r'[ \\t]+', ' ', txt)\n" ++
             "txt = re.sub(r'\\n\\s*\\n+', '\\n', txt).strip()\n" ++
-            "print(txt[:6000])\n" ++
+            "if len(txt) > 8000:\n" ++
+            "    print(txt[:8000] + f'\\n[truncated: {len(txt)} bytes total]')\n" ++
+            "else:\n" ++
+            "    print(txt)\n" ++
             "\" ",
     );
     try appendShellSingleQuoted(allocator, &cmd_buf, url);
     try cmd_buf.appendSlice(allocator, " 2>&1\x00");
 
-    const res = try runCapturedPipe(allocator, @ptrCast(cmd_buf.items.ptr), 6144, 2048);
+    const res = try runCapturedPipe(allocator, @ptrCast(cmd_buf.items.ptr), 12288, 2048);
     const out_len = res.output.len;
     return .{
         .output = res.output,

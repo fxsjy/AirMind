@@ -2507,6 +2507,7 @@ pub fn runRepl(
 
     var synced_hist_len: usize = 0;
     var need_close_assistant: bool = false;
+    var interrupt_close_prefix: []const u8 = "";
 
     // Pre-fill static system prompt + tools into GPU KV/GDN cache right at startup so the first "hello" replies instantly!
     if (agent_mode) {
@@ -2681,6 +2682,7 @@ pub fn runRepl(
             session.reset();
             synced_hist_len = 0;
             need_close_assistant = false;
+            interrupt_close_prefix = "";
             freeChatHistory(allocator, &history);
             try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
             if (agent_mode) {
@@ -2752,6 +2754,7 @@ pub fn runRepl(
             session.reset();
             synced_hist_len = 0;
             need_close_assistant = false;
+            interrupt_close_prefix = "";
             try out.print("[compacted history: freed ~{d} bytes, {d} messages kept]\n", .{ b1, history.items.len });
             try out.flush();
             continue;
@@ -2915,10 +2918,14 @@ pub fn runRepl(
             const can_incremental = (synced_hist_len > 0) and
                 (synced_hist_len <= history.items.len) and
                 (session.fed_tokens.items.len > 0);
+            const pre_fed_len = session.fed_tokens.items.len;
             if (can_incremental) {
                 var dbuf: std.ArrayList(u8) = .empty;
                 defer dbuf.deinit(allocator);
                 if (need_close_assistant) {
+                    if (interrupt_close_prefix.len > 0) {
+                        try dbuf.appendSlice(allocator, interrupt_close_prefix);
+                    }
                     try dbuf.appendSlice(allocator, "<|im_end|>\n");
                 }
                 for (history.items[synced_hist_len..]) |msg| {
@@ -2954,6 +2961,7 @@ pub fn runRepl(
             if (prompt_ids.len >= high_water) {
                 synced_hist_len = 0;
                 need_close_assistant = false;
+                interrupt_close_prefix = "";
                 const before_toks = prompt_ids.len;
                 // Stage 1: shrink old verbose tool outputs + large already-written `write_file` args
                 _ = try compactHistoryStage(allocator, &history, false);
@@ -3298,21 +3306,47 @@ pub fn runRepl(
                 if (!in_tool_call and streamed_len < raw_reply.items.len) {
                     try out.writeAll(raw_reply.items[streamed_len..]);
                 }
-                const partial_vis = if (in_tool_call)
-                    std.mem.trim(u8, raw_reply.items[0..@min(tc_start_pos, raw_reply.items.len)], " \t\r\n")
-                else
-                    std.mem.trim(u8, raw_reply.items, " \t\r\n");
-                const saved_reply = if (partial_vis.len > 0)
-                    try std.fmt.allocPrint(allocator, "{s}\n[interrupted by user]", .{partial_vis})
-                else
-                    try allocator.dupe(u8, "[interrupted by user]");
-                try history.append(allocator, .{ .role = "assistant", .content = saved_reply });
-                synced_hist_len = 0;
-                need_close_assistant = false;
+                const prefill_finished = (session.fed_tokens.items.len >= prompt_ids.len);
+                if (!prefill_finished and session.fed_tokens.items.len == pre_fed_len) {
+                    // Interrupted before a single new token entered the GPU: drop unsubmitted user msg & keep 100% cache intact!
+                    if (step_idx == 0 and history.items.len > 1) {
+                        freeChatMessage(allocator, history.pop().?);
+                    }
+                } else {
+                    const partial_vis = if (in_tool_call)
+                        std.mem.trim(u8, raw_reply.items[0..@min(tc_start_pos, raw_reply.items.len)], " \t\r\n")
+                    else
+                        std.mem.trim(u8, raw_reply.items, " \t\r\n");
+                    const saved_reply = if (partial_vis.len > 0)
+                        try std.fmt.allocPrint(allocator, "{s}\n[interrupted by user]", .{partial_vis})
+                    else
+                        try allocator.dupe(u8, "[interrupted by user]");
+                    try history.append(allocator, .{ .role = "assistant", .content = saved_reply });
+
+                    // Preserve 100% of GPU KV+GDN cache across Ctrl-C!
+                    // Next turn appends a clean closing suffix onto `session.fed_tokens` instead of wiping & re-prefilling history!
+                    if (prefill_finished) {
+                        synced_hist_len = history.items.len;
+                        need_close_assistant = true;
+                        interrupt_close_prefix = if (in_think)
+                            "</think>\n[interrupted by user]"
+                        else if (in_tool_call)
+                            "</function>\n</tool_call>\n[interrupted by user]"
+                        else
+                            "\n[interrupted by user]";
+                    } else {
+                        // Mid-prefill interrupt after >=1 chunk: close partial user turn cleanly so prior cache stays valid!
+                        synced_hist_len = history.items.len;
+                        need_close_assistant = true;
+                        interrupt_close_prefix = "\n[interrupted by user]<|im_end|>\n<|im_start|>assistant\n<think></think>Interrupted.";
+                    }
+                }
                 try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
                 try out.flush();
                 break;
             }
+            // Normal non-interrupted completion clears any prior interrupt closing prefix
+            interrupt_close_prefix = "";
 
             if (!agent_mode) {
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });

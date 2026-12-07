@@ -658,7 +658,9 @@ pub const MetalEngine = struct {
                 total_gpu_bytes += (pe - ps);
             }
 
-            std.debug.print("[airmind-metal] Device: {s} | mapped {d} non-overlapping regions = {d:.1} MiB (working_set={d} MiB)\n", .{
+            const clr: []const u8 = if (std.c.isatty(2) != 0) "\r\x1b[K" else "";
+            std.debug.print("{s}[airmind-metal] Device: {s} | mapped {d} non-overlapping regions = {d:.1} MiB (working_set={d} MiB)\n", .{
+                clr,
                 dev_name,
                 n_regions,
                 @as(f64, @floatFromInt(total_gpu_bytes)) / (1024.0 * 1024.0),
@@ -907,9 +909,11 @@ pub const MetalEngine = struct {
             const cache_gib = @as(f64, @floatFromInt(@as(u64, num_slots) * layout.stride)) / (1024.0 * 1024.0 * 1024.0);
             const dense_gib = @as(f64, @floatFromInt(dense_cursor)) / (1024.0 * 1024.0 * 1024.0);
             const cov_pct = 100.0 * @as(f64, @floatFromInt(num_slots)) / @as(f64, @floatFromInt(total_experts));
+            const clr_s: []const u8 = if (std.c.isatty(2) != 0) "\r\x1b[K" else "";
             std.debug.print(
-                "[airmind-metal] Device: {s} | STREAMING GPU EXPERT CACHE (trunk={d:.1} MiB > limit={d:.1} MiB, ws={d} MiB, ram={d} MiB): dense={d:.2} GiB pinned | LRU cache={d:.2} GiB ({d}/{d} experts = {d:.1}%, {d} slab(s), {d} KiB/exp) | F_NOCACHE 8-thread NVMe\n",
+                "{s}[airmind-metal] Device: {s} | STREAMING GPU EXPERT CACHE (trunk={d:.1} MiB > limit={d:.1} MiB, ws={d} MiB, ram={d} MiB): dense={d:.2} GiB pinned | LRU cache={d:.2} GiB ({d}/{d} experts = {d:.1}%, {d} slab(s), {d} KiB/exp) | F_NOCACHE 8-thread NVMe\n",
                 .{
+                    clr_s,
                     dev_name,
                     @as(f64, @floatFromInt(total_trunk_bytes)) / (1024.0 * 1024.0),
                     @as(f64, @floatFromInt(safe_resident_limit)) / (1024.0 * 1024.0),

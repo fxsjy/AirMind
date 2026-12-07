@@ -6,6 +6,53 @@ const airmind = @import("airmind");
 const AIRMIND_VERSION = "0.1.1";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
+extern "c" fn usleep(usec: u32) c_int;
+
+/// Live 12-fps terminal spinner + phase progress bar shown on stderr during cold boot
+/// (GGUF parsing -> Metal shader compile & mmap -> GPU warmup/paging). Automatically no-op on non-TTY.
+const BootSpinner = struct {
+    phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    io: Io,
+    t0: Io.Timestamp,
+    thread: ?std.Thread = null,
+
+    fn start(self: *BootSpinner) void {
+        if (builtin.os.tag == .windows or std.c.isatty(2) == 0) return;
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch null;
+    }
+
+    fn setPhase(self: *BootSpinner, p: u8) void {
+        self.phase.store(p, .release);
+    }
+
+    fn stop(self: *BootSpinner) void {
+        self.done.store(true, .release);
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+            std.debug.print("\r\x1b[K", .{});
+        }
+    }
+
+    fn run(self: *BootSpinner) void {
+        const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+        const labels = [_][]const u8{
+            "[1/3] [████░░░░░░░░] Loading GGUF metadata & tokenizer",
+            "[2/3] [████████░░░░] Compiling Metal GPU kernels & mapping weights",
+            "[3/3] [███████████░] Warming up Metal GPU & paging weights into RAM",
+        };
+        var tick: usize = 0;
+        while (!self.done.load(.acquire)) : (tick += 1) {
+            const p = @min(@as(usize, self.phase.load(.acquire)), labels.len - 1);
+            const elapsed_s = @as(f64, @floatFromInt(self.t0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds)) / 1e9;
+            std.debug.print("\r\x1b[2m{s} {s} ({d:.1}s)...\x1b[0m\x1b[K", .{
+                frames[tick % frames.len], labels[p], elapsed_s,
+            });
+            _ = usleep(80_000);
+        }
+    }
+};
 
 fn getEnvSlice(name: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
@@ -1182,8 +1229,7 @@ pub fn main(init: std.process.Init) !void {
         );
         std.debug.print(
             "{s}│{s} {s}Engine :{s} {s} | ctx={d} | think={s} | temp={d:.2} | min_p={d:.2}\n" ++
-                "{s}╰──────────────────────────────────────────────────────────────────{s}\n" ++
-                "{s}[airmind] Loading GGUF weights & Metal GPU kernels...{s}\n",
+                "{s}╰──────────────────────────────────────────────────────────────────{s}\n",
             .{
                 th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
                 if (use_gpu) "Metal GPU" else "CPU",
@@ -1192,9 +1238,13 @@ pub fn main(init: std.process.Init) !void {
                 temp,
                 min_p,
                 th_err.cyan_b, th_err.reset,
-                th_err.dim, th_err.reset,
             },
         );
+
+        var boot_spin = BootSpinner{ .io = io, .t0 = t_boot0 };
+        boot_spin.start();
+        errdefer boot_spin.stop();
+
         var gguf_model = airmind.gguf.GgufModel.init(gpa);
         defer gguf_model.deinit(io);
         for (model_paths.items) |mp| try gguf_model.addFile(io, mp);
@@ -1204,22 +1254,26 @@ pub fn main(init: std.process.Init) !void {
         defer tok.deinit();
 
         const enable_mtp = (use_spec and mtp_k > 0);
-        std.debug.print(
-            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, shards={d}\n",
-            .{
-                host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
-                if (enable_mtp) "on" else "off", effort.label(),
-                model_paths.items.len,
-            },
-        );
+        boot_spin.setPhase(1);
         var session = try airmind.server.Session.init(gpa, &gguf_model, &tok, cfg, max_ctx, use_gpu, n_threads, enable_mtp, cache_mb, turbo_mode);
         defer session.deinit();
 
         if (do_warmup) {
+            boot_spin.setPhase(2);
             try session.warmup();
         }
+        boot_spin.stop();
         const boot_ms = @as(f64, @floatFromInt(t_boot0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-        std.debug.print("[airmind] Resident engine ready in {d:.1}ms (warmed={any}, ctx={d}, mtp={any})\n", .{ boot_ms, do_warmup, max_ctx, enable_mtp });
+        std.debug.print(
+            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, shards={d}\n" ++
+                "[airmind] Resident engine ready in {d:.1}ms (warmed={any}, ctx={d}, mtp={any})\n",
+            .{
+                host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
+                if (enable_mtp) "on" else "off", effort.label(),
+                model_paths.items.len,
+                boot_ms, do_warmup, max_ctx, enable_mtp,
+            },
+        );
 
         const params = airmind.server.GenParams{
             .max_tokens = max_tokens,

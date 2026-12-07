@@ -33,6 +33,9 @@ pub fn build(b: *std.Build) void {
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
+        mod.linkFramework("AppKit", .{});
+        mod.linkFramework("ImageIO", .{});
+        mod.linkFramework("CoreGraphics", .{});
         mod.link_libc = true;
     }
 
@@ -51,6 +54,9 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         exe.root_module.linkFramework("Metal", .{});
         exe.root_module.linkFramework("Foundation", .{});
+        exe.root_module.linkFramework("AppKit", .{});
+        exe.root_module.linkFramework("ImageIO", .{});
+        exe.root_module.linkFramework("CoreGraphics", .{});
         exe.root_module.link_libc = true;
     }
 
@@ -86,6 +92,9 @@ pub fn build(b: *std.Build) void {
         });
         test_mod.linkFramework("Metal", .{});
         test_mod.linkFramework("Foundation", .{});
+        test_mod.linkFramework("AppKit", .{});
+        test_mod.linkFramework("ImageIO", .{});
+        test_mod.linkFramework("CoreGraphics", .{});
         test_mod.link_libc = true;
     }
 
@@ -105,6 +114,9 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         exe_test_root.linkFramework("Metal", .{});
         exe_test_root.linkFramework("Foundation", .{});
+        exe_test_root.linkFramework("AppKit", .{});
+        exe_test_root.linkFramework("ImageIO", .{});
+        exe_test_root.linkFramework("CoreGraphics", .{});
         exe_test_root.link_libc = true;
     }
     const exe_tests = b.addTest(.{

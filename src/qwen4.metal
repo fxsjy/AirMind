@@ -7494,4 +7494,386 @@ kernel void k_moe_top8_batch_turbo(
     }
 }
 
+// ============================================================================
+// QWEN4 / QWEN3-VL VISION ENCODER (27-layer FP16 ViT + 2D RoPE + 2x2 Merger)
+// ============================================================================
+
+struct VitPatchParams {
+    uint img_w;
+    uint img_h;
+    uint grid_w;    // img_w / 16
+    uint grid_h;    // img_h / 16
+    uint d_model;   // 1152
+    uint pos_side;  // 48 (48x48 = 2304 position embeddings)
+};
+
+// Patch embedding + bilinear interpolated 48x48 position embedding in 2x2 spatial-merge order!
+// Grid: (d_model / 64, N_patches, 1), TG: (64, 1, 1)
+kernel void k_vit_patch_pos_embed(
+    device const uchar *rgb      [[buffer(0)]], // [H][W][3] RGB8
+    device const half *w0        [[buffer(1)]], // [1152][3][16][16] (GGUF dims=[16,16,3,1152])
+    device const half *w1        [[buffer(2)]], // [1152][3][16][16] (temporal frame 1)
+    device const float *bias     [[buffer(3)]], // [1152]
+    device const float *pos_emb  [[buffer(4)]], // [2304][1152]
+    device float *out            [[buffer(5)]], // [N_patches][1152]
+    constant VitPatchParams &p   [[buffer(6)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]
+) {
+    uint d = tgid.x * 64 + tid;
+    uint patch_idx = tgid.y;
+    if (d >= p.d_model) return;
+
+    // Map linear patch_idx -> (py, px) in 2x2 spatial-merge block order
+    uint mb_w = p.grid_w >> 1;
+    uint blk = patch_idx >> 2;
+    uint sub = patch_idx & 3u;
+    uint by = blk / mb_w;
+    uint bx = blk - by * mb_w;
+    uint py = (by << 1) + (sub >> 1);
+    uint px = (bx << 1) + (sub & 1u);
+
+    uint base_y = py * 16;
+    uint base_x = px * 16;
+    device const half *w0_d = w0 + uint64_t(d) * 768ull;
+    device const half *w1_d = w1 + uint64_t(d) * 768ull;
+
+    float acc = bias[d];
+    for (uint dy = 0; dy < 16; ++dy) {
+        uint row_off = (base_y + dy) * p.img_w + base_x;
+        for (uint dx = 0; dx < 16; ++dx) {
+            uint p_off = (row_off + dx) * 3;
+            float r = float(rgb[p_off + 0]) * (1.0f / 127.5f) - 1.0f;
+            float g = float(rgb[p_off + 1]) * (1.0f / 127.5f) - 1.0f;
+            float b = float(rgb[p_off + 2]) * (1.0f / 127.5f) - 1.0f;
+            uint o0 = (0 * 16 + dy) * 16 + dx;
+            uint o1 = (1 * 16 + dy) * 16 + dx;
+            uint o2 = (2 * 16 + dy) * 16 + dx;
+            acc += r * (float(w0_d[o0]) + float(w1_d[o0]))
+                 + g * (float(w0_d[o1]) + float(w1_d[o1]))
+                 + b * (float(w0_d[o2]) + float(w1_d[o2]));
+        }
+    }
+
+    // Bilinear interpolation on 48x48 absolute position embedding grid
+    float ps_m1 = float(p.pos_side - 1);
+    float fy = (p.grid_h > 1) ? (float(py) * ps_m1 / float(p.grid_h - 1)) : 0.0f;
+    float fx = (p.grid_w > 1) ? (float(px) * ps_m1 / float(p.grid_w - 1)) : 0.0f;
+    uint y0 = min(uint(floor(fy)), p.pos_side - 1);
+    uint y1 = min(y0 + 1, p.pos_side - 1);
+    uint x0 = min(uint(floor(fx)), p.pos_side - 1);
+    uint x1 = min(x0 + 1, p.pos_side - 1);
+    float wy = fy - float(y0);
+    float wx = fx - float(x0);
+
+    float p00 = pos_emb[(y0 * p.pos_side + x0) * p.d_model + d];
+    float p01 = pos_emb[(y0 * p.pos_side + x1) * p.d_model + d];
+    float p10 = pos_emb[(y1 * p.pos_side + x0) * p.d_model + d];
+    float p11 = pos_emb[(y1 * p.pos_side + x1) * p.d_model + d];
+    float pos = (1.0f - wy) * ((1.0f - wx) * p00 + wx * p01)
+              + wy          * ((1.0f - wx) * p10 + wx * p11);
+
+    out[uint64_t(patch_idx) * p.d_model + d] = acc + pos;
+}
+
+struct VitLnParams {
+    uint N;
+    uint D;
+    float eps;
+};
+
+// Standard FP32 LayerNorm -> emits FP16 ready for hardware simdgroup_matrix GEMM!
+// Grid: (N, 1, 1), TG: (256, 1, 1)
+kernel void k_vit_layernorm_f16(
+    device const float *x     [[buffer(0)]],
+    device const float *w     [[buffer(1)]],
+    device const float *b     [[buffer(2)]],
+    device half *out_f16      [[buffer(3)]],
+    constant VitLnParams &p   [[buffer(4)]],
+    uint tgid                 [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]],
+    uint sgitg                [[simdgroup_index_in_threadgroup]]
+) {
+    device const float *xr = x + uint64_t(tgid) * p.D;
+    device half *yr = out_f16 + uint64_t(tgid) * p.D;
+    threadgroup float sm_sum[8];
+    threadgroup float sm_sq[8];
+
+    float s = 0.0f;
+    float sq = 0.0f;
+    for (uint d = tid; d < p.D; d += 256) {
+        float v = xr[d];
+        s += v;
+        sq += v * v;
+    }
+    s = simd_sum(s);
+    sq = simd_sum(sq);
+    if (lane == 0) {
+        sm_sum[sgitg] = s;
+        sm_sq[sgitg] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        float ts = (lane < 8) ? sm_sum[lane] : 0.0f;
+        float tq = (lane < 8) ? sm_sq[lane] : 0.0f;
+        ts = simd_sum(ts);
+        tq = simd_sum(tq);
+        if (lane == 0) {
+            float mean = ts / float(p.D);
+            float var = max(tq / float(p.D) - mean * mean, 0.0f);
+            sm_sum[0] = mean;
+            sm_sq[0] = rsqrt(var + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = sm_sum[0];
+    float inv_std = sm_sq[0];
+    for (uint d = tid; d < p.D; d += 256) {
+        yr[d] = half((xr[d] - mean) * inv_std * w[d] + b[d]);
+    }
+}
+
+struct VitGemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint mode; // 0: out_f32 = Y+b; 1: out_f16 = GELU_tanh(Y+b); 2: out_f32 += Y+b (residual)
+};
+
+// General FP16 simdgroup_matrix GEMM for ViT (supports any K%16==0, N%8==0, any M)!
+// Computes Y[M][N] = X_f16[M][K] @ W_f16[N][K]^T + bias[N] with fused epilogue!
+// Tile: BM=32, BN=32, BK=16 | 4 SGs (128 threads): 2x2 grid of 16x16 per SG!
+// Grid: ((N + 31) / 32, (M + 31) / 32, 1), TG: (128, 1, 1)
+kernel void k_vit_gemm_f16(
+    device const half *X        [[buffer(0)]], // [M][K]
+    device const half *W        [[buffer(1)]], // [N][K]
+    device const float *bias    [[buffer(2)]], // [N]
+    device float *out_f32       [[buffer(3)]], // [M][N] (mode 0, 2)
+    device half *out_f16        [[buffer(4)]], // [M][N] (mode 1)
+    constant VitGemmParams &p   [[buffer(5)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgitg                  [[simdgroup_index_in_threadgroup]]
+) {
+    uint n0 = tgid.x * 32;
+    uint m0 = tgid.y * 32;
+    uint sg_m = (sgitg >> 1) * 16; // 0 or 16
+    uint sg_n = (sgitg & 1u) * 16; // 0 or 16
+
+    // Padded shared memory: sX[32][20] (K-stride=20), sW[32][20] (K-stride=20)
+    threadgroup half sX[32 * 20];
+    threadgroup half sW[32 * 20];
+    threadgroup float sOut[4 * 64]; // 4 SGs x 8x8 staging for clean bias/epilogue
+
+    simdgroup_matrix<float, 8, 8> acc[2][2];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint load_row = tid >> 2;        // 0..31
+    uint load_k4  = (tid & 3u) << 2; // 0, 4, 8, 12
+
+    for (uint k0 = 0; k0 < p.K; k0 += 16) {
+        uint gm = m0 + load_row;
+        uint gn = n0 + load_row;
+        half4 xv = (gm < p.M)
+            ? *(device const half4 *)(X + uint64_t(gm) * p.K + k0 + load_k4)
+            : half4(0.0h);
+        half4 wv = (gn < p.N)
+            ? *(device const half4 *)(W + uint64_t(gn) * p.K + k0 + load_k4)
+            : half4(0.0h);
+        *(threadgroup half4 *)(sX + load_row * 20 + load_k4) = xv;
+        *(threadgroup half4 *)(sW + load_row * 20 + load_k4) = wv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0; ks < 16; ks += 8) {
+            simdgroup_matrix<half, 8, 8> ma0, ma1, mb0, mb1;
+            simdgroup_load(ma0, sX + (sg_m + 0) * 20 + ks, 20, ulong2(0, 0), false);
+            simdgroup_load(ma1, sX + (sg_m + 8) * 20 + ks, 20, ulong2(0, 0), false);
+            simdgroup_load(mb0, sW + (sg_n + 0) * 20 + ks, 20, ulong2(0, 0), true);
+            simdgroup_load(mb1, sW + (sg_n + 8) * 20 + ks, 20, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint lane = tid & 31u;
+    threadgroup float *my_out = sOut + sgitg * 64;
+    for (uint mi = 0; mi < 2; ++mi) {
+        for (uint ni = 0; ni < 2; ++ni) {
+            simdgroup_store(acc[mi][ni], my_out, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < 64; idx += 32) {
+                uint r = idx >> 3;
+                uint c = idx & 7u;
+                uint gm = m0 + sg_m + mi * 8 + r;
+                uint gn = n0 + sg_n + ni * 8 + c;
+                if (gm < p.M && gn < p.N) {
+                    float v = my_out[idx] + bias[gn];
+                    uint64_t oidx = uint64_t(gm) * p.N + gn;
+                    if (p.mode == 0) {
+                        out_f32[oidx] = v;
+                    } else if (p.mode == 1) {
+                        // Exact GELU (tanh approximation, clamped to avoid fast-math tanh(inf) -> NaN)
+                        float inner = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+                        float g = 0.5f * v * (1.0f + tanh(inner));
+                        out_f16[oidx] = half(g);
+                    } else {
+                        out_f32[oidx] += v;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+struct VitRopeParams {
+    uint N;
+    uint grid_w;
+    uint n_head;    // 16
+    uint head_dim;  // 72
+};
+
+// Apply Qwen3-VL / Qwen4 2D Vision RoPE in-place to Q and K inside contiguous qkv[N][3 * D]!
+// rotary_dim = 36 per head: pairs (i, i+36) for i in 0..17 use py, i in 18..35 use px, theta=10000.0!
+// Grid: (n_head, N, 1), TG: (36, 1, 1)
+kernel void k_vit_qkv_rope(
+    device float *qkv          [[buffer(0)]], // [N][3 * 1152]
+    constant VitRopeParams &p  [[buffer(1)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint patch_idx = tgid.y;
+    uint D = p.n_head * p.head_dim;
+    uint half_d = p.head_dim >> 1; // 36
+    if (tid >= half_d) return;
+
+    // 2x2 spatial-merge order -> (py, px)
+    uint mb_w = p.grid_w >> 1;
+    uint blk = patch_idx >> 2;
+    uint sub = patch_idx & 3u;
+    uint by = blk / mb_w;
+    uint bx = blk - by * mb_w;
+    uint py = (by << 1) + (sub >> 1);
+    uint px = (bx << 1) + (sub & 1u);
+
+    uint qtr = half_d >> 1; // 18
+    float pos = (tid < qtr) ? float(py) : float(px);
+    uint k_idx = (tid < qtr) ? tid : (tid - qtr);
+    float inv_freq = pow(10000.0f, -float(2 * k_idx) / float(half_d));
+    float angle = pos * inv_freq;
+    float cs = cos(angle);
+    float sn = sin(angle);
+
+    device float *q_h = qkv + uint64_t(patch_idx) * (3 * D) + h * p.head_dim;
+    device float *k_h = qkv + uint64_t(patch_idx) * (3 * D) + D + h * p.head_dim;
+
+    float q0 = q_h[tid];
+    float q1 = q_h[tid + half_d];
+    q_h[tid]          = q0 * cs - q1 * sn;
+    q_h[tid + half_d] = q1 * cs + q0 * sn;
+
+    float k0 = k_h[tid];
+    float k1 = k_h[tid + half_d];
+    k_h[tid]          = k0 * cs - k1 * sn;
+    k_h[tid + half_d] = k1 * cs + k0 * sn;
+}
+
+// High-throughput Tiled Full Bidirectional Multi-Head Attention for ViT -> emits FP16 out[N][1152]!
+// 4 queries per TG (128 threads = 4 SGs, 1 SG per query), cooperatively stages BK=16 K/V tiles in shmem
+// (4x less DRAM traffic, 16x fewer online-softmax rescales, 1-cycle hardware exp2!).
+// Grid: (n_head, (N + 3) / 4, 1), TG: (128, 1, 1)
+kernel void k_vit_attn_full(
+    device const float *qkv    [[buffer(0)]], // [N][3 * 1152]
+    device half *out_f16       [[buffer(1)]], // [N][1152]
+    constant VitRopeParams &p  [[buffer(2)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgitg                 [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint q0_idx = tgid.y * 4;
+    uint qi = q0_idx + sgitg;
+    uint D = p.n_head * p.head_dim;
+    uint stride = 3 * D;
+    float scale_log2 = rsqrt(float(p.head_dim)) * 1.4426950408889634f; // 1/sqrt(d) * log2(e)
+
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
+    if (qi < p.N) {
+        device const float *q_ptr = qkv + uint64_t(qi) * stride + h * p.head_dim;
+        q0 = q_ptr[lane];
+        q1 = q_ptr[lane + 32];
+        if (lane + 64 < p.head_dim) q2 = q_ptr[lane + 64];
+    }
+
+    // Shared memory: sK[16][76], sV[16][76] (~9.7 KiB total, padded stride=76)
+    threadgroup float sK[16 * 76];
+    threadgroup float sV[16 * 76];
+
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+
+    for (uint kb = 0; kb < p.N; kb += 16) {
+        uint n_tile = min(16u, p.N - kb);
+        // 128 threads cooperatively load n_tile x 72 floats of K and V
+        for (uint idx = tid; idx < n_tile * p.head_dim; idx += 128) {
+            uint tk = idx / p.head_dim;
+            uint td = idx - tk * p.head_dim;
+            uint64_t base = uint64_t(kb + tk) * stride + h * p.head_dim + td;
+            sK[tk * 76 + td] = qkv[base + D];
+            sV[tk * 76 + td] = qkv[base + 2 * D];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (qi < p.N) {
+            float scores[16];
+            float tmax = -1e30f;
+            for (uint tk = 0; tk < n_tile; ++tk) {
+                threadgroup const float *kp = sK + tk * 76;
+                float dp = q0 * kp[lane] + q1 * kp[lane + 32];
+                if (lane + 64 < p.head_dim) dp += q2 * kp[lane + 64];
+                float s = simd_sum(dp) * scale_log2;
+                scores[tk] = s;
+                tmax = max(tmax, s);
+            }
+            float new_max = max(max_s, tmax);
+            float rescale = (kb == 0) ? 0.0f : exp2(max_s - new_max);
+            sum_e *= rescale;
+            o0 *= rescale;
+            o1 *= rescale;
+            o2 *= rescale;
+            for (uint tk = 0; tk < n_tile; ++tk) {
+                float w = exp2(scores[tk] - new_max);
+                sum_e += w;
+                threadgroup const float *vp = sV + tk * 76;
+                o0 += w * vp[lane];
+                o1 += w * vp[lane + 32];
+                if (lane + 64 < p.head_dim) o2 += w * vp[lane + 64];
+            }
+            max_s = new_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (qi < p.N) {
+        float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        device half *o_ptr = out_f16 + uint64_t(qi) * D + h * p.head_dim;
+        o_ptr[lane] = half(o0 * inv);
+        o_ptr[lane + 32] = half(o1 * inv);
+        if (lane + 64 < p.head_dim) o_ptr[lane + 64] = half(o2 * inv);
+    }
+}
+
+
 

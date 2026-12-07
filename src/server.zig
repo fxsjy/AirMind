@@ -10,6 +10,7 @@ const sampler = @import("sampler.zig");
 const qwen4 = @import("qwen4.zig");
 const agent = @import("agent.zig");
 const metal = if (builtin.os.tag == .macos) @import("metal.zig") else struct {};
+const vision = if (builtin.os.tag == .macos) @import("vision.zig") else struct {};
 
 pub const GenParams = struct {
     max_tokens: usize = 256,
@@ -1941,6 +1942,114 @@ fn redrawInteractiveLine(
 /// Supports Left/Right/Home/End cursor navigation across wrapped Chinese+English lines,
 /// mid-line insert/Backspace/Forward-Delete, Option+Left/Right word jump, Up/Down history,
 /// Ctrl-A/E/K/U/W, and Ctrl-C (cancels line without killing resident model).
+const ReadLineResult = enum {
+    line,
+    eof,
+    toggle_details,
+    paste_image,
+};
+
+/// Background TTY raw-key watcher active while the Agent is prefilling, thinking, running tools, or streaming.
+/// Uses a dedicated 20ms poll thread so pressing `Ctrl-O` (0x0F) responds within <=20ms even while the main
+/// thread is blocked inside GPU prefill or network tool calls (e.g. `web_search` / `web_fetch`), and costs
+/// zero syscalls per token on the hot decode path! Keeps `ISIG = true` so Ctrl-C SIGINT still works normally.
+const LiveKeyWatcher = struct {
+    active: bool = false,
+    orig: if (builtin.os.tag == .windows) void else std.posix.termios = undefined,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    paused_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_stream_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    details_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *LiveKeyWatcher, initial_details: bool) void {
+        self.details_flag.store(initial_details, .release);
+        self.stop_flag.store(false, .release);
+        self.paused_flag.store(false, .release);
+        self.in_stream_flag.store(false, .release);
+        if (builtin.os.tag == .windows or std.c.isatty(0) == 0) return;
+        const orig = std.posix.tcgetattr(0) catch return;
+        var raw = orig;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.IEXTEN = false; // Crucial on macOS/BSD: prevents kernel from swallowing Ctrl-O (0x0F) as VDISCARD!
+        raw.lflag.ISIG = true; // Keep Ctrl-C SIGINT working during generation!
+        raw.cc[@intFromEnum(std.posix.V.MIN)] = 0;
+        raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+        std.posix.tcsetattr(0, .NOW, raw) catch return;
+        self.orig = orig;
+        self.active = true;
+        self.thread = std.Thread.spawn(.{}, watchLoop, .{self}) catch null;
+    }
+
+    fn watchLoop(self: *LiveKeyWatcher) void {
+        if (builtin.os.tag == .windows) return;
+        var pfds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (!self.stop_flag.load(.acquire)) {
+            if (self.paused_flag.load(.acquire)) {
+                _ = std.posix.poll(&.{}, 15) catch {};
+                continue;
+            }
+            const rc = std.posix.poll(&pfds, 20) catch break;
+            if (rc <= 0 or (pfds[0].revents & std.posix.POLL.IN) == 0) continue;
+            if (self.paused_flag.load(.acquire) or self.stop_flag.load(.acquire)) continue;
+            var ch: [1]u8 = undefined;
+            const n = std.c.read(0, &ch, 1);
+            if (n <= 0) continue;
+            if (ch[0] == 0x0F) {
+                const prev = self.details_flag.load(.acquire);
+                const next = !prev;
+                self.details_flag.store(next, .release);
+                // If main thread is blocked in prefill or a network/shell tool, emit instant visual feedback!
+                if (!self.in_stream_flag.load(.acquire)) {
+                    std.debug.print("\r\x1b[K\x1b[38;5;81m[details: {s}]\x1b[0m\n", .{
+                        if (next) "expanded" else "collapsed",
+                    });
+                }
+            }
+        }
+    }
+
+    fn setStreaming(self: *LiveKeyWatcher, streaming: bool) void {
+        self.in_stream_flag.store(streaming, .release);
+    }
+
+    fn desiredDetails(self: *const LiveKeyWatcher) bool {
+        return self.details_flag.load(.acquire);
+    }
+
+    fn pause(self: *LiveKeyWatcher) void {
+        if (builtin.os.tag == .windows or !self.active or self.paused_flag.load(.acquire)) return;
+        self.paused_flag.store(true, .release);
+        _ = std.posix.poll(&.{}, 25) catch {}; // Ensure poll() cycle yields stdin before approval prompt reads it
+        std.posix.tcsetattr(0, .NOW, self.orig) catch {};
+    }
+
+    fn resumeWatch(self: *LiveKeyWatcher) void {
+        if (builtin.os.tag == .windows or !self.active or !self.paused_flag.load(.acquire)) return;
+        var raw = self.orig;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.IEXTEN = false;
+        raw.lflag.ISIG = true;
+        raw.cc[@intFromEnum(std.posix.V.MIN)] = 0;
+        raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+        std.posix.tcsetattr(0, .NOW, raw) catch {};
+        self.paused_flag.store(false, .release);
+    }
+
+    fn deinit(self: *LiveKeyWatcher) void {
+        if (builtin.os.tag == .windows or !self.active) return;
+        self.stop_flag.store(true, .release);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        std.posix.tcsetattr(0, .NOW, self.orig) catch {};
+        self.active = false;
+    }
+};
+
 fn readLineInteractive(
     allocator: Allocator,
     stdin: *Io.Reader,
@@ -1948,17 +2057,17 @@ fn readLineInteractive(
     prompt: []const u8,
     line_buf: *std.ArrayList(u8),
     cmd_history: []const []const u8,
-) !bool {
+) !ReadLineResult {
     if (builtin.os.tag == .windows or std.c.isatty(0) == 0) {
         try out.writeAll(prompt);
         try out.flush();
-        return readLineRaw(allocator, stdin, line_buf);
+        return if (try readLineRaw(allocator, stdin, line_buf)) .eof else .line;
     }
 
     const orig = std.posix.tcgetattr(0) catch {
         try out.writeAll(prompt);
         try out.flush();
-        return readLineRaw(allocator, stdin, line_buf);
+        return if (try readLineRaw(allocator, stdin, line_buf)) .eof else .line;
     };
     var raw = orig;
     raw.iflag.ICRNL = false;
@@ -1972,7 +2081,7 @@ fn readLineInteractive(
     std.posix.tcsetattr(0, .FLUSH, raw) catch {
         try out.writeAll(prompt);
         try out.flush();
-        return readLineRaw(allocator, stdin, line_buf);
+        return if (try readLineRaw(allocator, stdin, line_buf)) .eof else .line;
     };
     defer std.posix.tcsetattr(0, .FLUSH, orig) catch {};
 
@@ -1993,7 +2102,7 @@ fn readLineInteractive(
 
     while (true) {
         const b = stdin.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return line_buf.items.len == 0,
+            error.EndOfStream => return if (line_buf.items.len == 0) .eof else .line,
             else => return err,
         };
 
@@ -2010,7 +2119,7 @@ fn readLineInteractive(
                 try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 try out.writeAll("\n");
                 try out.flush();
-                return false;
+                return .line;
             },
             '\n' => {
                 // In raw mode with ICRNL=false, Enter sends `\r` (0x0D) while Ctrl-J sends `\n` (0x0A):
@@ -2037,15 +2146,29 @@ fn readLineInteractive(
                 line_buf.clearRetainingCapacity();
                 try out.writeAll("^C\n");
                 try out.flush();
-                return false;
+                return .line;
             },
             0x04 => { // Ctrl-D: EOF on empty line, forward-delete when non-empty
-                if (line_buf.items.len == 0) return true;
+                if (line_buf.items.len == 0) return .eof;
                 if (cursor < line_buf.items.len) {
                     const next = utf8NextBoundary(line_buf.items, cursor);
                     line_buf.replaceRangeAssumeCapacity(cursor, next - cursor, &.{});
                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 }
+            },
+            0x0F => { // Ctrl-O: toggle agent execution details (thinking + tool args/outputs)
+                cursor = line_buf.items.len;
+                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                try out.writeAll("\n");
+                try out.flush();
+                return .toggle_details;
+            },
+            0x16 => { // Ctrl-V: attach image from macOS clipboard (screenshot / copied image)
+                cursor = line_buf.items.len;
+                try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                try out.writeAll("\n");
+                try out.flush();
+                return .paste_image;
             },
             0x05 => { // Ctrl-E: move to end of line
                 if (cursor < line_buf.items.len) {
@@ -2158,7 +2281,22 @@ fn readLineInteractive(
                             try line_buf.insertSlice(allocator, cursor, paste_buf.items);
                             cursor += paste_buf.items.len;
                             try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        } else if (builtin.os.tag == .macos) {
+                            // Empty Bracketed Paste (`ESC[200~ESC[201~`): sent by Ghostty/Kitty/WezTerm on Cmd+V
+                            // when the macOS clipboard holds an image instead of plain text!
+                            cursor = line_buf.items.len;
+                            try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                            try out.writeAll("\n");
+                            try out.flush();
+                            return .paste_image;
                         }
+                    } else if (final_b == 'u' and (std.mem.eql(u8, params, "118;9") or std.mem.eql(u8, params, "86;9") or std.mem.eql(u8, params, "118;5"))) {
+                        // CSI-u / Kitty keyboard protocol Cmd+V or Ctrl+V -> attach clipboard image!
+                        cursor = line_buf.items.len;
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                        try out.writeAll("\n");
+                        try out.flush();
+                        return .paste_image;
                     } else if ((final_b == 'u' and (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3") or std.mem.eql(u8, params, "13;5"))) or
                         (final_b == '~' and std.mem.eql(u8, params, "27;2;13")))
                     {
@@ -2372,7 +2510,7 @@ pub fn runRepl(
         \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
         \\{s}Workspace:{s} {s}
         \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-        \\{s}Commands: /agent | /yolo | /think | /compact | /clear | /stats | /quit (Paste: multi-line, Shift/Opt+Enter or Ctrl-J: newline, Ctrl-C: interrupt, Ctrl-D: quit){s}
+        \\{s}Commands: /agent | /yolo | /think | /details | /paste | /image <path> | /compact | /clear | /stats | /quit (Ctrl-O: details, Ctrl-V: paste image){s}
         \\
     , .{
         th.cyan_b, th.reset, th.dim,
@@ -2400,21 +2538,93 @@ pub fn runRepl(
         cmd_history.deinit(allocator);
     }
     var last_stats: ?GenStats = null;
+    var show_details: bool = false;
+    var last_turn_trace: std.ArrayList(u8) = .empty;
+    defer last_turn_trace.deinit(allocator);
 
-    var prompt_buf: [64]u8 = undefined;
+    // Lazy native Qwen4 Vision Encoder (loads models/mmproj-F16.gguf on first image paste/drag; 0 RAM for pure text!)
+    var vis_enc: if (builtin.os.tag == .macos) ?vision.VisionEncoder else ?void = null;
+    defer if (builtin.os.tag == .macos) {
+        if (vis_enc) |*v| v.deinit();
+    };
+    var pending_img: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+    defer if (builtin.os.tag == .macos) {
+        if (pending_img) |*p| p.deinit(allocator);
+    };
+    const img_max_pixels: u32 = if (session.max_ctx >= 32768) (768 * 768) else (512 * 512);
+
+    var prompt_buf: [80]u8 = undefined;
     while (true) {
         try out.writeAll("\n");
         try out.flush();
-        const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}", .{
+        const has_img_attached = if (builtin.os.tag == .macos) (pending_img != null) else false;
+        const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}{s}", .{
             th.purple_b,
-            if (agent_mode) "Agent> " else "You> ",
+            if (agent_mode) "Agent" else "You",
+            if (has_img_attached) " [img]> " else "> ",
             th.reset,
         });
 
-        if (try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items)) {
+        const rl_res = try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items);
+        if (rl_res == .eof) {
             try out.writeAll("\nBye.\n");
             try out.flush();
             break;
+        }
+        if (rl_res == .paste_image) {
+            if (builtin.os.tag == .macos) {
+                if (session.gpu_eng) |*gpu| {
+                    if (vis_enc == null) {
+                        if (vision.discoverMmprojPath(allocator, io)) |mp| {
+                            defer allocator.free(mp);
+                            vis_enc = vision.VisionEncoder.init(allocator, io, gpu, mp) catch |err| blk_ve: {
+                                try out.print("{s}[vision error] Failed to load {s}: {s}{s}\n", .{ th.red_b, mp, @errorName(err), th.reset });
+                                break :blk_ve null;
+                            };
+                        } else {
+                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: ./scripts/download_models.sh mmproj{s}\n", .{ th.gold_b, th.reset });
+                        }
+                    }
+                    if (vis_enc) |*ve| {
+                        if (ve.encodeClipboard(img_max_pixels)) |emb| {
+                            if (pending_img) |*old| old.deinit(allocator);
+                            pending_img = emb;
+                            try out.print("{s}[image attached: clipboard {d}x{d} -> {d} vision tokens ({d:.0}ms); type your question and press Enter]{s}\n", .{
+                                th.cyan, emb.img_w, emb.img_h, emb.n_tokens, emb.encode_ms, th.reset,
+                            });
+                        } else |err| {
+                            try out.print("{s}[vision] Clipboard has no image ({s}). Copy an image/screenshot first, or drag an image file path here.{s}\n", .{
+                                th.gold_b, @errorName(err), th.reset,
+                            });
+                        }
+                    }
+                } else {
+                    try out.print("{s}[vision] Image analysis requires Metal GPU mode.{s}\n", .{ th.gold_b, th.reset });
+                }
+            } else {
+                try out.writeAll("[vision] Clipboard image paste is supported on macOS Metal builds.\n");
+            }
+            try out.flush();
+            continue;
+        }
+        if (rl_res == .toggle_details) {
+            show_details = !show_details;
+            try out.print("{s}[execution details (Ctrl-O): {s}]{s}\n", .{
+                th.cyan,
+                if (show_details) "expanded" else "collapsed",
+                th.reset,
+            });
+            if (show_details) {
+                if (last_turn_trace.items.len > 0) {
+                    try out.print("{s}── Last Turn Execution Details ──{s}\n{s}{s}─────────────────────────────────{s}\n", .{
+                        th.dim, th.reset, last_turn_trace.items, th.dim, th.reset,
+                    });
+                } else {
+                    try out.print("{s}(no execution details recorded yet; future turns will stream thinking & tool outputs){s}\n", .{ th.dim, th.reset });
+                }
+            }
+            try out.flush();
+            continue;
         }
 
         const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
@@ -2510,13 +2720,135 @@ pub fn runRepl(
             try out.flush();
             continue;
         }
+        if (std.mem.eql(u8, trimmed, "/details") or std.mem.eql(u8, trimmed, "/verbose")) {
+            show_details = !show_details;
+            try out.print("{s}[execution details (Ctrl-O): {s}]{s}\n", .{
+                th.cyan,
+                if (show_details) "expanded" else "collapsed",
+                th.reset,
+            });
+            if (show_details and last_turn_trace.items.len > 0) {
+                try out.print("{s}── Last Turn Execution Details ──{s}\n{s}{s}─────────────────────────────────{s}\n", .{
+                    th.dim, th.reset, last_turn_trace.items, th.dim, th.reset,
+                });
+            }
+            try out.flush();
+            continue;
+        }
         if (std.mem.eql(u8, trimmed, "/help")) {
-            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /compact, /clear, /stats, /quit\n");
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /details (or Ctrl-O: toggle thinking & tool details), /paste (or Ctrl-V: attach clipboard image), /image <path> [question], /compact, /clear, /stats, /quit\n");
             try out.flush();
             continue;
         }
 
-        try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, trimmed) });
+        // Multimodal image commands: `/paste [question]`, `/image <path> [question]`, or dragging an image file path directly!
+        var effective_prompt: []const u8 = trimmed;
+        if (builtin.os.tag == .macos) {
+            const is_paste_cmd = std.mem.eql(u8, trimmed, "/paste") or std.mem.startsWith(u8, trimmed, "/paste ");
+            const is_image_cmd = std.mem.startsWith(u8, trimmed, "/image ");
+            var auto_img_path: ?[]u8 = null;
+            defer if (auto_img_path) |p| allocator.free(p);
+            var auto_img_rest: []const u8 = "";
+
+            if (is_image_cmd) {
+                const after = std.mem.trim(u8, trimmed["/image ".len..], " \t");
+                if (try vision.extractLeadingImagePath(allocator, after)) |ex| {
+                    auto_img_path = ex.path;
+                    auto_img_rest = ex.rest;
+                } else {
+                    try out.print("{s}[vision] Usage: /image /path/to/photo.png [question]{s}\n", .{ th.gold_b, th.reset });
+                    try out.flush();
+                    continue;
+                }
+            } else if (!is_paste_cmd and trimmed[0] != '/') {
+                if (try vision.extractLeadingImagePath(allocator, trimmed)) |ex| {
+                    if (Io.Dir.cwd().access(io, ex.path, .{})) |_| {
+                        auto_img_path = ex.path;
+                        auto_img_rest = ex.rest;
+                    } else |_| {
+                        allocator.free(ex.path);
+                    }
+                }
+            } else if (!is_paste_cmd and trimmed[0] == '/' and vision.hasImageExtension(trimmed)) {
+                // Dragged absolute path like `/Users/me/Desktop/foo.png` with no extra text
+                if (try vision.extractLeadingImagePath(allocator, trimmed)) |ex| {
+                    if (Io.Dir.cwd().access(io, ex.path, .{})) |_| {
+                        auto_img_path = ex.path;
+                        auto_img_rest = ex.rest;
+                    } else |_| {
+                        allocator.free(ex.path);
+                    }
+                }
+            } else if (!is_paste_cmd and trimmed[0] == '/') {
+                // Dragged absolute path followed by question, e.g. `/Users/me/foo.png what is this?`
+                if (try vision.extractLeadingImagePath(allocator, trimmed)) |ex| {
+                    if (Io.Dir.cwd().access(io, ex.path, .{})) |_| {
+                        auto_img_path = ex.path;
+                        auto_img_rest = ex.rest;
+                    } else |_| {
+                        allocator.free(ex.path);
+                    }
+                }
+            }
+
+            if (is_paste_cmd or auto_img_path != null) {
+                if (session.gpu_eng) |*gpu| {
+                    if (vis_enc == null) {
+                        if (vision.discoverMmprojPath(allocator, io)) |mp| {
+                            defer allocator.free(mp);
+                            vis_enc = vision.VisionEncoder.init(allocator, io, gpu, mp) catch |err| blk_ve2: {
+                                try out.print("{s}[vision error] Failed to load {s}: {s}{s}\n", .{ th.red_b, mp, @errorName(err), th.reset });
+                                break :blk_ve2 null;
+                            };
+                        } else {
+                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: ./scripts/download_models.sh mmproj{s}\n", .{ th.gold_b, th.reset });
+                        }
+                    }
+                    if (vis_enc) |*ve| {
+                        const enc_res = if (auto_img_path) |p|
+                            ve.encodeImageFile(p, img_max_pixels)
+                        else
+                            ve.encodeClipboard(img_max_pixels);
+                        if (enc_res) |emb| {
+                            if (pending_img) |*old| old.deinit(allocator);
+                            pending_img = emb;
+                            const src_label: []const u8 = if (auto_img_path) |p| p else "clipboard";
+                            try out.print("{s}[image attached: {s} {d}x{d} -> {d} vision tokens ({d:.0}ms)]{s}\n", .{
+                                th.cyan, src_label, emb.img_w, emb.img_h, emb.n_tokens, emb.encode_ms, th.reset,
+                            });
+                            try out.flush();
+                            const tail_q = if (is_paste_cmd)
+                                std.mem.trim(u8, trimmed["/paste".len..], " \t")
+                            else
+                                auto_img_rest;
+                            if (tail_q.len == 0) {
+                                // Image attached; wait for user to type their question!
+                                continue;
+                            }
+                            effective_prompt = tail_q;
+                        } else |err| {
+                            try out.print("{s}[vision] Failed to load image ({s}).{s}\n", .{ th.gold_b, @errorName(err), th.reset });
+                            try out.flush();
+                            continue;
+                        }
+                    } else {
+                        try out.flush();
+                        continue;
+                    }
+                } else {
+                    try out.print("{s}[vision] Image analysis requires Metal GPU mode.{s}\n", .{ th.gold_b, th.reset });
+                    try out.flush();
+                    continue;
+                }
+            }
+        }
+
+        const user_msg_content = if (builtin.os.tag == .macos and pending_img != null)
+            try std.fmt.allocPrint(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n{s}", .{effective_prompt})
+        else
+            try allocator.dupe(u8, effective_prompt);
+        try history.append(allocator, .{ .role = "user", .content = user_msg_content });
+        last_turn_trace.clearRetainingCapacity();
 
         var repl_params_turn_reset = false;
         _ = &repl_params_turn_reset;
@@ -2528,6 +2860,14 @@ pub fn runRepl(
         var readonly_calls: usize = 0;
         var retry_used: usize = 0;
         var boost_repeat_penalty = false;
+
+        // Watch for live `Ctrl-O` (toggle execution details mid-turn) via background 20ms poll thread!
+        var key_watcher = LiveKeyWatcher{};
+        key_watcher.start(show_details);
+        defer {
+            show_details = key_watcher.desiredDetails();
+            key_watcher.deinit();
+        }
 
         while (step_idx < max_tool_steps) : (step_idx += 1) {
             const tools_slice: []const []const u8 = if (agent_mode) &agent.AGENT_TOOLS_JSON else &.{};
@@ -2614,6 +2954,34 @@ pub fn runRepl(
                 break;
             }
 
+            // Expand single `<|image_pad|>` token into `N_img` tokens and bind VisionEncoder embeddings for step 0!
+            var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+            defer if (builtin.os.tag == .macos) {
+                if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+                if (active_img_emb) |*im| im.deinit(allocator);
+            };
+            if (builtin.os.tag == .macos and step_idx == 0) {
+                if (pending_img) |emb| {
+                    pending_img = null;
+                    active_img_emb = emb;
+                    const pad_toks = try session.tok.encode(allocator, "<|image_pad|>");
+                    defer allocator.free(pad_toks);
+                    const img_pad_id: u32 = if (pad_toks.len == 1) pad_toks[0] else 248056;
+                    if (std.mem.lastIndexOfScalar(u32, prompt_ids, img_pad_id)) |img_pos| {
+                        const extra = emb.n_tokens - 1;
+                        const expanded = try allocator.alloc(u32, prompt_ids.len + extra);
+                        @memcpy(expanded[0..img_pos], prompt_ids[0..img_pos]);
+                        @memset(expanded[img_pos .. img_pos + emb.n_tokens], img_pad_id);
+                        @memcpy(expanded[img_pos + emb.n_tokens ..], prompt_ids[img_pos + 1 ..]);
+                        allocator.free(prompt_ids);
+                        prompt_ids = expanded;
+                        if (session.gpu_eng) |*gpu| {
+                            gpu.setEmbeddingOverride(img_pos, emb.n_tokens, emb.data);
+                        }
+                    }
+                }
+            }
+
             var raw_reply: std.ArrayList(u8) = .empty;
             defer raw_reply.deinit(allocator);
             var streamed_len: usize = 0;
@@ -2644,6 +3012,10 @@ pub fn runRepl(
                 raw_reply: *std.ArrayList(u8),
                 allocator: Allocator,
                 has_tools: bool,
+                show_details: *bool,
+                key_watcher: *LiveKeyWatcher,
+                think_header_printed: *bool,
+                think_streamed: *usize,
                 streamed_len: *usize,
                 printed_visible: *bool,
                 in_think: *bool,
@@ -2658,7 +3030,7 @@ pub fn runRepl(
                     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
                     const frame = frames[ctx.think_chunks.* % frames.len];
                     const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.*.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
-                    std.debug.print("\r\x1b[2m{s} Thinking ({d} tok, {d:.1}s)...\x1b[0m\x1b[K", .{
+                    std.debug.print("\r\x1b[2m{s} Thinking ({d} tok, {d:.1}s, Ctrl-O for details)...\x1b[0m\x1b[K", .{
                         frame, ctx.think_chunks.*, elapsed_s,
                     });
                     ctx.tc_spinner_shown.* = true;
@@ -2677,14 +3049,65 @@ pub fn runRepl(
                     }
                     const n_lines = std.mem.count(u8, tc_slice, "\n");
                     const elapsed_s = @as(f64, @floatFromInt(ctx.t_start.*.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)) / 1e9;
-                    std.debug.print("\r\x1b[2m{s} Preparing {s} ({d} bytes, {d} lines, {d:.1}s)...\x1b[0m\x1b[K", .{
+                    std.debug.print("\r\x1b[2m{s} Preparing {s} ({d} bytes, {d} lines, {d:.1}s, Ctrl-O for details)...\x1b[0m\x1b[K", .{
                         frame, fn_name, tc_slice.len, n_lines, elapsed_s,
                     });
                     ctx.tc_spinner_shown.* = true;
                 }
 
+                fn handleLiveToggle(ctx: @This()) !void {
+                    const desired = ctx.key_watcher.desiredDetails();
+                    if (desired == ctx.show_details.*) return;
+                    ctx.show_details.* = desired;
+                    if (ctx.tc_spinner_shown.*) {
+                        std.debug.print("\r\x1b[K", .{});
+                        ctx.tc_spinner_shown.* = false;
+                    }
+                    if (ctx.show_details.*) {
+                        if (ctx.in_think.*) {
+                            // Immediately flush all accumulated thinking so far and stream the rest live!
+                            if (!ctx.think_header_printed.*) {
+                                try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                ctx.think_header_printed.* = true;
+                            }
+                            const hold_t: usize = "</think>".len;
+                            if (ctx.raw_reply.items.len > ctx.think_streamed.* + hold_t) {
+                                const safe_t = validUtf8PrefixLen(ctx.raw_reply.items[ctx.think_streamed.* .. ctx.raw_reply.items.len - hold_t]);
+                                if (safe_t > 0) {
+                                    try ctx.out.writeAll(ctx.raw_reply.items[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                    ctx.think_streamed.* += safe_t;
+                                }
+                            }
+                            try ctx.out.flush();
+                        } else if (ctx.in_tool_call.*) {
+                            const tc_slice = ctx.raw_reply.items[ctx.tc_start_pos.*..];
+                            try ctx.out.print("\x1b[2m[details expanded — preparing tool]\n{s}\x1b[0m\n", .{tc_slice});
+                            try ctx.out.flush();
+                        } else {
+                            std.debug.print("\x1b[38;5;81m[details: expanded]\x1b[0m\n", .{});
+                        }
+                    } else {
+                        if (ctx.in_think.* and ctx.think_header_printed.*) {
+                            try ctx.out.writeAll("\x1b[0m\n\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                            try ctx.out.flush();
+                            ctx.think_header_printed.* = false;
+                            ctx.renderThinkSpinner();
+                        } else if (ctx.in_tool_call.*) {
+                            try ctx.out.writeAll("\x1b[38;5;81m[details: collapsed]\x1b[0m\n");
+                            try ctx.out.flush();
+                            ctx.renderToolSpinner();
+                        } else {
+                            std.debug.print("\x1b[38;5;81m[details: collapsed]\x1b[0m\n", .{});
+                        }
+                    }
+                }
+
                 fn onChunk(ctx: @This(), chunk: []const u8) !void {
+                    if (!ctx.key_watcher.in_stream_flag.load(.acquire)) {
+                        ctx.key_watcher.setStreaming(true);
+                    }
                     try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+                    try ctx.handleLiveToggle();
                     if (ctx.in_think.*) {
                         ctx.think_chunks.* += 1;
                         if (ctx.think_chunks.* == 1) {
@@ -2692,7 +3115,20 @@ pub fn runRepl(
                         }
                         const full_t = ctx.raw_reply.items;
                         if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
-                            if (ctx.tc_spinner_shown.*) {
+                            if (ctx.show_details.*) {
+                                if (!ctx.think_header_printed.* and end_idx > 0) {
+                                    try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                    ctx.think_header_printed.* = true;
+                                }
+                                if (end_idx > ctx.think_streamed.*) {
+                                    try ctx.out.writeAll(full_t[ctx.think_streamed.*..end_idx]);
+                                    ctx.think_streamed.* = end_idx;
+                                }
+                                if (ctx.think_header_printed.*) {
+                                    try ctx.out.writeAll("\x1b[0m\n");
+                                    try ctx.out.flush();
+                                }
+                            } else if (ctx.tc_spinner_shown.*) {
                                 std.debug.print("\r\x1b[K", .{});
                                 ctx.tc_spinner_shown.* = false;
                             }
@@ -2701,7 +3137,22 @@ pub fn runRepl(
                             while (after < full_t.len and (full_t[after] == '\r' or full_t[after] == '\n')) : (after += 1) {}
                             ctx.streamed_len.* = after;
                         } else {
-                            if (ctx.think_chunks.* == 1 or (ctx.think_chunks.* % 3 == 0)) {
+                            if (ctx.show_details.*) {
+                                if (!ctx.think_header_printed.*) {
+                                    try ctx.out.writeAll("\x1b[2m[thinking] ");
+                                    ctx.think_header_printed.* = true;
+                                }
+                                // Hold back up to 8 bytes so a split `</think>` tag isn't printed raw
+                                const hold_t: usize = "</think>".len;
+                                if (full_t.len > ctx.think_streamed.* + hold_t) {
+                                    const safe_t = validUtf8PrefixLen(full_t[ctx.think_streamed.* .. full_t.len - hold_t]);
+                                    if (safe_t > 0) {
+                                        try ctx.out.writeAll(full_t[ctx.think_streamed.* .. ctx.think_streamed.* + safe_t]);
+                                        try ctx.out.flush();
+                                        ctx.think_streamed.* += safe_t;
+                                    }
+                                }
+                            } else if (ctx.think_chunks.* == 1 or (ctx.think_chunks.* % 3 == 0)) {
                                 ctx.renderThinkSpinner();
                             }
                             return;
@@ -2758,12 +3209,21 @@ pub fn runRepl(
                 }
             };
 
+            var think_header_printed: bool = false;
+            var think_streamed: usize = 0;
+            show_details = key_watcher.desiredDetails();
+            // Keep in_stream_flag=false during prefill so background thread gives <=20ms feedback!
+            key_watcher.setStreaming(false);
             const st = try session.generate(io, prompt_ids, repl_params, ReplCb{
                 .out = out,
                 .io = io,
                 .raw_reply = &raw_reply,
                 .allocator = allocator,
                 .has_tools = agent_mode,
+                .show_details = &show_details,
+                .key_watcher = &key_watcher,
+                .think_header_printed = &think_header_printed,
+                .think_streamed = &think_streamed,
                 .streamed_len = &streamed_len,
                 .printed_visible = &printed_visible,
                 .in_think = &in_think,
@@ -2774,8 +3234,26 @@ pub fn runRepl(
                 .tc_spinner_shown = &tc_spinner_shown,
                 .t_start = &t_tc_start,
             }, ReplCb.onChunk);
+            key_watcher.setStreaming(false);
+            show_details = key_watcher.desiredDetails();
             if (tc_spinner_shown) {
                 std.debug.print("\r\x1b[K", .{});
+            }
+            if (show_details and think_header_printed and in_think) {
+                try out.writeAll("\x1b[0m\n");
+                try out.flush();
+            }
+            // Capture thinking trace for Ctrl-O instant expand/collapse!
+            if (std.mem.indexOf(u8, raw_reply.items, "</think>")) |th_end| {
+                const th_txt = std.mem.trim(u8, raw_reply.items[0..th_end], " \t\r\n");
+                if (th_txt.len > 0) {
+                    const cap = @min(th_txt.len, 1500);
+                    const safe_c = validUtf8PrefixLen(th_txt[0..cap]);
+                    try last_turn_trace.appendSlice(allocator, "\x1b[2m[thinking]\n");
+                    try last_turn_trace.appendSlice(allocator, th_txt[0..safe_c]);
+                    if (safe_c < th_txt.len) try last_turn_trace.appendSlice(allocator, " ...");
+                    try last_turn_trace.appendSlice(allocator, "\x1b[0m\n");
+                }
             }
             last_stats = st;
 
@@ -2914,6 +3392,8 @@ pub fn runRepl(
 
                 var approved = true;
                 if (agent.isMutatingTool(tc.name) and !yolo_mode) {
+                    key_watcher.pause();
+                    defer key_watcher.resumeWatch();
                     try out.print("{s}[approve]{s} {s}\n  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{ th.gold_b, th.reset, preview, th.cyan, th.reset });
                     try out.flush();
                     var ans_buf: std.ArrayList(u8) = .empty;
@@ -2943,6 +3423,8 @@ pub fn runRepl(
                 } else {
                     var res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
                     defer res.deinit(allocator);
+                    // Sync any live Ctrl-O toggle that fired while the tool was running!
+                    show_details = key_watcher.desiredDetails();
                     try out.print("  {s}-> {s}:{s} {s}{s}{s}\n", .{
                         if (res.ok) th.green_b else th.red_b,
                         if (res.ok) "ok" else "err",
@@ -2951,6 +3433,38 @@ pub fn runRepl(
                         res.summary,
                         th.reset,
                     });
+                    // Record full tool call + output into `last_turn_trace` for Ctrl-O toggle, and print inline if expanded!
+                    {
+                        const cap_args = validUtf8PrefixLen(tc.arguments_json[0..@min(tc.arguments_json.len, 600)]);
+                        const cap_out = validUtf8PrefixLen(res.output[0..@min(res.output.len, 1800)]);
+                        const trace_entry = try std.fmt.allocPrint(allocator, "{s}[tool] {s}({s}{s}) -> {s}{s}\n{s}{s}{s}\n", .{
+                            th.cyan,
+                            tc.name,
+                            tc.arguments_json[0..cap_args],
+                            if (cap_args < tc.arguments_json.len) "..." else "",
+                            res.summary,
+                            th.reset,
+                            th.dim,
+                            res.output[0..cap_out],
+                            if (cap_out < res.output.len) "\n... (truncated)\x1b[0m" else "\x1b[0m",
+                        });
+                        defer allocator.free(trace_entry);
+                        try last_turn_trace.appendSlice(allocator, trace_entry);
+                        if (show_details and res.output.len > 0) {
+                            try out.print("{s}  ┌─ tool output ({s}) ─{s}\n", .{ th.dim, tc.name, th.reset });
+                            var line_it = std.mem.splitScalar(u8, res.output[0..cap_out], '\n');
+                            var shown_lines: usize = 0;
+                            while (line_it.next()) |ln| {
+                                if (shown_lines >= 30) {
+                                    try out.print("{s}  │ ... (truncated; {d} bytes total){s}\n", .{ th.dim, res.output.len, th.reset });
+                                    break;
+                                }
+                                try out.print("{s}  │ {s}{s}\n", .{ th.dim, ln, th.reset });
+                                shown_lines += 1;
+                            }
+                            try out.print("{s}  └────────────────────{s}\n", .{ th.dim, th.reset });
+                        }
+                    }
                     if (res.display) |disp| {
                         try out.writeAll("\n");
                         try out.writeAll(disp);

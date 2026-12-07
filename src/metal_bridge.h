@@ -61,6 +61,14 @@ void mtl_enc_commit_async(MtlEnc *enc);
 // Commits command buffer and blocks until GPU finishes. Returns GPU execution time in seconds.
 double mtl_enc_commit_and_wait(MtlEnc *enc);
 
+// Zero-dependency macOS native image decoding (PNG/JPEG/WebP/GIF/HEIC/TIFF) & clipboard paste!
+// Resizes preserving aspect ratio to multiples of `align_px` (32 for Qwen4 ViT) with total pixels <= max_pixels.
+// Returns malloc'd RGB8 buffer [out_h * out_w * 3] (caller frees via mtl_image_free), or NULL on error.
+uint8_t *mtl_image_decode_file(const char *path, uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h);
+uint8_t *mtl_image_decode_bytes(const uint8_t *data, size_t len, uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h);
+uint8_t *mtl_image_decode_clipboard(uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h);
+void mtl_image_free(uint8_t *rgb);
+
 #ifdef __cplusplus
 }
 #endif

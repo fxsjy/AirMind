@@ -1,6 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include "metal_bridge.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -293,4 +297,140 @@ double mtl_enc_commit_and_wait(MtlEnc *enc) {
         enc->cmd = nil;
         return dt;
     }
+}
+
+static uint8_t *render_cgimage_rgb(CGImageRef img, uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h) {
+    if (!img) return NULL;
+    size_t orig_w = CGImageGetWidth(img);
+    size_t orig_h = CGImageGetHeight(img);
+    if (orig_w == 0 || orig_h == 0) return NULL;
+
+    double w = (double)orig_w;
+    double h = (double)orig_h;
+    if (align_px == 0) align_px = 32;
+    if (max_pixels == 0) max_pixels = 768u * 768u;
+
+    double area = w * h;
+    if (area > (double)max_pixels) {
+        double scale = sqrt((double)max_pixels / area);
+        w *= scale;
+        h *= scale;
+    }
+    uint32_t tw = (uint32_t)(round(w / (double)align_px) * (double)align_px);
+    uint32_t th = (uint32_t)(round(h / (double)align_px) * (double)align_px);
+    if (tw < align_px) tw = align_px;
+    if (th < align_px) th = align_px;
+    while ((uint64_t)tw * (uint64_t)th > (uint64_t)max_pixels && (tw > align_px || th > align_px)) {
+        if (tw >= th && tw > align_px) tw -= align_px;
+        else if (th > align_px) th -= align_px;
+        else break;
+    }
+
+    size_t rgba_bytes = (size_t)tw * (size_t)th * 4;
+    uint8_t *rgba = (uint8_t *)calloc(1, rgba_bytes);
+    if (!rgba) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba, tw, th, 8, (size_t)tw * 4, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(rgba);
+        return NULL;
+    }
+
+    // White background so transparent PNGs / screenshots render cleanly
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), img);
+    CGContextRelease(ctx);
+
+    size_t n_px = (size_t)tw * (size_t)th;
+    uint8_t *rgb = (uint8_t *)malloc(n_px * 3);
+    if (!rgb) {
+        free(rgba);
+        return NULL;
+    }
+    for (size_t i = 0; i < n_px; ++i) {
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+    free(rgba);
+    if (out_w) *out_w = tw;
+    if (out_h) *out_h = th;
+    return rgb;
+}
+
+uint8_t *mtl_image_decode_bytes(const uint8_t *data, size_t len, uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h) {
+    if (!data || len == 0) return NULL;
+    @autoreleasepool {
+        CFDataRef cfdata = CFDataCreate(kCFAllocatorDefault, data, (CFIndex)len);
+        if (!cfdata) return NULL;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, NULL);
+        CFRelease(cfdata);
+        if (!src) return NULL;
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) return NULL;
+        uint8_t *rgb = render_cgimage_rgb(img, align_px, max_pixels, out_w, out_h);
+        CGImageRelease(img);
+        return rgb;
+    }
+}
+
+uint8_t *mtl_image_decode_file(const char *path, uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h) {
+    if (!path) return NULL;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) return NULL;
+        NSData *data = [NSData dataWithContentsOfFile:nsPath];
+        if (!data || data.length == 0) return NULL;
+        return mtl_image_decode_bytes((const uint8_t *)data.bytes, (size_t)data.length, align_px, max_pixels, out_w, out_h);
+    }
+}
+
+uint8_t *mtl_image_decode_clipboard(uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return NULL;
+
+        // 1. Direct image data (macOS screenshots / Cmd+C copied image in PNG/TIFF/JPEG)
+        NSArray<NSPasteboardType> *imgTypes = @[NSPasteboardTypePNG, NSPasteboardTypeTIFF];
+        NSPasteboardType avail = [pb availableTypeFromArray:imgTypes];
+        if (avail) {
+            NSData *data = [pb dataForType:avail];
+            if (data && data.length > 0) {
+                uint8_t *rgb = mtl_image_decode_bytes((const uint8_t *)data.bytes, (size_t)data.length, align_px, max_pixels, out_w, out_h);
+                if (rgb) return rgb;
+            }
+        }
+
+        // 2. Fallback: NSImage object on pasteboard (handles WebP, HEIC, etc.)
+        NSArray *objs = [pb readObjectsForClasses:@[[NSImage class]] options:nil];
+        if (objs && objs.count > 0) {
+            NSImage *nsImg = objs[0];
+            CGImageRef cgImg = [nsImg CGImageForProposedRect:NULL context:nil hints:nil];
+            if (cgImg) {
+                return render_cgimage_rgb(cgImg, align_px, max_pixels, out_w, out_h);
+            }
+        }
+
+        // 3. Fallback: Finder-copied file URL pointing to an image file
+        NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        if (urls && urls.count > 0) {
+            NSURL *u = urls[0];
+            if (u.isFileURL && u.path) {
+                return mtl_image_decode_file([u.path UTF8String], align_px, max_pixels, out_w, out_h);
+            }
+        }
+        return NULL;
+    }
+}
+
+void mtl_image_free(uint8_t *rgb) {
+    if (rgb) free(rgb);
 }

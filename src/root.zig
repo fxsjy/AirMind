@@ -9,6 +9,7 @@ pub const expert_cache = @import("expert_cache.zig");
 pub const agent = @import("agent.zig");
 pub const server = @import("server.zig");
 pub const metal = if (builtin.os.tag == .macos) @import("metal.zig") else void;
+pub const vision = if (builtin.os.tag == .macos) @import("vision.zig") else void;
 
 test {
     _ = gguf;
@@ -19,4 +20,5 @@ test {
     _ = expert_cache;
     _ = agent;
     _ = server;
+    if (builtin.os.tag == .macos) _ = vision;
 }

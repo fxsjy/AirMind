@@ -335,6 +335,11 @@ pub const MetalEngine = struct {
     pos: usize = 0,
     bank: u1 = 0, // Active recurrent state bank (0 or 1) for zero-copy speculative commit/rollback!
     tok_history: []u32,
+    embed_override: ?struct {
+        start_pos: usize,
+        n_tokens: usize,
+        data: []const f32, // [n_tokens * n_embd]
+    } = null,
 
     // Non-overlapping zero-copy Shard 0 regions (skips unused blk.40 MTP & CPU-resident token_embd!)
     regions: [8]?GpuRegion,
@@ -3208,6 +3213,14 @@ pub const MetalEngine = struct {
         }
     }
 
+    pub fn setEmbeddingOverride(self: *MetalEngine, start_pos: usize, n_tokens: usize, data: []const f32) void {
+        self.embed_override = .{ .start_pos = start_pos, .n_tokens = n_tokens, .data = data };
+    }
+
+    pub fn clearEmbeddingOverride(self: *MetalEngine) void {
+        self.embed_override = null;
+    }
+
     pub fn forwardPrefillChunk(self: *MetalEngine, tokens: []const u32, compute_last_logits: bool) !struct { argmax_id: u32, gpu_seconds: f64 } {
         const M = tokens.len;
         std.debug.assert(M >= 1 and M <= self.maxPrefillChunk());
@@ -3262,7 +3275,18 @@ pub const MetalEngine = struct {
                     while (m < task.end_m) : (m += 1) {
                         const tok_id = task.tokens[m];
                         const dst_m = task.res_ptr + m * task.hc_dim;
-                        quant.dequantizeRow(task.eng.tok_embd_cpu.ggml_type, task.eng.tok_embd_cpu.rowBytes(tok_id), dst_m[0..ne]);
+                        const abs_pos = task.base_pos + m;
+                        var used_ov = false;
+                        if (task.eng.embed_override) |ov| {
+                            if (abs_pos >= ov.start_pos and abs_pos < ov.start_pos + ov.n_tokens) {
+                                const oi = abs_pos - ov.start_pos;
+                                @memcpy(dst_m[0..ne], ov.data[oi * ne ..][0..ne]);
+                                used_ov = true;
+                            }
+                        }
+                        if (!used_ov) {
+                            quant.dequantizeRow(task.eng.tok_embd_cpu.ggml_type, task.eng.tok_embd_cpu.rowBytes(tok_id), dst_m[0..ne]);
+                        }
                         for (1..hm) |s| @memcpy(dst_m[s * ne ..][0..ne], dst_m[0..ne]);
                         if (task.eng.ple_tok_embd) |ple_tbl| {
                             var rows: [32]u64 = @splat(0);

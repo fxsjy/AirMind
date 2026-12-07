@@ -826,8 +826,9 @@ pub const Session = struct {
             std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
         if (prompt_will_reuse) return false;
 
-        // Preserve any existing long active conversation in `saved_snap` before loading prefix cache.
-        if (self.enable_snapshots and self.fed_tokens.items.len > self.saved_tokens.items.len and self.fed_tokens.items.len >= 512) {
+        // Preserve the most recent active long conversation (>= 1024 tok) in `saved_snap` before loading prefix cache,
+        // so an obsolete longer previous session never prevents saving the current active conversation!
+        if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) {
             if (self.gpu_eng.?.saveSnapshot(self.allocator)) |snap| {
                 if (self.saved_snap) |*old| old.deinit(self.allocator);
                 self.saved_snap = snap;
@@ -1049,8 +1050,10 @@ pub const Session = struct {
                         while (m_s < lim_s and self.saved_tokens.items[m_s] == full_prompt_ids[m_s]) : (m_s += 1) {}
                         std.debug.print("[airmind-serve] saved_snap diff at tok {d}/{d} (new={d})\n", .{ m_s, self.saved_tokens.items.len, full_prompt_ids.len });
                     }
-                    // Save current active state into background slot if it's at least as long as saved
-                    if (self.fed_tokens.items.len > 0 and self.fed_tokens.items.len >= self.saved_tokens.items.len) {
+                    // Always preserve the most recent active long conversation (>= 1024 tok) in `saved_snap`
+                    // when a short background request (e.g. Claude Code 200-tok helper) interrupts it,
+                    // even if `saved_snap` previously held an older, longer finished session!
+                    if (self.fed_tokens.items.len >= 1024 or (self.fed_tokens.items.len > 0 and self.fed_tokens.items.len >= self.saved_tokens.items.len)) {
                         if (self.saved_snap) |*old| old.deinit(self.allocator);
                         self.saved_snap = try eng.saveSnapshot(self.allocator);
                         self.saved_tokens.clearRetainingCapacity();
@@ -1202,8 +1205,8 @@ pub const Session = struct {
             stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
-            // Checkpoint the pre-decode state for long prompts in `serve` mode (keeps largest conversation's prefix safe!)
-            if (self.enable_snapshots and self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len) {
+            // Checkpoint the pre-decode state for the active long conversation (>= 1024 tok) in `serve` mode!
+            if (self.enable_snapshots and (self.fed_tokens.items.len >= 1024 or (self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len))) {
                 if (self.prompt_snap) |*old| old.deinit(self.allocator);
                 self.prompt_snap = try eng.saveSnapshot(self.allocator);
                 self.prompt_tokens_snap.clearRetainingCapacity();

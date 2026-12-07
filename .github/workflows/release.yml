@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,6 +45,9 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
           cp zig-out/bin/airmind "$STAGE/airmind"
+          SDK_VER="$(xcrun --show-sdk-version || echo 15.0)"
+          vtool -set-build-version macos 14.0 "${SDK_VER}" -replace -output "$STAGE/airmind" "$STAGE/airmind"
+          codesign --force --sign - "$STAGE/airmind"
           cp LICENSE README.md "$STAGE/"
           tar -czf "${ASSET}" -C "$STAGE" airmind LICENSE README.md
           shasum -a 256 "${ASSET}" | tee "${ASSET}.sha256"

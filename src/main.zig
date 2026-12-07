@@ -3,6 +3,29 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
+const AIRMIND_VERSION = "0.1.0";
+
+extern "c" fn system(command: [*:0]const u8) c_int;
+
+fn getEnvSlice(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const s = std.mem.sliceTo(raw, 0);
+    return if (s.len > 0) s else null;
+}
+
+/// Global model storage directory for Homebrew / system-wide installs (`$AIRMIND_HOME/models` or `~/.airmind/models`).
+fn resolveGlobalModelsDir(arena: std.mem.Allocator) !?[]const u8 {
+    if (getEnvSlice("AIRMIND_HOME")) |ah| {
+        const trimmed = std.mem.trimEnd(u8, ah, "/");
+        return try std.fmt.allocPrint(arena, "{s}/models", .{trimmed});
+    }
+    if (getEnvSlice("HOME")) |home| {
+        const trimmed = std.mem.trimEnd(u8, home, "/");
+        return try std.fmt.allocPrint(arena, "{s}/.airmind/models", .{trimmed});
+    }
+    return null;
+}
+
 const HostProfile = struct {
     mem_gib: u64,
     p_cores: usize,
@@ -78,48 +101,229 @@ const HostProfile = struct {
     }
 };
 
-/// Auto-discover local GGUF shards under `models/` when `-m` is omitted.
+/// Auto-discover local GGUF shards under `./models/` and global `~/.airmind/models/` when `-m` is omitted.
 /// On <=18 GiB Macs, prefers full-resident `UD-IQ2_XXS` for zero-swap speed; pass `--iq4` for 4-bit streaming.
 fn discoverDefaultShards(arena: std.mem.Allocator, io: Io, out_paths: *std.ArrayList([]const u8), prefer_iq2: bool) !void {
-    const candidates_iq2 = [_][]const u8{
-        "models/Qwen4-35B-A3B-UD-IQ2_XXS",
-        "models/Qwen4-35B-A3B-UD-IQ4_XS",
-        "models",
-    };
-    const candidates_iq4 = [_][]const u8{
-        "models/Qwen4-35B-A3B-UD-IQ4_XS",
-        "models/Qwen4-35B-A3B-UD-IQ2_XXS",
-        "models",
-    };
-    const candidates = if (prefer_iq2) &candidates_iq2 else &candidates_iq4;
-    for (candidates) |dir_path| {
-        var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
-        defer dir.close(io);
-        var has_partial = false;
-        var it0 = dir.iterate();
-        while (try it0.next(io)) |entry| {
-            if (std.mem.endsWith(u8, entry.name, ".aria2")) {
-                has_partial = true;
-                break;
-            }
-        }
-        if (has_partial) continue;
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, "models");
+    if (try resolveGlobalModelsDir(arena)) |global_dir| {
+        try roots.append(arena, global_dir);
+    }
 
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf")) {
-                const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
-                try out_paths.append(arena, full);
+    const subdirs_iq2 = [_][]const u8{
+        "Qwen4-35B-A3B-UD-IQ2_XXS",
+        "Qwen4-35B-A3B-UD-IQ4_XS",
+        "",
+    };
+    const subdirs_iq4 = [_][]const u8{
+        "Qwen4-35B-A3B-UD-IQ4_XS",
+        "Qwen4-35B-A3B-UD-IQ2_XXS",
+        "",
+    };
+    const subdirs = if (prefer_iq2) &subdirs_iq2 else &subdirs_iq4;
+
+    for (roots.items) |root| {
+        for (subdirs) |sub| {
+            const dir_path = if (sub.len == 0)
+                root
+            else
+                try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, sub });
+
+            var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+            defer dir.close(io);
+            var has_partial = false;
+            var it0 = dir.iterate();
+            while (try it0.next(io)) |entry| {
+                if (std.mem.endsWith(u8, entry.name, ".aria2")) {
+                    has_partial = true;
+                    break;
+                }
+            }
+            if (has_partial) continue;
+
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf")) {
+                    const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
+                    try out_paths.append(arena, full);
+                }
+            }
+            if (out_paths.items.len > 0) {
+                std.mem.sort([]const u8, out_paths.items, {}, struct {
+                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.lessThan);
+                return;
             }
         }
-        if (out_paths.items.len > 0) {
-            std.mem.sort([]const u8, out_paths.items, {}, struct {
-                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.order(u8, a, b) == .lt;
-                }
-            }.lessThan);
+    }
+}
+
+fn appendShellSingleQuoted(arena: std.mem.Allocator, dst: *std.ArrayList(u8), s: []const u8) !void {
+    try dst.append(arena, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try dst.appendSlice(arena, "'\\''");
+        } else {
+            try dst.append(arena, ch);
+        }
+    }
+    try dst.append(arena, '\'');
+}
+
+fn isShardReady(io: Io, path: []const u8, min_bytes: u64, arena: std.mem.Allocator) bool {
+    const partial = std.fmt.allocPrint(arena, "{s}.aria2", .{path}) catch return false;
+    if (Io.Dir.cwd().statFile(io, partial, .{})) |_| return false else |_| {}
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.size >= min_bytes;
+}
+
+fn fetchShardWithTool(arena: std.mem.Allocator, io: Io, out: *Io.Writer, url: []const u8, dst: []const u8, min_bytes: u64, dry_run: bool) !void {
+    if (isShardReady(io, dst, min_bytes, arena)) {
+        const st = Io.Dir.cwd().statFile(io, dst, .{}) catch unreachable;
+        try out.print("[AirMind] Already present, skipping: {s} ({d} MiB)\n", .{ dst, st.size / (1024 * 1024) });
+        try out.flush();
+        return;
+    }
+    if (dry_run) {
+        try out.print("[AirMind] [dry-run] Would download: {s} <- {s}\n", .{ dst, url });
+        try out.flush();
+        return;
+    }
+
+    const parent = std.fs.path.dirname(dst) orelse ".";
+    const base = std.fs.path.basename(dst);
+    try Io.Dir.cwd().createDirPath(io, parent);
+
+    try out.print("[AirMind] Downloading: {s}\n", .{dst});
+    try out.flush();
+
+    var cmd: std.ArrayList(u8) = .empty;
+    try cmd.appendSlice(arena, "if command -v aria2c >/dev/null 2>&1; then aria2c -c -x 16 -s 16 -k 16M --summary-interval=5 -d ");
+    try appendShellSingleQuoted(arena, &cmd, parent);
+    try cmd.appendSlice(arena, " -o ");
+    try appendShellSingleQuoted(arena, &cmd, base);
+    try cmd.append(arena, ' ');
+    try appendShellSingleQuoted(arena, &cmd, url);
+    try cmd.appendSlice(arena, "; else curl -fL -C - --progress-bar -o ");
+    try appendShellSingleQuoted(arena, &cmd, dst);
+    try cmd.append(arena, ' ');
+    try appendShellSingleQuoted(arena, &cmd, url);
+    try cmd.appendSlice(arena, "; fi");
+    try cmd.append(arena, 0);
+
+    const rc = system(@ptrCast(cmd.items.ptr));
+    if (rc != 0) {
+        try out.print("[AirMind] Error: download failed (exit={d}). You can re-run `airmind setup` to resume.\n", .{rc});
+        try out.flush();
+        return error.DownloadFailed;
+    }
+}
+
+fn hardlinkOrFetchShard2(
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    src_other: []const u8,
+    dst: []const u8,
+    url: []const u8,
+    min_bytes: u64,
+    dry_run: bool,
+) !void {
+    if (isShardReady(io, dst, min_bytes, arena)) {
+        const st = Io.Dir.cwd().statFile(io, dst, .{}) catch unreachable;
+        try out.print("[AirMind] Already present, skipping: {s} ({d} MiB)\n", .{ dst, st.size / (1024 * 1024) });
+        try out.flush();
+        return;
+    }
+    if (isShardReady(io, src_other, min_bytes, arena)) {
+        if (dry_run) {
+            try out.print("[AirMind] [dry-run] Would hardlink identical Shard 2: {s} -> {s}\n", .{ dst, src_other });
+            try out.flush();
             return;
         }
+        const parent = std.fs.path.dirname(dst) orelse ".";
+        try Io.Dir.cwd().createDirPath(io, parent);
+        var cmd: std.ArrayList(u8) = .empty;
+        try cmd.appendSlice(arena, "ln -f ");
+        try appendShellSingleQuoted(arena, &cmd, src_other);
+        try cmd.append(arena, ' ');
+        try appendShellSingleQuoted(arena, &cmd, dst);
+        try cmd.append(arena, 0);
+        if (system(@ptrCast(cmd.items.ptr)) == 0) {
+            try out.print("[AirMind] Hardlinked identical Shard 2 (Engram PLE table): {s}\n", .{dst});
+            try out.flush();
+            return;
+        }
+    }
+    try fetchShardWithTool(arena, io, out, url, dst, min_bytes, dry_run);
+}
+
+fn runBuiltinSetup(
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    host_prof: HostProfile,
+    mode_arg: []const u8,
+    dry_run: bool,
+    dir_override: ?[]const u8,
+) !void {
+    const models_dir = if (dir_override) |d|
+        std.mem.trimEnd(u8, d, "/")
+    else
+        (try resolveGlobalModelsDir(arena)) orelse "models";
+
+    const hf_base = std.mem.trimEnd(u8, getEnvSlice("HF_ENDPOINT") orelse "https://huggingface.co", "/");
+    const want_iq2 = std.mem.eql(u8, mode_arg, "iq2") or std.mem.eql(u8, mode_arg, "all") or
+        (std.mem.eql(u8, mode_arg, "auto") and host_prof.mem_gib <= 18);
+    const want_iq4 = std.mem.eql(u8, mode_arg, "iq4") or std.mem.eql(u8, mode_arg, "all") or
+        (std.mem.eql(u8, mode_arg, "auto") and host_prof.mem_gib > 18);
+    const want_mmproj = std.mem.eql(u8, mode_arg, "mmproj") or std.mem.eql(u8, mode_arg, "all") or
+        std.mem.eql(u8, mode_arg, "auto");
+
+    try out.print("[AirMind] Detected {d} GiB unified memory ({s}) | preset: {s} | target dir: {s}\n", .{
+        host_prof.mem_gib,
+        host_prof.chipName(),
+        if (want_iq2 and want_iq4)
+            "iq2 + iq4 + vision mmproj"
+        else if (want_iq2)
+            (if (want_mmproj) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj (858 MiB)" else "UD-IQ2_XXS (2-bit, ~21 GiB)")
+        else if (want_iq4)
+            (if (want_mmproj) "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj (858 MiB)" else "UD-IQ4_XS (4-bit, ~30 GiB)")
+        else
+            "vision mmproj-F16.gguf (858 MiB)",
+        models_dir,
+    });
+    try out.flush();
+
+    const iq2_s1_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", .{models_dir});
+    const iq2_s2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", .{models_dir});
+    const iq4_s1_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{models_dir});
+    const iq4_s2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", .{models_dir});
+    const mmproj_dst = try std.fmt.allocPrint(arena, "{s}/mmproj-F16.gguf", .{models_dir});
+
+    const iq2_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", .{hf_base});
+    const iq2_s2_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", .{hf_base});
+    const iq4_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{hf_base});
+    const iq4_s2_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", .{hf_base});
+    const mmproj_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf", .{hf_base});
+
+    if (want_iq2) {
+        try fetchShardWithTool(arena, io, out, iq2_s1_url, iq2_s1_dst, 10_000_000_000, dry_run);
+        try hardlinkOrFetchShard2(arena, io, out, iq4_s2_dst, iq2_s2_dst, iq2_s2_url, 10_000_000_000, dry_run);
+    }
+    if (want_iq4) {
+        try fetchShardWithTool(arena, io, out, iq4_s1_url, iq4_s1_dst, 18_000_000_000, dry_run);
+        try hardlinkOrFetchShard2(arena, io, out, iq2_s2_dst, iq4_s2_dst, iq4_s2_url, 10_000_000_000, dry_run);
+    }
+    if (want_mmproj) {
+        try fetchShardWithTool(arena, io, out, mmproj_url, mmproj_dst, 850_000_000, dry_run);
+    }
+
+    if (!dry_run) {
+        try out.print("[AirMind] Setup complete! Run `airmind` anywhere to launch the local coding agent.\n", .{});
+        try out.flush();
     }
 }
 
@@ -144,12 +348,47 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "help")) {
         try printUsage(out);
         return;
+    } else if (std.mem.eql(u8, args[1], "-v") or std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "version")) {
+        try out.print("airmind {s}\n", .{AIRMIND_VERSION});
+        return;
     } else if (std.mem.startsWith(u8, args[1], "-")) {
         cmd = "agent";
         arg_start = 1;
     } else {
         cmd = args[1];
         arg_start = 2;
+    }
+
+    if (std.mem.eql(u8, cmd, "setup")) {
+        const host_prof = HostProfile.detect();
+        var mode_arg: []const u8 = "auto";
+        var dry_run = false;
+        var dir_override: ?[]const u8 = null;
+        var si: usize = arg_start;
+        while (si < args.len) : (si += 1) {
+            const a = args[si];
+            if (std.mem.eql(u8, a, "--iq2") or std.mem.eql(u8, a, "iq2")) {
+                mode_arg = "iq2";
+            } else if (std.mem.eql(u8, a, "--iq4") or std.mem.eql(u8, a, "iq4")) {
+                mode_arg = "iq4";
+            } else if (std.mem.eql(u8, a, "--mmproj") or std.mem.eql(u8, a, "mmproj") or std.mem.eql(u8, a, "vision")) {
+                mode_arg = "mmproj";
+            } else if (std.mem.eql(u8, a, "--all") or std.mem.eql(u8, a, "all")) {
+                mode_arg = "all";
+            } else if (std.mem.eql(u8, a, "auto")) {
+                mode_arg = "auto";
+            } else if (std.mem.eql(u8, a, "--dry-run")) {
+                dry_run = true;
+            } else if (std.mem.eql(u8, a, "--dir") and si + 1 < args.len) {
+                si += 1;
+                dir_override = args[si];
+            } else {
+                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                return;
+            }
+        }
+        try runBuiltinSetup(arena, io, out, host_prof, mode_arg, dry_run, dir_override);
+        return;
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {
@@ -328,7 +567,7 @@ pub fn main(init: std.process.Init) !void {
             try discoverDefaultShards(arena, io, &shard_paths, prefer_iq2);
         }
         if (shard_paths.items.len == 0) {
-            try out.print("Error: no GGUF found in models/; pass -m <shard.gguf>.\n", .{});
+            try out.print("No GGUF model found in ./models or ~/.airmind/models.\nRun `airmind setup` to download the recommended model for this Mac (or pass -m <shard.gguf>).\n", .{});
             return;
         }
 
@@ -860,8 +1099,38 @@ pub fn main(init: std.process.Init) !void {
             try discoverDefaultShards(arena, io, &model_paths, prefer_iq2);
         }
         if (model_paths.items.len == 0) {
-            try out.print("No GGUF model found under models/.\nRun `zig build setup` to automatically download the recommended model for this machine (or pass -m <shard.gguf>).\n", .{});
-            return;
+            const global_dir = (try resolveGlobalModelsDir(arena)) orelse "models";
+            const rec_label: []const u8 = if (prefer_iq2) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj" else "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj";
+            if (builtin.os.tag != .windows and std.c.isatty(0) != 0) {
+                try out.print(
+                    "No Qwen4-35B-A3B model shards found in ./models or {s}.\n" ++
+                        "Detected {d} GiB RAM ({s}) -> recommended model: {s}\n" ++
+                        "Download it now into {s}? [Y/n]: ",
+                    .{ global_dir, host_prof.mem_gib, host_prof.chipName(), rec_label, global_dir },
+                );
+                try out.flush();
+                var in_buf: [64]u8 = undefined;
+                var in_r: Io.File.Reader = .init(.stdin(), io, &in_buf);
+                const r = &in_r.interface;
+                var first_b: u8 = '\n';
+                while (true) {
+                    const b = r.takeByte() catch break;
+                    if (b == '\n') break;
+                    if (first_b == '\n' and b != ' ' and b != '\t' and b != '\r') first_b = b;
+                }
+                if (first_b == '\n' or first_b == 'y' or first_b == 'Y') {
+                    try runBuiltinSetup(arena, io, out, host_prof, "auto", false, null);
+                    try discoverDefaultShards(arena, io, &model_paths, prefer_iq2);
+                }
+            }
+            if (model_paths.items.len == 0) {
+                try out.print(
+                    "No GGUF model found under ./models or {s}.\n" ++
+                        "Run `airmind setup` to automatically download {s} for this Mac (or pass -m <shard.gguf>).\n",
+                    .{ global_dir, rec_label },
+                );
+                return;
+            }
         }
 
         const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
@@ -1017,34 +1286,37 @@ fn printTop5Logits(tok: *const airmind.tokenizer.Tokenizer, logits: []const f32,
 
 fn printUsage(out: *Io.Writer) !void {
     try out.print(
-        \\AirMind - From-scratch Zig + Metal GPU inference engine for Qwen4-35B-A3B
+        \\AirMind {s} - From-scratch Zig + Metal GPU inference engine for Qwen4-35B-A3B
         \\
-        \\Usage (auto-detects Apple Silicon RAM/P-cores and local models/ shards when -m is omitted):
+        \\Usage (auto-detects Apple Silicon RAM/P-cores and ./models or ~/.airmind/models shards):
         \\  airmind [options]                     Launch built-in local coding agent directly (default!)
+        \\  airmind setup [--iq2|--iq4|--dry-run] Download optimal Qwen4-35B-A3B shards for this Mac into ~/.airmind/models
         \\  airmind agent / repl [options]        Same as bare `airmind` (interactive agent REPL)
-        \\  airmind serve [--port 8080] [options] OpenAI-compatible HTTP server (SSE + tools + prefix cache)
+        \\  airmind serve [--port 8080] [options] OpenAI & Anthropic (/v1/messages) HTTP server
         \\  airmind chat  -p "<message>" [options] Single-turn chat
         \\  airmind run   -p "<prompt>"  [options] Raw text completion
         \\  airmind inspect <shard1.gguf> [shard2.gguf ...]
         \\  airmind tokenize <shard1.gguf> <text>
+        \\  airmind --version
         \\
         \\Common options (optional — sensible defaults chosen automatically for this machine):
-        \\  -m <path.gguf>    Model shard path (repeatable; omitted = auto-discover under models/)
-        \\  -c <ctx>          Context window (auto: 12K on 16 GiB, 16K on 24-32 GiB, 64K on >=36 GiB; Q8_0 KV)
-        \\  -n <tokens>       Max tokens to generate per turn (auto: 1024 repl/serve, 512 chat/run)
-        \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS
-        \\  --deep            Enable 320-token bounded <think> reasoning mode
+        \\  -m <path.gguf>    Model shard path (repeatable; omitted = auto-discover under ./models or ~/.airmind/models)
+        \\  -c <ctx>          Context window (auto: 24K on 16 GiB, 32K on 24-32 GiB, 128K on >=36 GiB; Q8_0 KV)
+        \\  -n <tokens>       Max tokens per turn (auto: 8192 on <=32 GiB, 16384 on >=36 GiB in repl/serve)
+        \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS (default >=24 GiB)
+        \\  --low-think       Balanced Qwen4 low-effort thinking (default on >=36 GiB REPL; 384-tok budget)
+        \\  --think/--no-think Toggle full Qwen4 <think> reasoning on/off
+        \\  --deep            Enable 512-token bounded high-effort <think> reasoning mode
         \\  --agent/--no-agent Toggle built-in agent tools in repl (default: on in repl/agent)
         \\  --yolo            Auto-approve mutating tools (write_file/edit_file/run_shell) in repl
-        \\  --think/--no-think Toggle Qwen4 <think> reasoning (default: --no-think)
-        \\  --think-budget <N> Enable bounded <think> that auto-closes </think> after N tokens
-        \\  --min-p <f>       Min-P sampling noise filter (auto: 0.05 on IQ2)
-        \\  --repeat-penalty <f> Sliding-window repetition penalty (auto: 1.05 on IQ2)
-        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (default: off)
-        \\  --temp <f>        Sampling temperature (default: 0.0 greedy, 0.4 on IQ2 repl)
+        \\  --think-budget <N> Cap <think> reasoning tokens before cleanly closing </think>
+        \\  --min-p <f>       Min-P sampling noise filter (auto: 0.05)
+        \\  --repeat-penalty <f> Sliding-window repetition penalty (auto: 1.05 on IQ2, 1.02 on IQ4)
+        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (auto: on >=36 GiB, off <=32 GiB)
+        \\  --temp <f>        Sampling temperature (auto: 0.45 on IQ2, 0.60 on IQ4 in repl/serve)
         \\  --cache-mb <MiB>  Override GPU Expert LRU cache budget (auto-enabled for 4-bit models > RAM)
         \\  --turbo/--no-turbo Zero-Amputation soft-threshold 4-bit mode (default: on in repl/agent)
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
-    , .{});
+    , .{AIRMIND_VERSION});
 }

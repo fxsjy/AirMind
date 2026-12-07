@@ -45,6 +45,27 @@ AirMind compiles to a single native binary with **zero external runtime dependen
 
 ## Quick Start
 
+### Option 1: Install via Homebrew (Recommended — Apple Silicon, no Zig required)
+
+```zsh
+brew install fxsjy/tap/airmind
+
+# First launch auto-detects your Mac's RAM and downloads the optimal model into ~/.airmind/models
+# (<=18 GiB RAM -> IQ2_XXS; >=24 GiB RAM -> 4-bit IQ4_XS; supports HF_ENDPOINT mirror env)
+airmind
+```
+
+Or pre-download models explicitly before launching:
+
+```zsh
+airmind setup            # Auto-detect RAM -> download optimal model + vision mmproj into ~/.airmind/models
+airmind setup --iq2      # Force 2-bit UD-IQ2_XXS
+airmind setup --iq4      # Force 4-bit UD-IQ4_XS (hardlinks shared Shard 2 if IQ2 exists)
+airmind setup --mmproj   # Download optional 858 MiB Qwen4 vision projector only
+```
+
+### Option 2: Build from Source (Zig `0.17.1`)
+
 ```zsh
 # One command: builds ReleaseFast binary + auto-downloads optimal model for your Mac's RAM
 # (<=18 GiB RAM -> IQ2_XXS; >=24 GiB RAM -> 4-bit IQ4_XS)

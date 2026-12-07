@@ -469,18 +469,35 @@ pub const VisionEncoder = struct {
     }
 };
 
-/// Discover `mmproj-F16.gguf` (or `mmproj-BF16.gguf` / `mmproj-F32.gguf`) next to the model or in `models/`.
+/// Discover `mmproj-F16.gguf` (or `mmproj-BF16.gguf`) in `./models/`, `$AIRMIND_HOME/models/`, or `~/.airmind/models/`.
 pub fn discoverMmprojPath(allocator: Allocator, io: Io) ?[]u8 {
-    const candidates = [_][]const u8{
-        "models/mmproj-F16.gguf",
-        "models/Qwen4-35B-A3B-UD-IQ4_XS/mmproj-F16.gguf",
-        "models/Qwen4-35B-A3B-UD-IQ2_XXS/mmproj-F16.gguf",
-        "models/mmproj-BF16.gguf",
+    const subpaths = [_][]const u8{
+        "mmproj-F16.gguf",
+        "Qwen4-35B-A3B-UD-IQ4_XS/mmproj-F16.gguf",
+        "Qwen4-35B-A3B-UD-IQ2_XXS/mmproj-F16.gguf",
+        "mmproj-BF16.gguf",
     };
-    for (candidates) |p| {
-        if (Io.Dir.cwd().access(io, p, .{})) |_| {
-            return allocator.dupe(u8, p) catch null;
-        } else |_| {}
+    for (subpaths) |sub| {
+        const local = std.fmt.allocPrint(allocator, "models/{s}", .{sub}) catch continue;
+        if (Io.Dir.cwd().access(io, local, .{})) |_| return local else |_| allocator.free(local);
+    }
+    const global_root: ?[]u8 = blk: {
+        if (std.c.getenv("AIRMIND_HOME")) |ah| {
+            const s = std.mem.trimEnd(u8, std.mem.sliceTo(ah, 0), "/");
+            if (s.len > 0) break :blk std.fmt.allocPrint(allocator, "{s}/models", .{s}) catch null;
+        }
+        if (std.c.getenv("HOME")) |home| {
+            const s = std.mem.trimEnd(u8, std.mem.sliceTo(home, 0), "/");
+            if (s.len > 0) break :blk std.fmt.allocPrint(allocator, "{s}/.airmind/models", .{s}) catch null;
+        }
+        break :blk null;
+    };
+    if (global_root) |gr| {
+        defer allocator.free(gr);
+        for (subpaths) |sub| {
+            const full = std.fmt.allocPrint(allocator, "{s}/{s}", .{ gr, sub }) catch continue;
+            if (Io.Dir.cwd().access(io, full, .{})) |_| return full else |_| allocator.free(full);
+        }
     }
     return null;
 }

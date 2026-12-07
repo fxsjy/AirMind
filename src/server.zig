@@ -2667,7 +2667,7 @@ pub fn runRepl(
                                 break :blk_ve null;
                             };
                         } else {
-                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: ./scripts/download_models.sh mmproj{s}\n", .{ th.gold_b, th.reset });
+                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: airmind setup --mmproj{s}\n", .{ th.gold_b, th.reset });
                         }
                     }
                     if (vis_enc) |*ve| {
@@ -2939,7 +2939,7 @@ pub fn runRepl(
                                 break :blk_ve2 null;
                             };
                         } else {
-                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: ./scripts/download_models.sh mmproj{s}\n", .{ th.gold_b, th.reset });
+                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: airmind setup --mmproj{s}\n", .{ th.gold_b, th.reset });
                         }
                     }
                     if (vis_enc) |*ve| {

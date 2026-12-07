@@ -3401,14 +3401,15 @@ pub fn runRepl(
                     try out.flush();
                     try history.append(allocator, .{
                         .role = "assistant",
-                        .content = try allocator.dupe(u8, "(previous draft was truncated or repetitive; rewriting concisely)"),
+                        .content = try allocator.dupe(u8, "(previous attempt got stuck in a repetition loop and was cancelled)"),
                     });
                     try history.append(allocator, .{
                         .role = "user",
-                        .content = try allocator.dupe(u8, "Please rewrite cleanly and concisely (~80-110 lines, under 3.5 KB, no repetitive SVG paths) so it completes in one write_file call."),
+                        .content = try allocator.dupe(u8, "Your previous response got stuck repeating itself. Please answer my previous request directly and concisely in the same language, without repetitive lists or patterns."),
                     });
                     synced_hist_len = 0;
                     need_close_assistant = false;
+                    interrupt_close_prefix = "";
                     continue;
                 }
                 if (in_tool_call and (std.mem.eql(u8, st.finish_reason, "length") or hit_repeat)) {

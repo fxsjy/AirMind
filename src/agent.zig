@@ -62,7 +62,7 @@ fn formatEpochDate(buf: *[16]u8, epoch_sec: i64, include_year: bool) []const u8 
 
 /// Compact Qwen4-native OpenAI function schemas for the built-in local coding + web agent.
 pub const AGENT_TOOLS_JSON = [_][]const u8{
-    "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files (with file sizes) and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast structural outline (header comments, classes, structs, functions, headings + line numbers) for a single file OR an entire directory. Use this FIRST to understand a codebase with 10x fewer tokens before calling read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files when path is a directory, 1..40 (default 20)\"}}}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 200 (default 60)\"}},\"required\":[\"path\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"}},\"required\":[\"pattern\"]}}}",
@@ -107,7 +107,7 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
         "\nRules:\n" ++
             "- Reply directly, concisely, and in the user's language (no meta-commentary about instructions).\n" ++
             "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
-            "- For codebase exploration, use read_outline and grep_files before read_file; prefer file tools over run_shell for reading.\n" ++
+            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading.\n" ++
             "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
     );
     return buf.toOwnedSlice(allocator);
@@ -266,7 +266,21 @@ fn listDirRec(
         defer allocator.free(disp);
 
         try out.appendSlice(allocator, disp);
-        if (item.is_dir) try out.append(allocator, '/');
+        if (item.is_dir) {
+            try out.append(allocator, '/');
+        } else if (dir.statFile(io, item.name, .{})) |st| {
+            var sbuf: [32]u8 = undefined;
+            const sz = st.size;
+            const sz_str = if (sz >= 1024 * 1024 * 1024)
+                std.fmt.bufPrint(&sbuf, " ({d:.1} GB)", .{@as(f64, @floatFromInt(sz)) / (1024.0 * 1024.0 * 1024.0)}) catch ""
+            else if (sz >= 1024 * 1024)
+                std.fmt.bufPrint(&sbuf, " ({d:.1} MB)", .{@as(f64, @floatFromInt(sz)) / (1024.0 * 1024.0)}) catch ""
+            else if (sz >= 1024)
+                std.fmt.bufPrint(&sbuf, " ({d} KB)", .{sz / 1024}) catch ""
+            else
+                std.fmt.bufPrint(&sbuf, " ({d} B)", .{sz}) catch "";
+            try out.appendSlice(allocator, sz_str);
+        } else |_| {}
         try out.append(allocator, '\n');
         count.* += 1;
 

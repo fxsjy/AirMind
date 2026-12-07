@@ -7,8 +7,35 @@ const qwen4 = @import("qwen4.zig");
 const expert_cache = @import("expert_cache.zig");
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 const MADV_WILLNEED_MACOS: c_int = 3;
 const MADV_DONTNEED_MACOS: c_int = 4;
+
+fn getPhysicalRamBytes() usize {
+    var mem: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (sysctlbyname("hw.memsize", &mem, &len, null, 0) == 0 and mem > 0) {
+        return @intCast(mem);
+    }
+    return 0;
+}
+
+/// Compute the maximum Shard-0 trunk weight size allowed for zero-copy full-resident mode.
+/// On macOS VMs (e.g. Apple Virtualization.framework / Paravirtual GPU) and some 16 GiB Macs,
+/// `recommendedMaxWorkingSetSize` is conservatively reported as 8–10.67 GiB (50–67% of RAM),
+/// causing the 10.33 GiB `UD-IQ2_XXS` model to fall back into disk streaming even with 6+ GiB
+/// of free unified RAM. Using `max(working_set - 1200 MiB, phys_ram * 70%)` when `working_set >= 8 GiB`
+/// keeps `UD-IQ2_XXS` full-resident on 16 GiB physical & virtual Macs while keeping 18.6 GiB `IQ4_XS`
+/// safely in streaming mode on <=24 GiB Macs.
+fn computeSafeResidentLimit(working_set: usize, phys_ram: usize) usize {
+    const ws_limit = if (working_set > 1200 * 1024 * 1024) working_set - 1200 * 1024 * 1024 else working_set;
+    const min_ws_for_ram_override: usize = @as(usize, 8) * 1024 * 1024 * 1024;
+    if (phys_ram > 0 and working_set >= min_ws_for_ram_override) {
+        const ram_limit = (phys_ram * 70) / 100;
+        return @max(ws_limit, ram_limit);
+    }
+    return ws_limit;
+}
 
 const c = struct {
     pub const MtlCtx = opaque {};
@@ -541,7 +568,8 @@ pub const MetalEngine = struct {
             }
         }
 
-        const safe_resident_limit = if (working_set > 1200 * 1024 * 1024) working_set - 1200 * 1024 * 1024 else working_set;
+        const phys_ram = getPhysicalRamBytes();
+        const safe_resident_limit = computeSafeResidentLimit(working_set, phys_ram);
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
         const enable_mtp = enable_mtp_req;
 
@@ -870,8 +898,21 @@ pub const MetalEngine = struct {
             const dense_gib = @as(f64, @floatFromInt(dense_cursor)) / (1024.0 * 1024.0 * 1024.0);
             const cov_pct = 100.0 * @as(f64, @floatFromInt(num_slots)) / @as(f64, @floatFromInt(total_experts));
             std.debug.print(
-                "[airmind-metal] Device: {s} | STREAMING GPU EXPERT CACHE: dense={d:.2} GiB pinned | LRU cache={d:.2} GiB ({d}/{d} experts = {d:.1}%, {d} slab(s), {d} KiB/exp) | F_NOCACHE 8-thread NVMe\n",
-                .{ dev_name, dense_gib, cache_gib, num_slots, total_experts, cov_pct, n_slabs, layout.stride / 1024 },
+                "[airmind-metal] Device: {s} | STREAMING GPU EXPERT CACHE (trunk={d:.1} MiB > limit={d:.1} MiB, ws={d} MiB, ram={d} MiB): dense={d:.2} GiB pinned | LRU cache={d:.2} GiB ({d}/{d} experts = {d:.1}%, {d} slab(s), {d} KiB/exp) | F_NOCACHE 8-thread NVMe\n",
+                .{
+                    dev_name,
+                    @as(f64, @floatFromInt(total_trunk_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(safe_resident_limit)) / (1024.0 * 1024.0),
+                    working_set / (1024 * 1024),
+                    phys_ram / (1024 * 1024),
+                    dense_gib,
+                    cache_gib,
+                    num_slots,
+                    total_experts,
+                    cov_pct,
+                    n_slabs,
+                    layout.stride / 1024,
+                },
             );
         }
 
@@ -4519,4 +4560,34 @@ fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *Tens
     }
     std.log.err("Tensor {s} [{d}..{d}] not covered by any GPU region", .{ name, abs_start, abs_end });
     return error.OutOfBounds;
+}
+
+test "computeSafeResidentLimit keeps 10.33 GiB IQ2_XXS resident on 16 GiB physical & virtual Macs while streaming 18.6 GiB IQ4_XS" {
+    const gib: usize = 1024 * 1024 * 1024;
+    const mib: usize = 1024 * 1024;
+    const iq2_trunk: usize = 10579 * mib;
+    const iq4_trunk: usize = 18656 * mib;
+
+    // 16 GiB macOS VM (e.g. Paravirtual GPU reporting 10.67 GiB or 8 GiB working set)
+    const vm16_lim = computeSafeResidentLimit(10922 * mib, 16 * gib);
+    try std.testing.expect(iq2_trunk <= vm16_lim);
+    try std.testing.expect(iq4_trunk > vm16_lim);
+
+    const vm16_tight = computeSafeResidentLimit(8 * gib, 16 * gib);
+    try std.testing.expect(iq2_trunk <= vm16_tight);
+    try std.testing.expect(iq4_trunk > vm16_tight);
+
+    // 16 GiB physical M4 Mac (12 GiB working set)
+    const phys16_lim = computeSafeResidentLimit(12 * gib, 16 * gib);
+    try std.testing.expect(iq2_trunk <= phys16_lim);
+    try std.testing.expect(iq4_trunk > phys16_lim);
+
+    // 24 GiB Mac: IQ2 resident, IQ4 streaming
+    const mac24_lim = computeSafeResidentLimit(16 * gib, 24 * gib);
+    try std.testing.expect(iq2_trunk <= mac24_lim);
+    try std.testing.expect(iq4_trunk > mac24_lim);
+
+    // 48 GiB M4 Pro: IQ4 resident
+    const mac48_lim = computeSafeResidentLimit(38338 * mib, 48 * gib);
+    try std.testing.expect(iq4_trunk <= mac48_lim);
 }

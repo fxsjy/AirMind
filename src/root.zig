@@ -20,5 +20,8 @@ test {
     _ = expert_cache;
     _ = agent;
     _ = server;
-    if (builtin.os.tag == .macos) _ = vision;
+    if (builtin.os.tag == .macos) {
+        _ = metal;
+        _ = vision;
+    }
 }

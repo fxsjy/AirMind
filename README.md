@@ -98,13 +98,24 @@ zig build test                   # Run full unit test suite (Debug safety checks
 
 ---
 
-## Benchmarks (Apple M4 16 GiB, Qwen4-35B-A3B)
+## Benchmarks (Qwen4-35B-A3B)
+
+### Apple M4 Pro 48 GiB (14-core CPU / 20-core GPU, `ctx=131072`)
 
 | Mode | Memory Strategy | Prefill | Decode | Notes |
 | --- | --- | ---: | ---: | --- |
-| `UD-IQ2_XXS` (default 16 GiB) | 10.6 GiB RAM resident | 230–324 tok/s | 28–36 tok/s | Q8_0 KV + FlashAttention-2; ~40% free tokens via 0-MiB N-gram spec |
-| `UD-IQ4_XS --iq4` (16 GiB) | 1.94 GiB dense + 8.7 GiB GPU LRU | 74–120 tok/s | 15–18 tok/s | Soft-threshold 4-bit streaming, zero swap on 16 GiB |
-| Repeat agent startup | Disk KV+GDN snapshot | **15–55 ms** restore | — | Cold boot to interactive `Agent> ` in ~1s |
+| `UD-IQ4_XS` (default ≥24 GiB, 1K–16K ctx) | 18.6 GiB RAM resident | 650–717 tok/s | 42–48 tok/s | FP16 SGM GEMM + packed FP16 MoE (`BM=64`) + Q8_0 KV |
+| `UD-IQ4_XS` (46.5K long-context NIAH) | 18.6 GiB RAM resident | 646–652 tok/s | 38–41 tok/s | Native GPU QSA Lightning Indexer (`top_k=2048`), exact needle recall |
+| `UD-IQ2_XXS --iq2` (48 GiB) | 10.6 GiB RAM resident | 718–734 tok/s | 45–54 tok/s | 100% resident zero-copy; 4K–24K flat prefill |
+| Claude Code / Agent repeat startup | L1+L2 disk KV+GDN+QSA snapshot | **35–60 ms** restore | — | Restores ~9,900–11,100 static+repo tokens from disk instantly |
+
+### Apple M4 16 GiB (10-core GPU, `ctx=24576`)
+
+| Mode | Memory Strategy | Prefill | Decode | Notes |
+| --- | --- | ---: | ---: | --- |
+| `UD-IQ2_XXS` (default 16 GiB) | 10.6 GiB RAM resident | 230–324 tok/s | 28–36 tok/s | Q8_0 KV + GPU QSA Indexer + FlashAttention-2; ~40% free tokens via 0-MiB N-gram spec |
+| `UD-IQ4_XS --iq4` (16 GiB) | 1.96 GiB dense + GPU LRU cache | 74–120 tok/s | 15–18 tok/s | Soft-threshold 4-bit streaming, zero swap on 16 GiB |
+| Repeat agent startup | Disk KV+GDN+QSA snapshot | **15–55 ms** restore | — | Cold boot to interactive `Agent> ` in ~1s |
 
 ---
 

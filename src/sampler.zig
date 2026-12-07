@@ -40,21 +40,16 @@ pub const Sampler = struct {
         return self.sampleWithHistory(allocator, logits, &.{});
     }
 
-    pub fn sampleWithHistory(
-        self: *Sampler,
-        allocator: std.mem.Allocator,
+    /// Collect top `scan_k` candidates into a stack buffer (zero heap allocation, exact math!).
+    /// Computes the tightest mathematically lossless threshold from `min_p`, `temperature`, and `repeat_penalty`
+    /// so `repeat_penalty > 1.0` never degrades to sorting tens of thousands of low-prob tokens on CPU.
+    fn collectTopCandidates(
+        self: *const Sampler,
         logits: []const f32,
-        recent_tokens: []const u32,
-    ) !u32 {
-        if (self.isPureGreedy()) {
-            return argmax(logits);
-        }
-
-        const has_penalty = (recent_tokens.len > 0) and (self.cfg.repeat_penalty != 1.0 or self.cfg.presence_penalty != 0.0);
-        const base_k = if (self.cfg.top_k == 0) logits.len else self.cfg.top_k;
-        const scan_k = @min(logits.len, if (has_penalty) @max(base_k, @as(usize, 64)) else base_k);
-
-        // Pass 1: 8-wide SIMD max scan across all 248,320 logits (~0.07 ms!)
+        scan_k: usize,
+        has_penalty: bool,
+        out_buf: []Candidate,
+    ) usize {
         const Vec8 = @Vector(8, f32);
         var vmax: Vec8 = @splat(-std.math.inf(f32));
         var i_vec: usize = 0;
@@ -67,50 +62,84 @@ pub const Sampler = struct {
             if (logits[i_vec] > global_max) global_max = logits[i_vec];
         }
 
-        // Pass 2: Fast threshold filter (skip 99.95% of vocab whose logit is > 16.0 below max -> e^-16 < 1.2e-7!)
-        // When temp > 0 and min_p > 0, we can tighten the floor mathematically without losing a single candidate!
-        const safe_span: f32 = if (self.cfg.temperature > 0.0 and self.cfg.min_p > 0.0 and !has_penalty)
-            @min(@as(f32, 16.0), -@log(self.cfg.min_p) * self.cfg.temperature + 1.0)
+        // Worst-case logit shift if the top token itself is penalized by repeat_penalty / presence_penalty
+        const pen_margin: f32 = if (has_penalty)
+            (@abs(global_max) * @max(@as(f32, 0.0), self.cfg.repeat_penalty - 1.0) +
+                @max(@as(f32, 0.0), self.cfg.presence_penalty) + 0.5)
         else
-            16.0;
-        const floor_val = global_max - safe_span;
+            0.0;
+        const base_span: f32 = if (self.cfg.temperature <= 0.0)
+            0.5
+        else if (self.cfg.min_p > 0.0)
+            -@log(self.cfg.min_p) * self.cfg.temperature + 0.5
+        else
+            12.0;
+        const safe_span: f32 = @min(@as(f32, 16.0), base_span + pen_margin);
+        var floor_val = global_max - safe_span;
 
-        var cands: std.ArrayList(Candidate) = .empty;
-        defer cands.deinit(allocator);
-        try cands.ensureTotalCapacity(allocator, @min(scan_k * 2, 128));
-
+        const keep_k = @min(scan_k, out_buf.len / 2);
+        var n_cands: usize = 0;
         var i_s: usize = 0;
-        const vfloor: Vec8 = @splat(floor_val);
+        var vfloor: Vec8 = @splat(floor_val);
+        const cmpDesc = struct {
+            fn f(_: void, a: Candidate, b: Candidate) bool {
+                return a.prob > b.prob;
+            }
+        }.f;
+
         while (i_s + 8 <= logits.len) : (i_s += 8) {
             const v: Vec8 = logits[i_s..][0..8].*;
-            const mask = v >= vfloor;
-            if (@reduce(.Or, mask)) {
+            if (@reduce(.Or, v >= vfloor)) {
                 inline for (0..8) |lane| {
                     if (v[lane] >= floor_val) {
-                        try cands.append(allocator, .{ .id = @intCast(i_s + lane), .prob = v[lane] });
+                        out_buf[n_cands] = .{ .id = @intCast(i_s + lane), .prob = v[lane] };
+                        n_cands += 1;
+                        if (n_cands == out_buf.len) {
+                            // Compact in-place to top `keep_k` and tighten `floor_val` (zero heap alloc!)
+                            std.mem.sort(Candidate, out_buf[0..n_cands], {}, cmpDesc);
+                            n_cands = keep_k;
+                            floor_val = out_buf[keep_k - 1].prob;
+                            vfloor = @splat(floor_val);
+                        }
                     }
                 }
             }
         }
         while (i_s < logits.len) : (i_s += 1) {
             if (logits[i_s] >= floor_val) {
-                try cands.append(allocator, .{ .id = @intCast(i_s), .prob = logits[i_s] });
+                out_buf[n_cands] = .{ .id = @intCast(i_s), .prob = logits[i_s] };
+                n_cands += 1;
+                if (n_cands == out_buf.len) {
+                    std.mem.sort(Candidate, out_buf[0..n_cands], {}, cmpDesc);
+                    n_cands = keep_k;
+                    floor_val = out_buf[keep_k - 1].prob;
+                }
             }
         }
+        if (n_cands == 0) return 0;
+        std.mem.sort(Candidate, out_buf[0..n_cands], {}, cmpDesc);
+        return @min(n_cands, scan_k);
+    }
 
-        // Fallback if threshold collected too few candidates (e.g. extreme flat logits)
-        if (cands.items.len == 0) {
+    pub fn sampleWithHistory(
+        self: *Sampler,
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        recent_tokens: []const u32,
+    ) !u32 {
+        _ = allocator;
+        if (self.isPureGreedy()) {
             return argmax(logits);
         }
 
-        // Keep top `scan_k` candidates
-        std.mem.sort(Candidate, cands.items, {}, struct {
-            fn desc(_: void, a: Candidate, b: Candidate) bool {
-                return a.prob > b.prob;
-            }
-        }.desc);
-        const count = @min(cands.items.len, scan_k);
-        const top = cands.items[0..count];
+        const has_penalty = (recent_tokens.len > 0) and (self.cfg.repeat_penalty != 1.0 or self.cfg.presence_penalty != 0.0);
+        const base_k = if (self.cfg.top_k == 0) logits.len else self.cfg.top_k;
+        const scan_k = @min(logits.len, @min(@as(usize, 128), if (has_penalty) @max(base_k, @as(usize, 64)) else base_k));
+
+        var cand_stack: [256]Candidate = undefined;
+        const count = self.collectTopCandidates(logits, scan_k, has_penalty, &cand_stack);
+        if (count == 0) return argmax(logits);
+        const top = cand_stack[0..count];
 
         // Apply sliding-window repetition & presence penalties on the top candidate pool (~2 us!)
         if (has_penalty) {
@@ -207,6 +236,7 @@ pub const Sampler = struct {
         recent_tokens: []const u32,
         draft_tok: u32,
     ) !VerifyResult {
+        _ = allocator;
         if (self.isPureGreedy()) {
             const best = argmax(logits);
             return .{ .accepted = (best == draft_tok), .token = best };
@@ -214,59 +244,15 @@ pub const Sampler = struct {
 
         const has_penalty = (recent_tokens.len > 0) and (self.cfg.repeat_penalty != 1.0 or self.cfg.presence_penalty != 0.0);
         const base_k = if (self.cfg.top_k == 0) logits.len else self.cfg.top_k;
-        const scan_k = @min(logits.len, if (has_penalty) @max(base_k, @as(usize, 64)) else base_k);
+        const scan_k = @min(logits.len, @min(@as(usize, 128), if (has_penalty) @max(base_k, @as(usize, 64)) else base_k));
 
-        const Vec8 = @Vector(8, f32);
-        var vmax: Vec8 = @splat(-std.math.inf(f32));
-        var i_vec: usize = 0;
-        while (i_vec + 8 <= logits.len) : (i_vec += 8) {
-            const v: Vec8 = logits[i_vec..][0..8].*;
-            vmax = @max(vmax, v);
-        }
-        var global_max: f32 = @reduce(.Max, vmax);
-        while (i_vec < logits.len) : (i_vec += 1) {
-            if (logits[i_vec] > global_max) global_max = logits[i_vec];
-        }
-
-        const safe_span: f32 = if (self.cfg.temperature > 0.0 and self.cfg.min_p > 0.0 and !has_penalty)
-            @min(@as(f32, 16.0), -@log(self.cfg.min_p) * self.cfg.temperature + 1.0)
-        else
-            16.0;
-        const floor_val = global_max - safe_span;
-
-        var cands: std.ArrayList(Candidate) = .empty;
-        defer cands.deinit(allocator);
-        try cands.ensureTotalCapacity(allocator, @min(scan_k * 2, 128));
-
-        var i_s: usize = 0;
-        const vfloor: Vec8 = @splat(floor_val);
-        while (i_s + 8 <= logits.len) : (i_s += 8) {
-            const v: Vec8 = logits[i_s..][0..8].*;
-            if (@reduce(.Or, v >= vfloor)) {
-                inline for (0..8) |lane| {
-                    if (v[lane] >= floor_val) {
-                        try cands.append(allocator, .{ .id = @intCast(i_s + lane), .prob = v[lane] });
-                    }
-                }
-            }
-        }
-        while (i_s < logits.len) : (i_s += 1) {
-            if (logits[i_s] >= floor_val) {
-                try cands.append(allocator, .{ .id = @intCast(i_s), .prob = logits[i_s] });
-            }
-        }
-        if (cands.items.len == 0) {
+        var cand_stack: [256]Candidate = undefined;
+        const count = self.collectTopCandidates(logits, scan_k, has_penalty, &cand_stack);
+        if (count == 0) {
             const best = argmax(logits);
             return .{ .accepted = (best == draft_tok), .token = best };
         }
-
-        std.mem.sort(Candidate, cands.items, {}, struct {
-            fn desc(_: void, a: Candidate, b: Candidate) bool {
-                return a.prob > b.prob;
-            }
-        }.desc);
-        const count = @min(cands.items.len, scan_k);
-        const top = cands.items[0..count];
+        const top = cand_stack[0..count];
 
         if (has_penalty) {
             const win_start = if (recent_tokens.len > self.cfg.repeat_last_n) recent_tokens.len - self.cfg.repeat_last_n else 0;
@@ -393,4 +379,15 @@ test "sampler argmax, min_p, repeat_penalty, and top-k/top-p" {
     const v_acc = try s_mp.verifyDraftWithHistory(std.testing.allocator, &peaked, &.{}, 1);
     try std.testing.expect(v_acc.accepted);
     try std.testing.expectEqual(@as(u32, 1), v_acc.token);
+
+    // Zero-alloc stack compaction when >256 flat logits pass floor_val under repeat_penalty > 1.0
+    var flat_logits: [512]f32 = @splat(10.0);
+    flat_logits[400] = 10.8;
+    flat_logits[401] = 10.6;
+    var s_flat = Sampler.init(.{ .temperature = 0.45, .top_k = 20, .min_p = 0.05, .repeat_penalty = 1.05, .seed = 7 });
+    const recent_flat = [_]u32{400};
+    const picked = try s_flat.sampleWithHistory(std.testing.allocator, &flat_logits, &recent_flat);
+    try std.testing.expect(picked < 512);
+    const v_flat = try s_flat.verifyDraftWithHistory(std.testing.allocator, &flat_logits, &recent_flat, 401);
+    try std.testing.expect(v_flat.token < 512);
 }

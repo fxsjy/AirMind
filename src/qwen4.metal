@@ -2074,6 +2074,33 @@ kernel void k_moe_gate_up_silu(
             }
             g0 += vals[0]; g1 += vals[1]; u0 += vals[2]; u1 += vals[3];
         }
+    } else if (FC_TYPE0 == 16 && FC_TYPE1 == 16) {
+        // Coalesced 8-lane/superblock IQ2_XXS fast path: loads cur ONCE for all 4 rows (rg0/rg1/ru0/ru1) + single 64-bit load!
+        uint nb = p.n_embd >> 8; // 8 super-blocks for n_embd=2048
+        uint sb0 = lane >> 3;    // 0..3
+        uint ib  = lane & 7;     // 0..7 (32-elem sub-block inside super-block)
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const float4 *x4 = (device const float4 *)(cur + (sb << 8) + (ib << 5));
+            float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            float4 x4v = x4[4], x5 = x4[5], x6 = x4[6], x7 = x4[7];
+
+            device const uchar *rows[4] = { rg0 + sb * 66, rg1 + sb * 66, ru0 + sb * 66, ru1 + sb * 66 };
+            float vals[4];
+            #pragma unroll
+            for (uint ri = 0; ri < 4; ++ri) {
+                device const uchar *b = rows[ri];
+                device const uchar *aux0 = b + 2 + ib * 8;
+                uchar4 idxs = uchar4(*(device const packed_uchar4 *)aux0);
+                uint aux1 = rd_u32(aux0 + 4);
+                float db = rd_f16(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
+                float acc = dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.x], tbl.ksigns_iq2xs[(aux1 >>  0) & 127], x0, x1)
+                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.y], tbl.ksigns_iq2xs[(aux1 >>  7) & 127], x2, x3)
+                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.z], tbl.ksigns_iq2xs[(aux1 >> 14) & 127], x4v, x5)
+                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.w], tbl.ksigns_iq2xs[(aux1 >> 21) & 127], x6, x7);
+                vals[ri] = db * acc;
+            }
+            g0 += vals[0]; g1 += vals[1]; u0 += vals[2]; u1 += vals[3];
+        }
     } else {
         for (uint idx = lane; idx < n_sub; idx += 32) {
             g0 += sub32_l1(FC_TYPE0, rg0, idx, cur, tbl);
@@ -2214,6 +2241,37 @@ kernel void k_moe_down_combine(
                 acc1 += (d1 * float(sc0)) * dot(float4(qb1 & uchar4(0x0F)), xl) - (dm1 * float(m0)) * sl
                       + (d1 * float(sc1)) * dot(float4(qb1 >> uchar4(4)),   xh) - (dm1 * float(m1)) * sh;
             }
+        }
+    } else if (FC_TYPE0 == 17 && p.n_ff == 512) {
+        // Coalesced 8-lane/superblock IQ2_XS fast path (sub_idx 0..7 -> sb=0, 8..15 -> sb=1): loads ak ONCE for rd0+rd1!
+        uint sb = sub_idx >> 3; // 0 or 1
+        uint ib = sub_idx & 7;  // 0..7
+        for (uint k = 0; k < 8; ++k) {
+            device const float4 *x4 = (device const float4 *)(moe_act + k * 512 + (sub_idx << 5));
+            float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            float4 x4v = x4[4], x5 = x4[5], x6 = x4[6], x7 = x4[7];
+            uint e = top_idx[k];
+            float w = top_w[k] * 0.25f;
+            device const uchar *b0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d + sb * 74;
+            device const uchar *b1 = b0 + p.row_bytes_d;
+
+            float d0 = rd_f16(b0) * w;
+            uchar sc0 = b0[66 + ib];
+            ushort4 qv0 = ushort4(*(device const packed_ushort4 *)(b0 + 2 + ib * 8));
+            float s0a = dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.x & 511], tbl.ksigns_iq2xs[qv0.x >> 9], x0, x1)
+                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.y & 511], tbl.ksigns_iq2xs[qv0.y >> 9], x2, x3);
+            float s0b = dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.z & 511], tbl.ksigns_iq2xs[qv0.z >> 9], x4v, x5)
+                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.w & 511], tbl.ksigns_iq2xs[qv0.w >> 9], x6, x7);
+            acc0 += d0 * ((0.5f + float(sc0 & 0xF)) * s0a + (0.5f + float(sc0 >> 4)) * s0b);
+
+            float d1 = rd_f16(b1) * w;
+            uchar sc1 = b1[66 + ib];
+            ushort4 qv1 = ushort4(*(device const packed_ushort4 *)(b1 + 2 + ib * 8));
+            float s1a = dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.x & 511], tbl.ksigns_iq2xs[qv1.x >> 9], x0, x1)
+                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.y & 511], tbl.ksigns_iq2xs[qv1.y >> 9], x2, x3);
+            float s1b = dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.z & 511], tbl.ksigns_iq2xs[qv1.z >> 9], x4v, x5)
+                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.w & 511], tbl.ksigns_iq2xs[qv1.w >> 9], x6, x7);
+            acc1 += d1 * ((0.5f + float(sc1 & 0xF)) * s1a + (0.5f + float(sc1 >> 4)) * s1b);
         }
     } else {
         for (uint k = 0; k < 8; ++k) {

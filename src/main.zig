@@ -866,17 +866,13 @@ pub fn main(init: std.process.Init) !void {
 
         const is_iq2_model = std.mem.indexOf(u8, model_paths.items[0], "IQ2") != null or
             std.mem.indexOf(u8, model_paths.items[0], "iq2") != null;
-        // Model-tuned sampling defaults:
+        // Model-tuned sampling defaults (for both `--spec` and `--no-spec`, since blk.40 MTP & N-gram
+        // both use exact distribution-preserving Leviathan verification under temp > 0!):
         // - 4-bit (IQ4 on 24GB/48GB+): lively & intelligent Qwen4 sweet spot (`temp=0.60, min_p=0.05, repeat_penalty=1.02`)
         // - 2-bit (IQ2 on 16GB): tighter anti-noise guard (`temp=0.45, min_p=0.05, repeat_penalty=1.05`)
-        if (!use_spec) {
-            if (!min_p_explicit) min_p = 0.05;
-            if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
-            if (!temp_explicit) temp = if (is_iq2_model) 0.45 else 0.60;
-        } else if (is_iq2_model) {
-            if (!min_p_explicit) min_p = 0.05;
-            if (!repeat_explicit) repeat_penalty = 1.05;
-        }
+        if (!min_p_explicit) min_p = 0.05;
+        if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
+        if (!temp_explicit) temp = if (is_iq2_model) 0.45 else 0.60;
         if (effort == .low and think_budget == 0) {
             think_budget = 384;
         }

@@ -2253,6 +2253,13 @@ fn readLineInteractive(
                 }
             },
             0x1B => { // ANSI Escape sequences: Bracketed Paste, Shift/Option+Enter, arrows, Home/End, Delete
+                // Distinguish a standalone ESC key (e.g. IME cancel) from a multi-byte terminal escape sequence:
+                // terminal sequences arrive as a single burst (<1ms), whereas a lone ESC has no trailing byte within 25ms.
+                if (builtin.os.tag != .windows and stdin.buffered().len == 0) {
+                    var epfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+                    const erc = std.posix.poll(&epfd, 25) catch 0;
+                    if (erc <= 0 or (epfd[0].revents & std.posix.POLL.IN) == 0) continue;
+                }
                 const b1 = stdin.takeByte() catch continue;
                 if (b1 == '[') {
                     // Collect CSI parameters (digits / ';') until final byte in 0x40..0x7E
@@ -3202,6 +3209,10 @@ pub fn runRepl(
                             return;
                         }
                     }
+                    if (!ctx.in_tool_call.* and ctx.tc_spinner_shown.*) {
+                        std.debug.print("\r\x1b[K", .{});
+                        ctx.tc_spinner_shown.* = false;
+                    }
                     if (!ctx.has_tools) {
                         const tail_p = ctx.raw_reply.items[ctx.streamed_len.*..];
                         if (tail_p.len > 0) {
@@ -3256,6 +3267,11 @@ pub fn runRepl(
             var think_header_printed: bool = false;
             var think_streamed: usize = 0;
             show_details = key_watcher.desiredDetails();
+            // Instant feedback right after Enter so short-prefill PLE lookups never look unresponsive!
+            if (step_idx == 0 and !show_details) {
+                std.debug.print("\r\x1b[2m⠋ {s}...\x1b[0m\x1b[K", .{if (effort != .off) "Thinking" else "Working"});
+                tc_spinner_shown = true;
+            }
             // Keep in_stream_flag=false during prefill so background thread gives <=20ms feedback!
             key_watcher.setStreaming(false);
             const st = try session.generate(io, prompt_ids, repl_params, ReplCb{

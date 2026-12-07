@@ -3569,20 +3569,30 @@ pub fn runRepl(
                 const hit_repeat = std.mem.eql(u8, st.finish_reason, "repeat_loop");
                 if ((parsed_reply.truncated_tool_call or hit_repeat) and retry_used < 1 and step_idx + 1 < max_tool_steps) {
                     retry_used += 1;
-                    boost_repeat_penalty = true;
-                    try out.print("\n{s}[retry] {s}; retrying once with a concise version (repeat_penalty=1.12)...{s}\n", .{
-                        th.gold_b,
-                        if (hit_repeat) "detected repetition loop" else "tool_call exceeded max_tokens",
-                        th.reset,
-                    });
+                    if (hit_repeat) {
+                        boost_repeat_penalty = true;
+                        try out.print("\n{s}[retry] detected repetition loop at {d} tokens; retrying once (repeat_penalty=1.12)...{s}\n", .{
+                            th.gold_b, st.completion_tokens, th.reset,
+                        });
+                    } else {
+                        try out.print("\n{s}[retry] tool_call truncated at {d}/{d} tokens (max_tokens); retrying once cleanly...{s}\n", .{
+                            th.gold_b, st.completion_tokens, repl_params.max_tokens, th.reset,
+                        });
+                    }
                     try out.flush();
                     try history.append(allocator, .{
                         .role = "assistant",
-                        .content = try allocator.dupe(u8, "(previous attempt got stuck in a repetition loop and was cancelled)"),
+                        .content = try allocator.dupe(u8, if (hit_repeat)
+                            "(previous attempt got stuck in a repetition loop and was cancelled)"
+                        else
+                            "(previous tool_call was truncated by the single-turn token limit before closing)"),
                     });
                     try history.append(allocator, .{
                         .role = "user",
-                        .content = try allocator.dupe(u8, "Your previous response got stuck repeating itself. Please answer my previous request directly and concisely in the same language, without repetitive lists or patterns."),
+                        .content = try allocator.dupe(u8, if (hit_repeat)
+                            "Your previous response got stuck repeating itself. Please answer my previous request directly and concisely in the same language, without repetitive lists or patterns."
+                        else
+                            "Your previous tool_call hit the single-turn output token limit before closing </tool_call>. Please write a complete, self-contained version that fits cleanly within one tool call (or split into smaller files)."),
                     });
                     synced_hist_len = 0;
                     need_close_assistant = false;

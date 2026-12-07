@@ -65,7 +65,7 @@ const HostProfile = struct {
             .total_cores = @max(1, total_cores),
             .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else 131072,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
-            .default_max_tokens_serve = if (mem_gib <= 18) 4096 else 8192,
+            .default_max_tokens_serve = if (mem_gib < 36) 8192 else 16384,
             // Auto-enable native blk.40 MTP speculative decoding on >=36 GiB Macs (48G/64G/128G):
             // With half4 X_T + deduplicated small-M MoE, M=3 verify takes only ~1.36x M=1 (25.5ms vs 18.7ms),
             // giving +15%..+36% lossless decode speedup (61-77 tok/s) under both greedy and temp=0.6 sampling!

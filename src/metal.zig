@@ -1076,7 +1076,7 @@ pub const MetalEngine = struct {
             w.tg_x = 64;
         } else if (gt == 12 or gt == 13 or gt == 14) {
             w.pipe = self.getSpecPipe(PipeKind.matvec_kquant, gt, 0);
-            w.grid_x = (w.rows + 7) / 8;
+            w.grid_x = (w.rows + 3) / 4;
             w.tg_x = 64;
         } else {
             w.pipe = self.getSpecPipe(PipeKind.matvec, gt, 0);
@@ -2725,6 +2725,13 @@ pub const MetalEngine = struct {
         if (self.ple_tok_embd) |ple_tbl| {
             var rows: [32]u64 = @splat(0);
             qwen4.computePleRows(cfg, self.tok_history, pos, rows[0..cfg.ple_n_heads]);
+            // Issue async kernel prefetch for all 16 random PLE pages BEFORE reading to turn 16 sequential SSD faults into 1 parallel burst!
+            for (0..cfg.ple_n_heads) |h| {
+                const rb = ple_tbl.rowBytes(@intCast(rows[h]));
+                const page_addr = @intFromPtr(rb.ptr) & ~@as(usize, 16383);
+                const page_end = (@intFromPtr(rb.ptr) + rb.len + 16383) & ~@as(usize, 16383);
+                _ = madvise(@ptrFromInt(page_addr), page_end - page_addr, MADV_WILLNEED_MACOS);
+            }
             const dst_all: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_ple_emb)));
             for (0..cfg.ple_n_heads) |h| {
                 const row_idx: usize = @intCast(rows[h]);
@@ -3318,7 +3325,7 @@ pub const MetalEngine = struct {
             const dp = HcDownParams{ .hc_dim = hc_dim_u, .hc_lr = @intCast(cfg.hc_low_rank), .hc_mult = hc_mult_u, .row_bytes = self.hc_head_down.row_bytes, .ggml_type = @intFromEnum(self.hc_head_down.ggml_type), .has_inject = 0 };
             const dbufs = [_]*c.MtlBuf{ self.hc_head_down.buf, self.buf_xn_hc, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
             const doffs = [_]u64{ self.hc_head_down.offset, 0, 0, 0, 0 };
-            c.mtl_enc_run(enc, self.hc_head_down.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (@as(u32, @intCast(cfg.hc_low_rank)) + 3) / 4, 1, 1, 64, 1, 1);
+            c.mtl_enc_run(enc, self.hc_head_down.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (@as(u32, @intCast(cfg.hc_low_rank)) + 1) / 2, 1, 1, 64, 1, 1);
 
             const up = HcUpParams{ .n_embd = n_embd_u, .hc_lr = @intCast(cfg.hc_low_rank), .hc_mult = hc_mult_u, .row_bytes = self.hc_head_up.row_bytes, .ggml_type = @intFromEnum(self.hc_head_up.ggml_type) };
             const ubufs = [_]*c.MtlBuf{ self.hc_head_up.buf, self.buf_hc_lo, self.buf_xn_hc, self.buf_cur, self.buf_tables };
@@ -3736,7 +3743,7 @@ pub const MetalEngine = struct {
             };
             const dbufs = [_]*c.MtlBuf{ self.hc_head_down.buf, self.buf_xn_hc, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
             const doffs = [_]u64{ self.hc_head_down.offset, 0, 0, 0, 0 };
-            c.mtl_enc_run(enc, self.hc_head_down.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (@as(u32, @intCast(cfg.hc_low_rank)) + 3) / 4, 1, 1, 64, 1, 1);
+            c.mtl_enc_run(enc, self.hc_head_down.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (@as(u32, @intCast(cfg.hc_low_rank)) + 1) / 2, 1, 1, 64, 1, 1);
 
             const up = HcUpParams{
                 .n_embd = n_embd_u, .hc_lr = @intCast(cfg.hc_low_rank), .hc_mult = hc_mult_u,
@@ -4287,7 +4294,7 @@ pub const MetalEngine = struct {
         const down_rows = hc_lr + (if (has_inject) hc_mult else 0);
         const dbufs = [_]*c.MtlBuf{ down_w.buf, self.buf_xn_hc, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
         const doffs = [_]u64{ down_w.offset, 0, 0, 0, 0 };
-        c.mtl_enc_run(enc, down_w.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (down_rows + 3) / 4, 1, 1, 64, 1, 1);
+        c.mtl_enc_run(enc, down_w.pipe.?, &dbufs, &doffs, 5, &dp, @sizeOf(HcDownParams), (down_rows + 1) / 2, 1, 1, 64, 1, 1);
 
         const up = HcUpParams{
             .n_embd = n_embd,

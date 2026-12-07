@@ -65,7 +65,7 @@ pub const AGENT_TOOLS_JSON = [_][]const u8{
     "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files (with file sizes) and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast structural outline (header comments, classes, structs, functions, headings + line numbers) for a single file OR an entire directory. Use this FIRST to understand a codebase with 10x fewer tokens before calling read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files when path is a directory, 1..40 (default 20)\"}}}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 200 (default 60)\"}},\"required\":[\"path\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"}},\"required\":[\"pattern\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex). Supports optional filename glob filter and context lines.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"},\"include\":{\"type\":\"string\",\"description\":\"Optional filename glob filter, e.g. '*.zig' or '*.py'\"},\"context_lines\":{\"type\":\"integer\",\"description\":\"Optional context lines before/after each match, 0..3 (default 0)\"}},\"required\":[\"pattern\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for live information, prices, news, or documentation (no API key required).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch a public http(s) URL or JSON API and return clean readable text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"}},\"required\":[\"url\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"plot_chart\",\"description\":\"Render a clean Unicode/ASCII trend bar chart and sparkline in the terminal from numeric data points (labels may be strings or Unix ms timestamps).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Chart title\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"X-axis labels (e.g. dates or Unix ms timestamps)\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Numeric values matching labels\"},\"unit\":{\"type\":\"string\",\"description\":\"Optional unit prefix/suffix (e.g. USD)\"}},\"required\":[\"title\",\"labels\",\"values\"]}}}",
@@ -677,11 +677,47 @@ fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
     };
 }
 
+/// Simple wildcard glob matcher supporting `*` and `?` (e.g. `*.zig`, `test_*.py`, `src/*.zig`).
+pub fn matchSimpleGlob(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
+    return pi == pattern.len;
+}
+
+fn matchesIncludeFilter(include_glob: ?[]const u8, file_path: []const u8) bool {
+    const g = include_glob orelse return true;
+    if (g.len == 0) return true;
+    if (std.mem.indexOfScalar(u8, g, '/') != null) {
+        return matchSimpleGlob(g, file_path);
+    }
+    return matchSimpleGlob(g, std.fs.path.basename(file_path));
+}
+
 fn grepInFile(
     allocator: Allocator,
     io: Io,
     file_path: []const u8,
     pattern: []const u8,
+    context_lines: usize,
     out: *std.ArrayList(u8),
     matches: *usize,
     max_matches: usize,
@@ -692,21 +728,57 @@ fn grepInFile(
     const chk = @min(data.len, 1024);
     if (std.mem.indexOfScalar(u8, data[0..chk], 0) != null) return;
 
-    var line_no: usize = 0;
+    if (context_lines == 0) {
+        var line_no: usize = 0;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            line_no += 1;
+            if (std.mem.indexOf(u8, line, pattern) != null) {
+                const clip = @min(line.len, 160);
+                var hbuf: [32]u8 = undefined;
+                const ln = try std.fmt.bufPrint(&hbuf, ":{d}: ", .{line_no});
+                try out.appendSlice(allocator, file_path);
+                try out.appendSlice(allocator, ln);
+                try out.appendSlice(allocator, line[0..clip]);
+                try out.append(allocator, '\n');
+                matches.* += 1;
+                if (matches.* >= max_matches) return;
+            }
+        }
+        return;
+    }
+
+    // With context lines: collect line slices once, emit merged non-overlapping ranges
+    var lines_list: std.ArrayList([]const u8) = .empty;
+    defer lines_list.deinit(allocator);
     var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |line| {
-        line_no += 1;
-        if (std.mem.indexOf(u8, line, pattern) != null) {
-            const clip = @min(line.len, 160);
+    while (it.next()) |line| try lines_list.append(allocator, line);
+
+    var last_emitted: usize = 0; // 1-based line number of last emitted line
+    for (lines_list.items, 0..) |line, idx| {
+        if (std.mem.indexOf(u8, line, pattern) == null) continue;
+        const line_no = idx + 1;
+        const start_no = if (line_no > context_lines) line_no - context_lines else 1;
+        const end_no = @min(lines_list.items.len, line_no + context_lines);
+        if (last_emitted > 0 and start_no > last_emitted + 1) {
+            try out.appendSlice(allocator, "--\n");
+        }
+        const emit_from = @max(start_no, last_emitted + 1);
+        var cur = emit_from;
+        while (cur <= end_no) : (cur += 1) {
+            const ltxt = lines_list.items[cur - 1];
+            const clip = @min(ltxt.len, 160);
+            const sep: u8 = if (cur == line_no) ':' else '-';
             var hbuf: [32]u8 = undefined;
-            const ln = try std.fmt.bufPrint(&hbuf, ":{d}: ", .{line_no});
+            const ln = try std.fmt.bufPrint(&hbuf, "{c}{d}{c} ", .{ sep, cur, sep });
             try out.appendSlice(allocator, file_path);
             try out.appendSlice(allocator, ln);
-            try out.appendSlice(allocator, line[0..clip]);
+            try out.appendSlice(allocator, ltxt[0..clip]);
             try out.append(allocator, '\n');
-            matches.* += 1;
-            if (matches.* >= max_matches) return;
+            last_emitted = cur;
         }
+        matches.* += 1;
+        if (matches.* >= max_matches) return;
     }
 }
 
@@ -716,6 +788,8 @@ fn grepDirRec(
     dir: Io.Dir,
     dir_path: []const u8,
     pattern: []const u8,
+    include_glob: ?[]const u8,
+    context_lines: usize,
     depth: usize,
     out: *std.ArrayList(u8),
     matches: *usize,
@@ -736,9 +810,10 @@ fn grepDirRec(
         if (ent.kind == .directory) {
             var sub = dir.openDir(io, ent.name, .{ .iterate = true }) catch continue;
             defer sub.close(io);
-            try grepDirRec(allocator, io, sub, full, pattern, depth + 1, out, matches, max_matches);
+            try grepDirRec(allocator, io, sub, full, pattern, include_glob, context_lines, depth + 1, out, matches, max_matches);
         } else if (ent.kind == .file) {
-            try grepInFile(allocator, io, full, pattern, out, matches, max_matches);
+            if (!matchesIncludeFilter(include_glob, full)) continue;
+            try grepInFile(allocator, io, full, pattern, context_lines, out, matches, max_matches);
         }
     }
 }
@@ -760,6 +835,9 @@ fn toolGrepFiles(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
     }
     const raw_path = getStrArg(obj, "path") orelse ".";
     const eff_path = if (raw_path.len == 0) "." else raw_path;
+    const include_glob = getStrArg(obj, "include");
+    const ctx_raw = getIntArg(obj, "context_lines", 0);
+    const context_lines: usize = @intCast(@max(@as(i64, 0), @min(ctx_raw, 3)));
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -769,9 +847,11 @@ fn toolGrepFiles(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
     if (Io.Dir.cwd().openDir(io, eff_path, .{ .iterate = true })) |d_val| {
         var dir = d_val;
         defer dir.close(io);
-        try grepDirRec(allocator, io, dir, eff_path, pattern, 0, &out, &matches, max_matches);
+        try grepDirRec(allocator, io, dir, eff_path, pattern, include_glob, context_lines, 0, &out, &matches, max_matches);
     } else |_| {
-        try grepInFile(allocator, io, eff_path, pattern, &out, &matches, max_matches);
+        if (matchesIncludeFilter(include_glob, eff_path)) {
+            try grepInFile(allocator, io, eff_path, pattern, context_lines, &out, &matches, max_matches);
+        }
     }
     if (matches == 0) {
         try out.appendSlice(allocator, "(no matches)\n");
@@ -1386,10 +1466,19 @@ test "agent tools: list_files, write_file, read_file, edit_file, grep_files, run
     defer eres.deinit(allocator);
     try std.testing.expect(eres.ok);
 
-    var gres = try executeTool(allocator, io, "grep_files", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"pattern\":\"BETA_42\"}");
+    var gres = try executeTool(allocator, io, "grep_files", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"pattern\":\"BETA_42\",\"include\":\"*.txt\",\"context_lines\":1}");
     defer gres.deinit(allocator);
     try std.testing.expect(gres.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gres.output, "-1- alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, gres.output, ":2: BETA_42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gres.output, "-3- gamma") != null);
+
+    var gres_miss = try executeTool(allocator, io, "grep_files", "{\"path\":\"/tmp/airmind_agent_test_file.txt\",\"pattern\":\"BETA_42\",\"include\":\"*.zig\"}");
+    defer gres_miss.deinit(allocator);
+    try std.testing.expect(gres_miss.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gres_miss.output, "(no matches)") != null);
+    try std.testing.expect(matchSimpleGlob("*.zig", "agent.zig"));
+    try std.testing.expect(!matchSimpleGlob("*.zig", "agent.py"));
 
     var sres = try executeTool(allocator, io, "run_shell", "{\"command\":\"echo airmind_ok && rm -f /tmp/airmind_agent_test_file.txt\"}");
     defer sres.deinit(allocator);

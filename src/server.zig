@@ -3897,7 +3897,7 @@ fn readHttpRequest(allocator: Allocator, reader: *Io.Reader) !?HttpRequest {
             }
         }
     }
-    if (content_len > 8 * 1024 * 1024) return error.BodyTooLarge;
+    if (content_len > 24 * 1024 * 1024) return error.BodyTooLarge;
 
     // 4. Read exact body bytes (supporting both Content-Length and Transfer-Encoding: chunked!)
     const body_start = buf.items.len;
@@ -3922,7 +3922,7 @@ fn readHttpRequest(allocator: Allocator, reader: *Io.Reader) !?HttpRequest {
                 _ = reader.takeByte() catch {};
                 break;
             }
-            if (total_read + chunk_sz > 8 * 1024 * 1024) return error.BodyTooLarge;
+            if (total_read + chunk_sz > 24 * 1024 * 1024) return error.BodyTooLarge;
             try buf.ensureUnusedCapacity(allocator, chunk_sz);
             for (0..chunk_sz) |_| {
                 try buf.append(allocator, try reader.takeByte());
@@ -3978,16 +3978,160 @@ fn sendSseHeaders(w: *Io.Writer) !void {
     try w.flush();
 }
 
-fn extractMessageContent(allocator: Allocator, val: std.json.Value) ![]u8 {
+/// Decode a raw base64 string or `data:image/...;base64,...` data URI into image bytes.
+pub fn decodeBase64Image(allocator: Allocator, raw_in: []const u8) !?[]u8 {
+    var src = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (std.mem.startsWith(u8, src, "data:")) {
+        const comma = std.mem.indexOfScalar(u8, src, ',') orelse return null;
+        if (std.mem.indexOf(u8, src[0..comma], ";base64") == null) return null;
+        src = src[comma + 1 ..];
+    }
+    if (src.len == 0) return null;
+    // Strip embedded whitespace/newlines (some HTTP clients wrap base64 at 76 cols)
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(allocator);
+    try clean.ensureTotalCapacity(allocator, src.len);
+    for (src) |ch| {
+        if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+            try clean.append(allocator, ch);
+        }
+    }
+    if (clean.items.len == 0) return null;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(clean.items) catch return null;
+    if (dec_len == 0 or dec_len > 20 * 1024 * 1024) return null;
+    const out = try allocator.alloc(u8, dec_len);
+    errdefer allocator.free(out);
+    std.base64.standard.Decoder.decode(out, clean.items) catch {
+        allocator.free(out);
+        return null;
+    };
+    return out;
+}
+
+/// Lazy native Metal VisionEncoder shared across HTTP `serve` requests (0 RAM until first image arrives!).
+const ServeVision = struct {
+    enc: if (builtin.os.tag == .macos) ?vision.VisionEncoder else ?void = null,
+    tried: bool = false,
+
+    fn deinit(self: *ServeVision) void {
+        if (builtin.os.tag == .macos) {
+            if (self.enc) |*ve| ve.deinit();
+            self.enc = null;
+        }
+    }
+
+    fn encodeAndBind(
+        self: *ServeVision,
+        allocator: Allocator,
+        io: Io,
+        session: *Session,
+        img_bytes: []const u8,
+        prompt_ids_ptr: *[]u32,
+    ) if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void {
+        if (builtin.os.tag != .macos or !session.use_gpu or session.gpu_eng == null) return null;
+        if (self.enc == null and !self.tried) {
+            self.tried = true;
+            if (vision.discoverMmprojPath(allocator, io)) |mpath| {
+                defer allocator.free(mpath);
+                if (vision.VisionEncoder.init(allocator, io, &session.gpu_eng.?, mpath)) |ve| {
+                    self.enc = ve;
+                    std.debug.print("[airmind-serve] Native VisionEncoder ready ({s})\n", .{mpath});
+                } else |err| {
+                    std.debug.print("[airmind-serve] VisionEncoder init failed: {s}\n", .{@errorName(err)});
+                }
+            } else {
+                std.debug.print("[airmind-serve] Image received, but mmproj-F16.gguf not found (run `airmind setup --mmproj`)\n", .{});
+            }
+        }
+        if (self.enc) |*ve| {
+            const max_px: u32 = if (session.max_ctx >= 32768) 784_000 else 400_000;
+            const emb = ve.encodeImageBytes(img_bytes, max_px) catch |err| {
+                std.debug.print("[airmind-serve] Image encode failed: {s}\n", .{@errorName(err)});
+                return null;
+            };
+            const pad_toks = session.tok.encode(allocator, "<|image_pad|>") catch {
+                var tmp = emb;
+                tmp.deinit(allocator);
+                return null;
+            };
+            defer allocator.free(pad_toks);
+            const img_pad_id: u32 = if (pad_toks.len == 1) pad_toks[0] else 248056;
+            const cur_ids = prompt_ids_ptr.*;
+            if (std.mem.lastIndexOfScalar(u32, cur_ids, img_pad_id)) |img_pos| {
+                const extra = emb.n_tokens - 1;
+                if (cur_ids.len + extra < session.max_ctx) {
+                    const expanded = allocator.alloc(u32, cur_ids.len + extra) catch {
+                        var tmp = emb;
+                        tmp.deinit(allocator);
+                        return null;
+                    };
+                    @memcpy(expanded[0..img_pos], cur_ids[0..img_pos]);
+                    @memset(expanded[img_pos .. img_pos + emb.n_tokens], img_pad_id);
+                    @memcpy(expanded[img_pos + emb.n_tokens ..], cur_ids[img_pos + 1 ..]);
+                    allocator.free(cur_ids);
+                    prompt_ids_ptr.* = expanded;
+                    if (session.gpu_eng) |*gpu| {
+                        // Never reuse cached KV states covering an old image's `<|image_pad|>` positions
+                        if (session.fed_tokens.items.len > img_pos) {
+                            session.reset();
+                        }
+                        gpu.setEmbeddingOverride(img_pos, emb.n_tokens, emb.data);
+                    }
+                    std.debug.print("[airmind-serve] Encoded HTTP image ({d}x{d} -> {d} vision tokens)\n", .{ emb.grid_w * 32, emb.grid_h * 32, emb.n_tokens });
+                    return emb;
+                }
+            }
+            var tmp = emb;
+            tmp.deinit(allocator);
+        }
+        return null;
+    }
+};
+
+fn extractMessageContentWithImage(allocator: Allocator, val: std.json.Value, latest_img: *?[]u8) ![]u8 {
     switch (val) {
         .string => |s| return allocator.dupe(u8, s),
         .array => |arr| {
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             for (arr.items) |item| {
-                if (item == .object) {
-                    if (item.object.get("text")) |tv| {
-                        if (tv == .string) try out.appendSlice(allocator, tv.string);
+                if (item != .object) continue;
+                const btype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, btype, "image_url") or std.mem.eql(u8, btype, "input_image")) {
+                    const url_str: ?[]const u8 = blk_u: {
+                        if (item.object.get("image_url")) |iv| {
+                            if (iv == .string) break :blk_u iv.string;
+                            if (iv == .object) {
+                                if (iv.object.get("url")) |uv| if (uv == .string) break :blk_u uv.string;
+                            }
+                        }
+                        break :blk_u null;
+                    };
+                    if (url_str) |us| {
+                        if (try decodeBase64Image(allocator, us)) |raw_bytes| {
+                            if (latest_img.*) |old| allocator.free(old);
+                            latest_img.* = raw_bytes;
+                            try out.appendSlice(allocator, "<|vision_start|><|image_pad|><|vision_end|>");
+                        }
+                    }
+                } else if (std.mem.eql(u8, btype, "image")) {
+                    if (item.object.get("source")) |sv| {
+                        if (sv == .object) {
+                            if (sv.object.get("data")) |dv| {
+                                if (dv == .string) {
+                                    if (try decodeBase64Image(allocator, dv.string)) |raw_bytes| {
+                                        if (latest_img.*) |old| allocator.free(old);
+                                        latest_img.* = raw_bytes;
+                                        try out.appendSlice(allocator, "<|vision_start|><|image_pad|><|vision_end|>");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (item.object.get("text")) |tv| {
+                    if (tv == .string) {
+                        if (out.items.len > 0) try out.append(allocator, '\n');
+                        try out.appendSlice(allocator, tv.string);
                     }
                 }
             }
@@ -3995,6 +4139,12 @@ fn extractMessageContent(allocator: Allocator, val: std.json.Value) ![]u8 {
         },
         else => return allocator.dupe(u8, ""),
     }
+}
+
+fn extractMessageContent(allocator: Allocator, val: std.json.Value) ![]u8 {
+    var dummy_img: ?[]u8 = null;
+    defer if (dummy_img) |d| allocator.free(d);
+    return extractMessageContentWithImage(allocator, val, &dummy_img);
 }
 
 fn parseStopSeqs(allocator: Allocator, val: std.json.Value) ![]const []const u8 {
@@ -4071,6 +4221,8 @@ pub fn runServe(
     );
 
     var req_counter: u64 = 0;
+    var serve_vis: ServeVision = .{};
+    defer serve_vis.deinit();
 
     while (true) {
         const stream = server.accept(io) catch |err| {
@@ -4080,7 +4232,7 @@ pub fn runServe(
         defer stream.close(io);
 
         req_counter += 1;
-        handleConnection(allocator, io, session, stream, base_params, default_no_think, model_name, req_counter) catch |err| {
+        handleConnection(allocator, io, session, &serve_vis, stream, base_params, default_no_think, model_name, req_counter) catch |err| {
             std.debug.print("[airmind-serve] req #{d} error: {any}\n", .{ req_counter, err });
         };
     }
@@ -4154,6 +4306,7 @@ fn handleConnection(
     allocator: Allocator,
     io: Io,
     session: *Session,
+    serve_vis: *ServeVision,
     stream: Io.net.Stream,
     base_params: GenParams,
     default_no_think: bool,
@@ -4208,7 +4361,7 @@ fn handleConnection(
     const is_anthropic_msg = std.mem.eql(u8, req.path, "/v1/messages") or std.mem.eql(u8, req.path, "/messages");
     const is_anthropic_count = std.mem.eql(u8, req.path, "/v1/messages/count_tokens") or std.mem.eql(u8, req.path, "/messages/count_tokens");
     if (std.mem.eql(u8, req.method, "POST") and (is_anthropic_msg or is_anthropic_count)) {
-        try handleAnthropicMessages(allocator, io, session, w, req.body, base_params, default_no_think, model_name, req_id, is_anthropic_count);
+        try handleAnthropicMessages(allocator, io, session, serve_vis, w, req.body, base_params, default_no_think, model_name, req_id, is_anthropic_count);
         return;
     }
 
@@ -4266,6 +4419,8 @@ fn handleConnection(
         }
 
         var has_tools = false;
+        var latest_img_bytes: ?[]u8 = null;
+        defer if (latest_img_bytes) |ib| allocator.free(ib);
         const prompt_res = if (is_chat) blk: {
             const msgs_val = obj.get("messages") orelse {
                 try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Missing 'messages' field\",\"type\":\"invalid_request_error\"}}");
@@ -4314,7 +4469,7 @@ fn handleConnection(
             for (msgs_val.array.items) |item| {
                 if (item != .object) continue;
                 const role = if (item.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                const content = if (item.object.get("content")) |cv| try extractMessageContent(allocator, cv) else try allocator.dupe(u8, "");
+                const content = if (item.object.get("content")) |cv| try extractMessageContentWithImage(allocator, cv, &latest_img_bytes) else try allocator.dupe(u8, "");
                 var tcs: std.ArrayList(ToolCallMsg) = .empty;
                 errdefer {
                     for (tcs.items) |tc| {
@@ -4382,9 +4537,18 @@ fn handleConnection(
             break :blk FittedHttpPrompt{ .prompt_str = ps, .prompt_ids = pids, .orig_tokens = pids.len };
         };
         const prompt_str = prompt_res.prompt_str;
-        const prompt_ids = prompt_res.prompt_ids;
+        var prompt_ids = prompt_res.prompt_ids;
         defer allocator.free(prompt_str);
         defer allocator.free(prompt_ids);
+
+        var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+        defer if (builtin.os.tag == .macos) {
+            if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+            if (active_img_emb) |*im| im.deinit(allocator);
+        };
+        if (latest_img_bytes) |ib| {
+            active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
+        }
 
         if (prompt_ids.len >= session.max_ctx) {
             try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\"}}");
@@ -4694,6 +4858,7 @@ fn handleAnthropicMessages(
     allocator: Allocator,
     io: Io,
     session: *Session,
+    serve_vis: *ServeVision,
     w: *Io.Writer,
     req_body: []const u8,
     base_params: GenParams,
@@ -4860,6 +5025,9 @@ fn handleAnthropicMessages(
         return;
     }
 
+    var latest_img_bytes: ?[]u8 = null;
+    defer if (latest_img_bytes) |ib| allocator.free(ib);
+
     for (msgs_val.array.items) |item| {
         if (item != .object) continue;
         const role = if (item.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
@@ -4925,15 +5093,29 @@ fn handleAnthropicMessages(
                 .tool_calls = try tcs.toOwnedSlice(allocator),
             });
         } else {
-            // User turn may contain `tool_result` blocks and/or `text` blocks
+            // User turn may contain `tool_result`, `image`, and/or `text` blocks
             var text_buf: std.ArrayList(u8) = .empty;
             defer text_buf.deinit(allocator);
             for (content_val.array.items) |blk| {
                 if (blk != .object) continue;
                 const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
                 if (std.mem.eql(u8, btype, "tool_result")) {
-                    const tr_text = if (blk.object.get("content")) |cv| try extractMessageContent(allocator, cv) else try allocator.dupe(u8, "");
+                    const tr_text = if (blk.object.get("content")) |cv| try extractMessageContentWithImage(allocator, cv, &latest_img_bytes) else try allocator.dupe(u8, "");
                     try msgs.append(allocator, .{ .role = "tool", .content = tr_text });
+                } else if (std.mem.eql(u8, btype, "image")) {
+                    if (blk.object.get("source")) |sv| {
+                        if (sv == .object) {
+                            if (sv.object.get("data")) |dv| {
+                                if (dv == .string) {
+                                    if (try decodeBase64Image(allocator, dv.string)) |raw_bytes| {
+                                        if (latest_img_bytes) |old| allocator.free(old);
+                                        latest_img_bytes = raw_bytes;
+                                        try text_buf.appendSlice(allocator, "<|vision_start|><|image_pad|><|vision_end|>");
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (std.mem.eql(u8, btype, "text")) {
                     if (blk.object.get("text")) |tx| {
                         if (tx == .string) {
@@ -4978,9 +5160,18 @@ fn handleAnthropicMessages(
 
     const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_list.items, no_think, session.max_ctx);
     const prompt_str = fitted.prompt_str;
-    const prompt_ids = fitted.prompt_ids;
+    var prompt_ids = fitted.prompt_ids;
     defer allocator.free(prompt_str);
     defer allocator.free(prompt_ids);
+
+    var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+    defer if (builtin.os.tag == .macos) {
+        if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+        if (active_img_emb) |*im| im.deinit(allocator);
+    };
+    if (latest_img_bytes) |ib| {
+        active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
+    }
     if (prompt_ids.len < fitted.orig_tokens) {
         std.debug.print(
             "[airmind-serve] Auto-trimmed oversized Anthropic payload: {d} -> {d}/{d} tok (kept head+tail)\n",
@@ -5501,4 +5692,14 @@ test "parseToolChoice handles OpenAI and Anthropic tool_choice modes" {
             try std.testing.expectEqualStrings(tc.expect[5..], mode.only_name);
         }
     }
+}
+
+test "decodeBase64Image handles raw base64 and data URIs with embedded whitespace" {
+    const allocator = std.testing.allocator;
+    const raw_b64 = (try decodeBase64Image(allocator, "data:image/png;base64,aGVs\nbG8=")).?;
+    defer allocator.free(raw_b64);
+    try std.testing.expectEqualStrings("hello", raw_b64);
+    const plain = (try decodeBase64Image(allocator, "aGVsbG8=")).?;
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings("hello", plain);
 }

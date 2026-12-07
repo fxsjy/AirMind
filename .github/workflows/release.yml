@@ -53,6 +53,7 @@ jobs:
           shasum -a 256 "${ASSET}" | tee "${ASSET}.sha256"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(awk '{print $1}' "${ASSET}.sha256")" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
@@ -60,9 +61,9 @@ jobs:
         run: |
           TAG="${{ steps.pkg.outputs.tag }}"
           ASSET="${{ steps.pkg.outputs.asset }}"
-          SHA="$(awk '{print $1}' "${ASSET}.sha256")"
+          SHA="${{ steps.pkg.outputs.sha256 }}"
           NOTES=$(cat <<EOF
-          Prebuilt Apple Silicon (\`arm64-macos\`) native binary for **AirMind ${TAG}**.
+          Prebuilt Apple Silicon (\`arm64-macos\`, macOS 14.0+) native binary for **AirMind ${TAG}**.
 
           ### Install via Homebrew
           \`\`\`zsh
@@ -83,4 +84,59 @@ jobs:
             gh release create "${TAG}" "${ASSET}" "${ASSET}.sha256" \
               --title "AirMind ${TAG}" \
               --notes "${NOTES}"
+          fi
+
+      - name: Auto-update fxsjy/homebrew-tap Formula (when HOMEBREW_TAP_TOKEN secret is configured)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ASSET: ${{ steps.pkg.outputs.asset }}
+          SHA: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          VER="${TAG#v}"
+          rm -rf /tmp/homebrew-tap
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/fxsjy/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cat > /tmp/homebrew-tap/Formula/airmind.rb <<EOF
+          class Airmind < Formula
+            desc "Zero-dependency Zig + Apple Metal GPU inference engine and local coding agent"
+            homepage "https://github.com/fxsjy/AirMind"
+            url "https://github.com/fxsjy/AirMind/releases/download/${TAG}/${ASSET}"
+            sha256 "${SHA}"
+            license "MIT"
+
+            depends_on arch: :arm64
+            depends_on :macos
+
+            def install
+              bin.install "airmind"
+              doc.install "README.md", "LICENSE"
+            end
+
+            def caveats
+              <<~EOS
+                Run \`airmind\` (or \`airmind setup\`) to auto-detect your Mac's unified memory
+                and download the recommended Qwen4-35B-A3B model shards into ~/.airmind/models:
+                  - <=18 GiB RAM -> UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj
+                  - >=24 GiB RAM -> UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj
+
+                Optional mirror override:
+                  HF_ENDPOINT=https://hf-mirror.com airmind setup
+              EOS
+            end
+
+            test do
+              assert_match "airmind ${VER}", shell_output("#{bin}/airmind --version")
+              assert_match "AirMind", shell_output("#{bin}/airmind --help")
+            end
+          end
+          EOF
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Formula/airmind.rb; then
+            git add Formula/airmind.rb
+            git commit -m "chore: bump airmind formula to ${VER}"
+            git push origin main
           fi

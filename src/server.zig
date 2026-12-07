@@ -3676,8 +3676,18 @@ fn handleAnthropicMessages(
                 if (t_item.object.get("description")) |dv| {
                     if (dv == .string and dv.string.len > 0) {
                         try taw.writer.writeAll(",\"description\":");
-                        // Cap overly verbose Claude Code tool descriptions at 400 bytes to preserve context window!
-                        const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, 400)])];
+                        // Preserve full descriptions for discovery/web tools (e.g. ToolSearch lists deferred WebSearch/WebFetch);
+                        // relax cap for other tools now that 24K/32K/128K ctx + L1/L2 prefix caching are active.
+                        const is_key_tool = std.mem.eql(u8, tname, "ToolSearch") or
+                            std.mem.eql(u8, tname, "WebSearch") or
+                            std.mem.eql(u8, tname, "WebFetch");
+                        const max_desc_bytes: usize = if (is_key_tool)
+                            4096
+                        else if (session.max_ctx >= 32768)
+                            1000
+                        else
+                            600;
+                        const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, max_desc_bytes)])];
                         try writeJsonString(&taw.writer, d_slice);
                     }
                 }

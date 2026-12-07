@@ -21,20 +21,16 @@ fn getPhysicalRamBytes() usize {
 }
 
 /// Compute the maximum Shard-0 trunk weight size allowed for zero-copy full-resident mode.
-/// On macOS VMs (e.g. Apple Virtualization.framework / Paravirtual GPU) and some 16 GiB Macs,
-/// `recommendedMaxWorkingSetSize` is conservatively reported as 8–10.67 GiB (50–67% of RAM),
-/// causing the 10.33 GiB `UD-IQ2_XXS` model to fall back into disk streaming even with 6+ GiB
-/// of free unified RAM. Using `max(working_set - 1200 MiB, phys_ram * 70%)` when `working_set >= 8 GiB`
-/// keeps `UD-IQ2_XXS` full-resident on 16 GiB physical & virtual Macs while keeping 18.6 GiB `IQ4_XS`
-/// safely in streaming mode on <=24 GiB Macs.
-fn computeSafeResidentLimit(working_set: usize, phys_ram: usize) usize {
-    const ws_limit = if (working_set > 1200 * 1024 * 1024) working_set - 1200 * 1024 * 1024 else working_set;
-    const min_ws_for_ram_override: usize = @as(usize, 8) * 1024 * 1024 * 1024;
-    if (phys_ram > 0 and working_set >= min_ws_for_ram_override) {
-        const ram_limit = (phys_ram * 70) / 100;
-        return @max(ws_limit, ram_limit);
-    }
-    return ws_limit;
+/// Strictly respects `MTLDevice.recommendedMaxWorkingSetSize` (which is a hard ceiling on
+/// macOS Paravirtual GPUs / VMs such as 10.67 GiB on 16 GiB VMs: exceeding it causes Metal
+/// command buffer OOM). Reserves exact KV + QSA Indexer + scratch + safety headroom so:
+/// - 16 GiB physical M4 Macs (~12.0 GiB working_set) run 10.33 GiB `UD-IQ2_XXS` full-resident;
+/// - 16 GiB VMs (~10.67 GiB working_set) safely fall back to Streaming GPU LRU instead of OOMing.
+fn computeSafeResidentLimit(working_set: usize, kv_idx_bytes: usize, prefill_cap: usize) usize {
+    const scratch_est: usize = if (prefill_cap >= 1024) 380 * 1024 * 1024 else 220 * 1024 * 1024;
+    const safety_margin: usize = 350 * 1024 * 1024;
+    const overhead: usize = kv_idx_bytes + scratch_est + safety_margin;
+    return if (working_set > overhead) working_set - overhead else 0;
 }
 
 const c = struct {
@@ -569,7 +565,14 @@ pub const MetalEngine = struct {
         }
 
         const phys_ram = getPhysicalRamBytes();
-        const safe_resident_limit = computeSafeResidentLimit(working_set, phys_ram);
+        const prefill_cap_est: usize = @min(PREFILL_CHUNK, @max(MAX_BATCH, prefill_hint));
+        const kv_est_bytes: usize = cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg) * 2;
+        const idx_est_bytes: usize = if (cfg.idx_top_k > 0 and cfg.idx_head_dim == 128 and cfg.idx_n_head == 4)
+            (cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 +
+                cfg.n_qsa_layers * ((max_ctx + @max(1, cfg.idx_kpool) - 1) / @max(1, cfg.idx_kpool)) * cfg.idx_head_dim * 2)
+        else
+            0;
+        const safe_resident_limit = computeSafeResidentLimit(working_set, kv_est_bytes + idx_est_bytes, prefill_cap_est);
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
         const enable_mtp = enable_mtp_req;
 
@@ -4562,32 +4565,30 @@ fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *Tens
     return error.OutOfBounds;
 }
 
-test "computeSafeResidentLimit keeps 10.33 GiB IQ2_XXS resident on 16 GiB physical & virtual Macs while streaming 18.6 GiB IQ4_XS" {
+test "computeSafeResidentLimit strictly respects GPU working_set (safe on 16 GiB VMs and physical Macs)" {
     const gib: usize = 1024 * 1024 * 1024;
     const mib: usize = 1024 * 1024;
     const iq2_trunk: usize = 10579 * mib;
     const iq4_trunk: usize = 18656 * mib;
+    const kv24k: usize = 330 * mib;
+    const kv128k: usize = 1800 * mib;
 
-    // 16 GiB macOS VM (e.g. Paravirtual GPU reporting 10.67 GiB or 8 GiB working set)
-    const vm16_lim = computeSafeResidentLimit(10922 * mib, 16 * gib);
-    try std.testing.expect(iq2_trunk <= vm16_lim);
+    // 16 GiB macOS VM (Paravirtual GPU hard ceiling 10.67 GiB = 10922 MiB): MUST stream to avoid OOM!
+    const vm16_lim = computeSafeResidentLimit(10922 * mib, kv24k, 512);
+    try std.testing.expect(iq2_trunk > vm16_lim);
     try std.testing.expect(iq4_trunk > vm16_lim);
 
-    const vm16_tight = computeSafeResidentLimit(8 * gib, 16 * gib);
-    try std.testing.expect(iq2_trunk <= vm16_tight);
-    try std.testing.expect(iq4_trunk > vm16_tight);
-
-    // 16 GiB physical M4 Mac (12 GiB working set)
-    const phys16_lim = computeSafeResidentLimit(12 * gib, 16 * gib);
+    // 16 GiB physical M4 Mac (~12.0 GiB working_set): IQ2_XXS stays full-resident, IQ4_XS streams!
+    const phys16_lim = computeSafeResidentLimit(12 * gib, kv24k, 512);
     try std.testing.expect(iq2_trunk <= phys16_lim);
     try std.testing.expect(iq4_trunk > phys16_lim);
 
-    // 24 GiB Mac: IQ2 resident, IQ4 streaming
-    const mac24_lim = computeSafeResidentLimit(16 * gib, 24 * gib);
+    // 24 GiB Mac (~16 GiB working_set): IQ2 resident, IQ4 streaming
+    const mac24_lim = computeSafeResidentLimit(16 * gib, kv24k, 1024);
     try std.testing.expect(iq2_trunk <= mac24_lim);
     try std.testing.expect(iq4_trunk > mac24_lim);
 
-    // 48 GiB M4 Pro: IQ4 resident
-    const mac48_lim = computeSafeResidentLimit(38338 * mib, 48 * gib);
+    // 48 GiB M4 Pro (38338 MiB working_set): IQ4 resident even at 128K ctx
+    const mac48_lim = computeSafeResidentLimit(38338 * mib, kv128k, 1024);
     try std.testing.expect(iq4_trunk <= mac48_lim);
 }

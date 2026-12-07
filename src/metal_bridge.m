@@ -289,6 +289,14 @@ double mtl_enc_commit_and_wait(MtlEnc *enc) {
         [enc->enc endEncoding];
         [enc->cmd commit];
         [enc->cmd waitUntilCompleted];
+        if (enc->cmd.status == MTLCommandBufferStatusError) {
+            static int err_logged = 0;
+            if (err_logged < 3) {
+                err_logged++;
+                const char *msg = enc->cmd.error ? [[enc->cmd.error localizedDescription] UTF8String] : "unknown GPU error";
+                fprintf(stderr, "[airmind-metal] GPU command buffer error: %s (if out of VRAM, pass --cache-mb <MiB>)\n", msg);
+            }
+        }
         double dt = 0.0;
         if (enc->cmd.GPUEndTime > enc->cmd.GPUStartTime) {
             dt = enc->cmd.GPUEndTime - enc->cmd.GPUStartTime;

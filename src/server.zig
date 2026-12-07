@@ -598,9 +598,9 @@ pub const Session = struct {
             .use_gpu = use_gpu and (builtin.os.tag == .macos),
         };
         if (builtin.os.tag == .macos and s.use_gpu) {
-            // Big-RAM Macs (max_ctx >= 16K, i.e. 24GB/48GB+) use 1024-tok prefill chunks to amortize
-            // 19.1 GiB 4-bit MoE weights 4x better; 16 GiB Macs use 512-tok chunks.
-            const prefill_hint: usize = if (max_ctx >= 16384)
+            // Big-RAM Macs (max_ctx >= 32K, i.e. 24GB/32GB/48GB+) use 1024-tok prefill chunks to amortize
+            // 19.1 GiB 4-bit MoE weights 4x better; 16 GiB Macs (24K default) use 512-tok chunks.
+            const prefill_hint: usize = if (max_ctx >= 32768)
                 @min(metal.PREFILL_CHUNK, max_ctx)
             else
                 @min(@as(usize, 512), max_ctx);

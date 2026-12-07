@@ -808,9 +808,11 @@ pub const MetalEngine = struct {
 
             const layout = expert_cache.ExpertCache.computeSlotLayout(layer_disk);
             const total_experts = cfg.n_layer * cfg.n_expert;
-            // Scale headroom dynamically with Q8_0 KV cache + 2-slot state snapshots so `-c 16384` stays lag-free!
+            // Scale headroom dynamically with Q8_0 KV + QSA Indexer cache + state snapshots so 24K stays lag-free!
             const kv_total_bytes: usize = cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg) * 2;
-            const headroom: usize = @as(usize, 950) * 1024 * 1024 + kv_total_bytes * 2;
+            const idx_total_bytes: usize = cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 +
+                cfg.n_qsa_layers * ((max_ctx + @max(1, cfg.idx_kpool) - 1) / @max(1, cfg.idx_kpool)) * cfg.idx_head_dim * 2;
+            const headroom: usize = @as(usize, 950) * 1024 * 1024 + (kv_total_bytes + idx_total_bytes) * 2;
             const default_budget: usize = if (working_set > dense_cursor + headroom)
                 working_set - dense_cursor - headroom
             else
@@ -884,7 +886,8 @@ pub const MetalEngine = struct {
         const idx_max_blocks: usize = if (has_qsa_indexer) (max_ctx + cfg.idx_kpool - 1) / cfg.idx_kpool else 1;
         const idx_max_sel_blks: usize = if (has_qsa_indexer) @max(1, cfg.idx_top_k / cfg.idx_kpool) else 1;
         const idx_max_groups: usize = (prefill_cap + 3) / 4;
-        const use_f16_scratch = (exp_cache_opt == null and prefill_cap >= 128);
+        // Only allocate 56-64 MiB private FP16 GEMM scratch on >=24 GiB Macs (working_set >= 14 GiB) so 16 GiB Macs stay swap-free!
+        const use_f16_scratch = (exp_cache_opt == null and prefill_cap >= 128 and working_set >= @as(usize, 14) * 1024 * 1024 * 1024);
         const max_dense_w_elems: usize = @max(
             (conv_dim + val_dim) * cfg.n_embd,
             @max(2 * cfg.n_head * cfg.head_dim * cfg.n_embd, hc_dim * @max(cfg.hc_low_rank + cfg.hc_mult, 256)),
@@ -931,11 +934,11 @@ pub const MetalEngine = struct {
             .p_moe_top8_shgate_turbo = try makePipe(ctx, "k_moe_top8_and_shgate_turbo"),
             .p_moe_top8_b_turbo = try makePipe(ctx, "k_moe_top8_batch_turbo"),
 
-            .buf_mtp_tok_emb = try allocZeroed(ctx, cfg.n_embd * 4),
-            .buf_mtp_eh = try allocZeroed(ctx, cfg.hc_mult * 2 * cfg.n_embd * 4),
-            .buf_mtp_h = try allocZeroed(ctx, hc_dim * 4),
-            .buf_mtp_kv_k = try allocZeroed(ctx, max_ctx * kvTokenBytes(&cfg)),
-            .buf_mtp_kv_v = try allocZeroed(ctx, max_ctx * kvTokenBytes(&cfg)),
+            .buf_mtp_tok_emb = try allocZeroed(ctx, if (mtp_opt != null) cfg.n_embd * 4 else 4),
+            .buf_mtp_eh = try allocZeroed(ctx, if (mtp_opt != null) cfg.hc_mult * 2 * cfg.n_embd * 4 else 4),
+            .buf_mtp_h = try allocZeroed(ctx, if (mtp_opt != null) hc_dim * 4 else 4),
+            .buf_mtp_kv_k = try allocZeroed(ctx, if (mtp_opt != null) max_ctx * kvTokenBytes(&cfg) else 4),
+            .buf_mtp_kv_v = try allocZeroed(ctx, if (mtp_opt != null) max_ctx * kvTokenBytes(&cfg) else 4),
             .buf_x_trans = try allocZeroed(ctx, 8192 * 4 * 4),
             .p_mtp_prep_eh = try makePipe(ctx, "k_mtp_prep_eh"),
             .p_mtp_prep_eh_b = try makePipe(ctx, "k_mtp_prep_eh_batch"),
@@ -3900,6 +3903,7 @@ pub const MetalEngine = struct {
 
     /// Copies trunk residual `buf_res_hc[slot]` (right after layer 39) into `buf_mtp_h` for MTP drafting!
     pub fn saveTrunkH(self: *MetalEngine, slot: usize) void {
+        if (self.mtp == null) return;
         const hc_dim = self.cfg.hc_mult * self.cfg.n_embd;
         const src: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_res_hc)));
         const dst: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_mtp_h)));

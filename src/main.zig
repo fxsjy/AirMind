@@ -63,7 +63,7 @@ const HostProfile = struct {
             .p_cores = @max(1, p_cores),
             .e_cores = e_cores,
             .total_cores = @max(1, total_cores),
-            .default_ctx = if (mem_gib <= 18) 12288 else if (mem_gib < 36) 16384 else 65536,
+            .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else 131072,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib <= 18) 4096 else 8192,
             // Off by default: on 4-bit UD-IQ4_XS, ungrouped forwardBatch(M=3) takes 3.6x single-token decode (18 vs 37.5 tok/s).

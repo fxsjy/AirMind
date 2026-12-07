@@ -22,7 +22,7 @@ AirMind compiles to a single native binary with **zero external runtime dependen
     - Interactive approval (`[y]es / [n]o / [a]lways` or `--yolo`): `write_file`, `edit_file`, `run_shell`.
   - **UTF-8 / CJK-aware terminal line editor**: full Left/Right/Home/End cursor navigation, mid-line insert/delete across wrapped Chinese + English text, Up/Down history, `Ctrl-C` live reply interrupt without exiting the REPL, 256-color Tokyo Night theme, and automatic two-stage context compaction.
 - **Long-Context Q8_0 KV Cache, FlashAttention & Instant Startup**
-  - **Q8_0 quantized KV cache** (`10.6 MiB / 1K` ctx, 47% smaller than FP16) + **GQA-8×4 FlashAttention-2** prefill + **16-split FlashDecoding** QSA — adaptive defaults of **12K** (16 GiB), **16K** (24–32 GiB), and **64K** (≥36 GiB).
+  - **Q8_0 quantized KV cache** (`10.6 MiB / 1K` ctx, 47% smaller than FP16) + **GPU QSA Lightning Indexer (`top_k=2048`)** + **FlashAttention-2** prefill + **16-split FlashDecoding** — adaptive defaults of **24K** (16 GiB), **32K** (24–32 GiB), and **128K** (≥36 GiB).
   - **Disk-persisted KV+GDN prefix cache** (`/tmp/airmind_prefix_*.zqs`): restores 1,300+ system + tool tokens in **~15–55 ms** on repeat launches (~1s cold boot to ready).
   - **Zero-RAM Stochastic N-gram Speculative Decoding**: exact Leviathan rejection sampling compatible with `temperature`, `min_p`, and `repeat_penalty` — accepts up to **~40% free tokens** when generating code & unit tests with **0 MiB** extra weights.
 - **Fits 16 GiB to 48+ GiB Apple Silicon Without Swap**

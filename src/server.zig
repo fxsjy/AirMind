@@ -202,16 +202,16 @@ pub fn formatChatPromptWithEffort(
         try buf.appendSlice(allocator, eff_role);
         try buf.append(allocator, '\n');
         if (std.mem.eql(u8, eff_role, "assistant")) {
-            const trimmed = std.mem.trim(u8, msg.content, " \t\r\n");
-            if (std.mem.startsWith(u8, trimmed, "<think>")) {
-                try buf.appendSlice(allocator, trimmed);
-            } else if (std.mem.indexOf(u8, trimmed, "</think>") != null) {
+            const lead_trimmed = std.mem.trimStart(u8, msg.content, " \t\r\n");
+            if (std.mem.startsWith(u8, lead_trimmed, "<think>")) {
+                try buf.appendSlice(allocator, msg.content);
+            } else if (std.mem.indexOf(u8, msg.content, "</think>") != null) {
                 // Generated in --think / low-think mode (prompt already had opening `<think>`): restore exact prefix!
                 try buf.appendSlice(allocator, "<think>");
-                try buf.appendSlice(allocator, trimmed);
+                try buf.appendSlice(allocator, msg.content);
             } else {
                 try buf.appendSlice(allocator, "<think></think>");
-                try buf.appendSlice(allocator, trimmed);
+                try buf.appendSlice(allocator, msg.content);
             }
             for (msg.tool_calls) |tc| {
                 try buf.appendSlice(allocator, "<tool_call>\n<function=");
@@ -2331,6 +2331,9 @@ pub fn runRepl(
     }.init;
     try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
 
+    var synced_hist_len: usize = 0;
+    var need_close_assistant: bool = false;
+
     // Pre-fill static system prompt + tools into GPU KV/GDN cache right at startup so the first "hello" replies instantly!
     if (agent_mode) {
         const pre_prompt = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
@@ -2345,6 +2348,10 @@ pub fn runRepl(
         defer allocator.free(pre_ids);
         const t_p0 = Io.Clock.awake.now(io);
         const from_disk = try session.prefillPrefix(io, pre_ids, model_fp, true);
+        if (session.fed_tokens.items.len == pre_ids.len and pre_ids.len > 0) {
+            synced_hist_len = history.items.len;
+            need_close_assistant = false;
+        }
         const pre_ms = @as(f64, @floatFromInt(t_p0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
         const th_err = agent.Theme.detect(2);
         if (from_disk) {
@@ -2426,6 +2433,8 @@ pub fn runRepl(
         }
         if (std.mem.eql(u8, trimmed, "/clear") or std.mem.eql(u8, trimmed, "/reset")) {
             session.reset();
+            synced_hist_len = 0;
+            need_close_assistant = false;
             freeChatHistory(allocator, &history);
             try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
             if (agent_mode) {
@@ -2436,6 +2445,9 @@ pub fn runRepl(
                 const pids = try session.tok.encode(allocator, spref);
                 defer allocator.free(pids);
                 _ = session.prefillPrefix(io, pids, model_fp, false) catch false;
+                if (session.fed_tokens.items.len == pids.len and pids.len > 0) {
+                    synced_hist_len = history.items.len;
+                }
             }
             try out.writeAll("[context cleared (system cache ready)]\n");
             try out.flush();
@@ -2447,6 +2459,8 @@ pub fn runRepl(
                 .low => .high,
                 .high => .off,
             };
+            synced_hist_len = 0;
+            need_close_assistant = false;
             try out.print("[thinking mode: {s}{s}]\n", .{
                 effort.label(),
                 if (effort == .low) " (balanced, max 384 think tok)" else "",
@@ -2457,6 +2471,8 @@ pub fn runRepl(
         if (std.mem.eql(u8, trimmed, "/agent")) {
             agent_mode = !agent_mode;
             session.reset();
+            synced_hist_len = 0;
+            need_close_assistant = false;
             freeChatHistory(allocator, &history);
             try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
             try out.print("[agent tools: {s} (context reset)]\n", .{if (agent_mode) "on" else "off"});
@@ -2488,6 +2504,8 @@ pub fn runRepl(
         if (std.mem.eql(u8, trimmed, "/compact")) {
             const b1 = try compactHistoryStage(allocator, &history, true);
             session.reset();
+            synced_hist_len = 0;
+            need_close_assistant = false;
             try out.print("[compacted history: freed ~{d} bytes, {d} messages kept]\n", .{ b1, history.items.len });
             try out.flush();
             continue;
@@ -2513,17 +2531,57 @@ pub fn runRepl(
 
         while (step_idx < max_tool_steps) : (step_idx += 1) {
             const tools_slice: []const []const u8 = if (agent_mode) &agent.AGENT_TOOLS_JSON else &.{};
-            var prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
-            var prompt_ids = try session.tok.encode(allocator, prompt_str);
+            var prompt_str: []u8 = &.{};
+            var prompt_ids: []u32 = &.{};
+
+            // Fast incremental token append: reuse exact `session.fed_tokens` prefix and ONLY tokenize new user/tool turns!
+            // Eliminates random `cached 0` resets caused by BPE boundary re-merging, trailing newlines, or XML tool_call reformatting!
+            const can_incremental = (synced_hist_len > 0) and
+                (synced_hist_len <= history.items.len) and
+                (session.fed_tokens.items.len > 0);
+            if (can_incremental) {
+                var dbuf: std.ArrayList(u8) = .empty;
+                defer dbuf.deinit(allocator);
+                if (need_close_assistant) {
+                    try dbuf.appendSlice(allocator, "<|im_end|>\n");
+                }
+                for (history.items[synced_hist_len..]) |msg| {
+                    const eff_role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+                    try dbuf.appendSlice(allocator, "<|im_start|>");
+                    try dbuf.appendSlice(allocator, eff_role);
+                    try dbuf.append(allocator, '\n');
+                    try dbuf.appendSlice(allocator, msg.content);
+                    if (std.mem.eql(u8, eff_role, "tool")) {
+                        try dbuf.appendSlice(allocator, "\n<|im_end|>\n");
+                    } else {
+                        try dbuf.appendSlice(allocator, "<|im_end|>\n");
+                    }
+                }
+                try dbuf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
+                if (effort == .off) {
+                    try dbuf.appendSlice(allocator, "</think>");
+                }
+                const delta_ids = try session.tok.encode(allocator, dbuf.items);
+                defer allocator.free(delta_ids);
+                const combined = try allocator.alloc(u32, session.fed_tokens.items.len + delta_ids.len);
+                @memcpy(combined[0..session.fed_tokens.items.len], session.fed_tokens.items);
+                @memcpy(combined[session.fed_tokens.items.len..], delta_ids);
+                prompt_ids = combined;
+            } else {
+                prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
+                prompt_ids = try session.tok.encode(allocator, prompt_str);
+            }
 
             // Hysteresis auto-compaction: trigger at 82% of max_ctx, compact down to <=55% so we don't thrash every turn!
             const high_water: usize = (session.max_ctx * 82) / 100;
             const low_target: usize = (session.max_ctx * 55) / 100;
             if (prompt_ids.len >= high_water) {
+                synced_hist_len = 0;
+                need_close_assistant = false;
                 const before_toks = prompt_ids.len;
                 // Stage 1: shrink old verbose tool outputs + large already-written `write_file` args
                 _ = try compactHistoryStage(allocator, &history, false);
-                allocator.free(prompt_str);
+                if (prompt_str.len > 0) allocator.free(prompt_str);
                 allocator.free(prompt_ids);
                 prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                 prompt_ids = try session.tok.encode(allocator, prompt_str);
@@ -2544,7 +2602,7 @@ pub fn runRepl(
                     });
                 }
             }
-            defer allocator.free(prompt_str);
+            defer if (prompt_str.len > 0) allocator.free(prompt_str);
             defer allocator.free(prompt_ids);
 
             if (prompt_ids.len + 32 >= session.max_ctx) {
@@ -2735,6 +2793,8 @@ pub fn runRepl(
                 else
                     try allocator.dupe(u8, "[interrupted by user]");
                 try history.append(allocator, .{ .role = "assistant", .content = saved_reply });
+                synced_hist_len = 0;
+                need_close_assistant = false;
                 try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
                 try out.flush();
                 break;
@@ -2742,6 +2802,13 @@ pub fn runRepl(
 
             if (!agent_mode) {
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
+                if (std.mem.eql(u8, st.finish_reason, "stop")) {
+                    synced_hist_len = history.items.len;
+                    need_close_assistant = true;
+                } else {
+                    synced_hist_len = 0;
+                    need_close_assistant = false;
+                }
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
                 try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s | ctx {d}/{d}]{s}\n", .{
@@ -2773,6 +2840,8 @@ pub fn runRepl(
                         .role = "user",
                         .content = try allocator.dupe(u8, "Please rewrite cleanly and concisely (~80-110 lines, under 3.5 KB, no repetitive SVG paths) so it completes in one write_file call."),
                     });
+                    synced_hist_len = 0;
+                    need_close_assistant = false;
                     continue;
                 }
                 if (in_tool_call and (std.mem.eql(u8, st.finish_reason, "length") or hit_repeat)) {
@@ -2785,6 +2854,13 @@ pub fn runRepl(
                     if (clean_rem.len > 0) try out.writeAll(clean_rem);
                 }
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
+                if (std.mem.eql(u8, st.finish_reason, "stop")) {
+                    synced_hist_len = history.items.len;
+                    need_close_assistant = true;
+                } else {
+                    synced_hist_len = 0;
+                    need_close_assistant = false;
+                }
                 const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
                 try out.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
@@ -2814,6 +2890,13 @@ pub fn runRepl(
                 .content = try allocator.dupe(u8, std.mem.trimEnd(u8, parsed_reply.visible_text, " \t\r\n")),
                 .tool_calls = tc_msgs,
             });
+            if (std.mem.eql(u8, st.finish_reason, "stop")) {
+                synced_hist_len = history.items.len;
+                need_close_assistant = true;
+            } else {
+                synced_hist_len = 0;
+                need_close_assistant = false;
+            }
 
             if (printed_visible) try out.writeAll("\n");
 

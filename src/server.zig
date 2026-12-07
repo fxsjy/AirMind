@@ -3238,6 +3238,57 @@ pub fn runServe(
     }
 }
 
+const ToolChoiceMode = union(enum) {
+    auto,
+    none,
+    only_name: []const u8,
+};
+
+fn parseToolChoice(obj: std.json.ObjectMap) ToolChoiceMode {
+    const tcv = obj.get("tool_choice") orelse return .auto;
+    switch (tcv) {
+        .string => |s| {
+            if (std.mem.eql(u8, s, "none")) return .none;
+            return .auto;
+        },
+        .object => |tc_obj| {
+            const typ = if (tc_obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+            if (std.mem.eql(u8, typ, "none")) return .none;
+            // Anthropic: {"type": "tool", "name": "foo"}
+            if (std.mem.eql(u8, typ, "tool")) {
+                if (tc_obj.get("name")) |nv| {
+                    if (nv == .string and nv.string.len > 0) return .{ .only_name = nv.string };
+                }
+            }
+            // OpenAI: {"type": "function", "function": {"name": "foo"}}
+            if (tc_obj.get("function")) |fv| {
+                if (fv == .object) {
+                    if (fv.object.get("name")) |nv| {
+                        if (nv == .string and nv.string.len > 0) return .{ .only_name = nv.string };
+                    }
+                }
+            }
+            return .auto;
+        },
+        else => return .auto,
+    }
+}
+
+fn openaiToolItemName(t_item: std.json.Value) []const u8 {
+    if (t_item != .object) return "";
+    if (t_item.object.get("function")) |fv| {
+        if (fv == .object) {
+            if (fv.object.get("name")) |nv| {
+                if (nv == .string) return nv.string;
+            }
+        }
+    }
+    if (t_item.object.get("name")) |nv| {
+        if (nv == .string) return nv.string;
+    }
+    return "";
+}
+
 fn handleConnection(
     allocator: Allocator,
     io: Io,
@@ -3351,17 +3402,24 @@ fn handleConnection(
                 for (tools_list.items) |tj| allocator.free(tj);
                 tools_list.deinit(allocator);
             }
-            if (obj.get("tools")) |tv| {
-                if (tv == .array) {
-                    for (tv.array.items) |t_item| {
-                        var taw: Io.Writer.Allocating = .init(allocator);
-                        defer taw.deinit();
-                        try writeJsonValue(&taw.writer, t_item);
-                        try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
+            const tool_choice = parseToolChoice(obj);
+            if (tool_choice != .none) {
+                if (obj.get("tools")) |tv| {
+                    if (tv == .array) {
+                        for (tv.array.items) |t_item| {
+                            if (tool_choice == .only_name) {
+                                const tname = openaiToolItemName(t_item);
+                                if (!std.mem.eql(u8, tname, tool_choice.only_name)) continue;
+                            }
+                            var taw: Io.Writer.Allocating = .init(allocator);
+                            defer taw.deinit();
+                            try writeJsonValue(&taw.writer, t_item);
+                            try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
+                        }
                     }
                 }
             }
-            has_tools = tools_list.items.len > 0;
+            has_tools = (tool_choice != .none) and (tools_list.items.len > 0);
 
             var msgs: std.ArrayList(ChatMessage) = .empty;
             defer {
@@ -3746,46 +3804,50 @@ fn handleAnthropicMessages(
         for (tools_list.items) |tj| allocator.free(tj);
         tools_list.deinit(allocator);
     }
-    if (obj.get("tools")) |tv| {
-        if (tv == .array) {
-            for (tv.array.items) |t_item| {
-                if (t_item != .object) continue;
-                const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-                if (tname.len == 0) continue;
-                var taw: Io.Writer.Allocating = .init(allocator);
-                defer taw.deinit();
-                try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                try writeJsonString(&taw.writer, tname);
-                if (t_item.object.get("description")) |dv| {
-                    if (dv == .string and dv.string.len > 0) {
-                        try taw.writer.writeAll(",\"description\":");
-                        // Preserve full descriptions for discovery/web tools (e.g. ToolSearch lists deferred WebSearch/WebFetch);
-                        // relax cap for other tools now that 24K/32K/128K ctx + L1/L2 prefix caching are active.
-                        const is_key_tool = std.mem.eql(u8, tname, "ToolSearch") or
-                            std.mem.eql(u8, tname, "WebSearch") or
-                            std.mem.eql(u8, tname, "WebFetch");
-                        const max_desc_bytes: usize = if (is_key_tool)
-                            4096
-                        else if (session.max_ctx >= 32768)
-                            1000
-                        else
-                            600;
-                        const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, max_desc_bytes)])];
-                        try writeJsonString(&taw.writer, d_slice);
+    const tool_choice = parseToolChoice(obj);
+    if (tool_choice != .none) {
+        if (obj.get("tools")) |tv| {
+            if (tv == .array) {
+                for (tv.array.items) |t_item| {
+                    if (t_item != .object) continue;
+                    const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                    if (tname.len == 0) continue;
+                    if (tool_choice == .only_name and !std.mem.eql(u8, tname, tool_choice.only_name)) continue;
+                    var taw: Io.Writer.Allocating = .init(allocator);
+                    defer taw.deinit();
+                    try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+                    try writeJsonString(&taw.writer, tname);
+                    if (t_item.object.get("description")) |dv| {
+                        if (dv == .string and dv.string.len > 0) {
+                            try taw.writer.writeAll(",\"description\":");
+                            // Preserve full descriptions for discovery/web tools (e.g. ToolSearch lists deferred WebSearch/WebFetch);
+                            // relax cap for other tools now that 24K/32K/128K ctx + L1/L2 prefix caching are active.
+                            const is_key_tool = std.mem.eql(u8, tname, "ToolSearch") or
+                                std.mem.eql(u8, tname, "WebSearch") or
+                                std.mem.eql(u8, tname, "WebFetch");
+                            const max_desc_bytes: usize = if (is_key_tool)
+                                4096
+                            else if (session.max_ctx >= 32768)
+                                1000
+                            else
+                                600;
+                            const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, max_desc_bytes)])];
+                            try writeJsonString(&taw.writer, d_slice);
+                        }
                     }
+                    try taw.writer.writeAll(",\"parameters\":");
+                    if (t_item.object.get("input_schema")) |sv| {
+                        try writeJsonValue(&taw.writer, sv);
+                    } else {
+                        try taw.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
+                    }
+                    try taw.writer.writeAll("}}");
+                    try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
                 }
-                try taw.writer.writeAll(",\"parameters\":");
-                if (t_item.object.get("input_schema")) |sv| {
-                    try writeJsonValue(&taw.writer, sv);
-                } else {
-                    try taw.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
-                }
-                try taw.writer.writeAll("}}");
-                try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
             }
         }
     }
-    const has_tools = tools_list.items.len > 0;
+    const has_tools = (tool_choice != .none) and (tools_list.items.len > 0);
 
     // 2. Build ChatMessage list from Anthropic `system` + `messages`
     var msgs: std.ArrayList(ChatMessage) = .empty;
@@ -4342,4 +4404,31 @@ test "calcVisualPos tracks explicit newlines, CJK widths, and deferred wrap accu
     try std.testing.expectEqual(@as(usize, 1), p3.row);
     try std.testing.expectEqual(@as(usize, 2), p3.col);
     try std.testing.expect(!p3.deferred_wrap);
+}
+
+test "parseToolChoice handles OpenAI and Anthropic tool_choice modes" {
+    const allocator = std.testing.allocator;
+
+    const cases = [_]struct { json: []const u8, expect: []const u8 }{
+        .{ .json = "{}", .expect = "auto" },
+        .{ .json = "{\"tool_choice\":\"none\"}", .expect = "none" },
+        .{ .json = "{\"tool_choice\":\"auto\"}", .expect = "auto" },
+        .{ .json = "{\"tool_choice\":\"required\"}", .expect = "auto" },
+        .{ .json = "{\"tool_choice\":{\"type\":\"none\"}}", .expect = "none" },
+        .{ .json = "{\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}}", .expect = "only:get_weather" },
+        .{ .json = "{\"tool_choice\":{\"type\":\"tool\",\"name\":\"web_fetch\"}}", .expect = "only:web_fetch" },
+    };
+    for (cases) |tc| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, tc.json, .{});
+        defer parsed.deinit();
+        const mode = parseToolChoice(parsed.value.object);
+        if (std.mem.eql(u8, tc.expect, "auto")) {
+            try std.testing.expect(mode == .auto);
+        } else if (std.mem.eql(u8, tc.expect, "none")) {
+            try std.testing.expect(mode == .none);
+        } else if (std.mem.startsWith(u8, tc.expect, "only:")) {
+            try std.testing.expect(mode == .only_name);
+            try std.testing.expectEqualStrings(tc.expect[5..], mode.only_name);
+        }
+    }
 }

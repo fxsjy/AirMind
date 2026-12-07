@@ -2134,10 +2134,24 @@ fn readLineInteractive(
     var cursor: usize = 0;
     var prev_cursor_row: usize = 0;
     var hist_idx: usize = cmd_history.len;
+    var unread_byte: ?u8 = null;
     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
 
+    const hasNextByteQuick = struct {
+        fn check(r: *Io.Reader, timeout_ms: i32) bool {
+            if (r.buffered().len > 0) return true;
+            if (builtin.os.tag == .windows) return false;
+            var pfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+            const rc = std.posix.poll(&pfd, timeout_ms) catch 0;
+            return rc > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0;
+        }
+    }.check;
+
     while (true) {
-        const b = stdin.takeByte() catch |err| switch (err) {
+        const b = if (unread_byte) |ub| blk_ub: {
+            unread_byte = null;
+            break :blk_ub ub;
+        } else stdin.takeByte() catch |err| switch (err) {
             error.EndOfStream => return if (line_buf.items.len == 0) .eof else .line,
             else => return err,
         };
@@ -2253,23 +2267,25 @@ fn readLineInteractive(
                 }
             },
             0x1B => { // ANSI Escape sequences: Bracketed Paste, Shift/Option+Enter, arrows, Home/End, Delete
-                // Distinguish a standalone ESC key (e.g. IME cancel) from a multi-byte terminal escape sequence:
-                // terminal sequences arrive as a single burst (<1ms), whereas a lone ESC has no trailing byte within 25ms.
-                if (builtin.os.tag != .windows and stdin.buffered().len == 0) {
-                    var epfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
-                    const erc = std.posix.poll(&epfd, 25) catch 0;
-                    if (erc <= 0 or (epfd[0].revents & std.posix.POLL.IN) == 0) continue;
-                }
+                // Terminal escape sequences arrive as a single atomic burst (<1ms).
+                // A 5ms timeout cleanly ignores a standalone ESC key (even if followed quickly by Enter!).
+                if (!hasNextByteQuick(stdin, 5)) continue;
                 const b1 = stdin.takeByte() catch continue;
                 if (b1 == '[') {
-                    // Collect CSI parameters (digits / ';') until final byte in 0x40..0x7E
+                    // Collect valid CSI parameter/intermediate bytes (0x20..0x3F) until final byte (0x40..0x7E).
+                    // Never swallow control bytes like `\r` if a malformed/incomplete CSI sequence arrives!
                     var param_buf: [24]u8 = undefined;
                     var param_len: usize = 0;
                     var final_b: u8 = 0;
-                    while (true) {
+                    while (hasNextByteQuick(stdin, 5)) {
                         const nb = stdin.takeByte() catch break;
                         if (nb >= 0x40 and nb <= 0x7E) {
                             final_b = nb;
+                            break;
+                        }
+                        if (nb < 0x20 or nb > 0x3F) {
+                            // Unexpected control byte (e.g. '\r'): abort CSI and push it back so Enter is never lost!
+                            unread_byte = nb;
                             break;
                         }
                         if (param_len < param_buf.len) {
@@ -2277,6 +2293,7 @@ fn readLineInteractive(
                             param_len += 1;
                         }
                     }
+                    if (final_b == 0) continue;
                     const params = param_buf[0..param_len];
 
                     if (final_b == '~' and std.mem.eql(u8, params, "200")) {
@@ -2429,6 +2446,7 @@ fn readLineInteractive(
                     cursor += 1;
                     try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
                 } else if (b1 == 'O') {
+                    if (!hasNextByteQuick(stdin, 5)) continue;
                     const b2 = stdin.takeByte() catch continue;
                     if (b2 == 'H' and cursor > 0) {
                         cursor = 0;
@@ -2436,6 +2454,8 @@ fn readLineInteractive(
                     } else if (b2 == 'F' and cursor < line_buf.items.len) {
                         cursor = line_buf.items.len;
                         try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    } else if (b2 < 0x20) {
+                        unread_byte = b2;
                     }
                 } else if (b1 == 'b' and cursor > 0) { // macOS Option+Left sends ESC b
                     while (cursor > 0 and (line_buf.items[cursor - 1] == ' ' or line_buf.items[cursor - 1] == '\n')) cursor = utf8PrevBoundary(line_buf.items, cursor);
@@ -2453,12 +2473,22 @@ fn readLineInteractive(
                     const seq_len: usize = if (b < 0x80) 1 else if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
                     seq[0] = b;
                     var got: usize = 1;
-                    while (got < seq_len) : (got += 1) {
-                        seq[got] = stdin.takeByte() catch break;
+                    while (got < seq_len) {
+                        if (!hasNextByteQuick(stdin, 10)) break;
+                        const nb = stdin.takeByte() catch break;
+                        if ((nb & 0xC0) != 0x80) {
+                            // Not a valid UTF-8 continuation byte (e.g. '\r'): push it back so Enter is NEVER swallowed!
+                            unread_byte = nb;
+                            break;
+                        }
+                        seq[got] = nb;
+                        got += 1;
                     }
-                    try line_buf.insertSlice(allocator, cursor, seq[0..got]);
-                    cursor += got;
-                    try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    if (got == seq_len and std.unicode.utf8ValidateSlice(seq[0..got])) {
+                        try line_buf.insertSlice(allocator, cursor, seq[0..got]);
+                        cursor += got;
+                        try redrawInteractiveLine(out, prompt, line_buf.items, cursor, &prev_cursor_row);
+                    }
                 }
             },
         }

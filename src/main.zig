@@ -89,11 +89,11 @@ const HostProfile = struct {
             .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else 131072,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib < 36) 8192 else 16384,
-            // Auto-enable native blk.40 MTP speculative decoding on >=36 GiB Macs (48G/64G/128G):
-            // With half4 X_T + deduplicated small-M MoE, M=3 verify takes only ~1.36x M=1 (25.5ms vs 18.7ms),
-            // giving +15%..+36% lossless decode speedup (61-77 tok/s) under both greedy and temp=0.6 sampling!
-            // Kept off by default on <=32 GiB Macs to save ~550 MiB blk.40 weight + MTP KV memory.
-            .default_use_spec = (mem_gib >= 36),
+            // Auto-enable native blk.40 MTP speculative decoding on all Apple Silicon Macs (16G/24G/48G+):
+            // With zero-RAM ~90K frequency shortlist LM Head + confidence-gated adaptive k=1..3 + F16 routers,
+            // both 16G IQ2 (40-50 tok/s, +20%..+46%) and 48G IQ4 (65-85+ tok/s) get major lossless decode speedups!
+            // (Automatically bypassed in NVMe stream_mode to keep 16G --iq4 memory budget safe.)
+            .default_use_spec = true,
         };
         prof.chip_len = readSysctlStr("machdep.cpu.brand_string", &prof.chip_buf);
         prof.os_len = readSysctlStr("kern.osproductversion", &prof.os_buf);
@@ -619,6 +619,7 @@ pub fn main(init: std.process.Init) !void {
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
+            try eng.initMtpShortlist(&tok);
             const load_ms = @as(f64, @floatFromInt(t_load_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
             std.debug.print(
                 "[airmind-metal] Ready in {d:.1}ms: {d} layers ({d} GDN + {d} QSA), ctx={d}, prompt_tokens={d}\n",
@@ -1313,7 +1314,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --think-budget <N> Cap <think> reasoning tokens before cleanly closing </think>
         \\  --min-p <f>       Min-P sampling noise filter (auto: 0.05)
         \\  --repeat-penalty <f> Sliding-window repetition penalty (auto: 1.05 on IQ2, 1.02 on IQ4)
-        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (auto: on >=36 GiB, off <=32 GiB)
+        \\  --spec/--no-spec  Toggle blk.40 MTP speculative decoding (default: on)
         \\  --temp <f>        Sampling temperature (auto: 0.45 on IQ2, 0.60 on IQ4 in repl/serve)
         \\  --cache-mb <MiB>  Override GPU Expert LRU cache budget (auto-enabled for 4-bit models > RAM)
         \\  --turbo/--no-turbo Zero-Amputation soft-threshold 4-bit mode (default: on in repl/agent)

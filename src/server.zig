@@ -645,6 +645,7 @@ pub const Session = struct {
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
+            try eng.initMtpShortlist(tok);
             s.gpu_eng = eng;
         } else {
             s.cpu_weights = try qwen4.Weights.load(allocator, model, &s.cfg);

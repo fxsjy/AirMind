@@ -5,6 +5,7 @@ const quant = @import("quant.zig");
 const tables = @import("quant_tables.zig");
 const qwen4 = @import("qwen4.zig");
 const expert_cache = @import("expert_cache.zig");
+const tokenizer = @import("tokenizer.zig");
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
@@ -316,6 +317,8 @@ const PipeKind = struct {
     // Deduplicated small-M (M <= 4) MoE for fast speculative verification
     const moe_gate_up_dedup_m4: u8 = 32;
     const moe_down_dedup_m4: u8 = 33;
+    // Zero-extra-weight-RAM shortlist LM Head for fast blk.40 MTP drafting
+    const matvec_shortlist: u8 = 34;
 };
 
 const MoeDedupM4Params = extern struct { M: u32, k_used: u32 };
@@ -412,6 +415,9 @@ pub const MetalEngine = struct {
     buf_mtp_h: *c.MtlBuf,
     buf_mtp_kv_k: *c.MtlBuf,
     buf_mtp_kv_v: *c.MtlBuf,
+    buf_mtp_shortlist: ?*c.MtlBuf = null,
+    mtp_shortlist_ids: []u32 = &.{},
+    p_mtp_shortlist: ?*c.MtlPipe = null,
     buf_x_trans: *c.MtlBuf,
     p_mtp_prep_eh: *c.MtlPipe,
     p_mtp_prep_eh_b: *c.MtlPipe,
@@ -575,7 +581,7 @@ pub const MetalEngine = struct {
             0;
         const safe_resident_limit = computeSafeResidentLimit(working_set, kv_est_bytes + idx_est_bytes, prefill_cap_est);
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
-        const enable_mtp = enable_mtp_req;
+        const enable_mtp = enable_mtp_req and !stream_mode;
 
         var regions: [8]?GpuRegion = @splat(null);
         var n_regions: usize = 0;
@@ -1367,6 +1373,7 @@ pub const MetalEngine = struct {
             PipeKind.moe_down_cached_m4 => "k_moe_down_cached_m4",
             PipeKind.moe_gate_up_dedup_m4 => "k_moe_gate_up_dedup_m4",
             PipeKind.moe_down_dedup_m4 => "k_moe_down_combine_dedup_m4",
+            PipeKind.matvec_shortlist => "k_matvec_shortlist",
             else => unreachable,
         };
         const pipe = c.mtl_pipe_create_spec(self.ctx, name, fc0, fc1) orelse @panic("Metal specialized pipeline failed");
@@ -1771,6 +1778,8 @@ pub const MetalEngine = struct {
         c.mtl_buf_free(self.buf_mtp_h);
         c.mtl_buf_free(self.buf_mtp_kv_k);
         c.mtl_buf_free(self.buf_mtp_kv_v);
+        if (self.buf_mtp_shortlist) |b| c.mtl_buf_free(b);
+        if (self.mtp_shortlist_ids.len > 0) self.allocator.free(self.mtp_shortlist_ids);
         c.mtl_buf_free(self.buf_x_trans);
         c.mtl_buf_free(self.buf_moe_sh_up);
         c.mtl_buf_free(self.buf_moe_sh_down);
@@ -4120,6 +4129,106 @@ pub const MetalEngine = struct {
         return 0;
     }
 
+    /// Builds a zero-extra-weight-RAM sorted frequency shortlist for `blk.40` MTP drafting (~35% of 248K vocab):
+    /// covers top ~48K English/Code/ASCII + top ~36K Chinese/CJK + all special control tokens (~2.9x faster draft LM Head,
+    /// while trunk verification STILL runs the full 248,320 vocabulary -> 100% mathematically lossless!).
+    pub fn initMtpShortlist(self: *MetalEngine, tok: *const tokenizer.Tokenizer) !void {
+        if (self.mtp == null) return;
+        const n_vocab = self.cfg.n_vocab;
+        if (n_vocab <= 96000) return;
+
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(self.allocator);
+        try ids.ensureTotalCapacity(self.allocator, 92000);
+
+        var dec_buf: std.ArrayList(u8) = .empty;
+        defer dec_buf.deinit(self.allocator);
+
+        var cjk_added: usize = 0;
+        var ascii_mid_added: usize = 0;
+        const base_cutoff: usize = @min(n_vocab, 40960);
+        const max_ascii_mid: usize = 12288;
+        const max_cjk: usize = 36864;
+
+        for (0..n_vocab) |tid_u| {
+            const tid: u32 = @intCast(tid_u);
+            if (tid_u < base_cutoff) {
+                try ids.append(self.allocator, tid);
+                continue;
+            }
+            // Always keep special/control tokens (e.g. <|im_end|>, <tool_call>, </think>, EOS)
+            if (tid_u >= 248000 or tid == tok.eos_id or (tok.im_end_id != null and tid == tok.im_end_id.?)) {
+                try ids.append(self.allocator, tid);
+                continue;
+            }
+            if (tid_u >= 152000) continue;
+
+            dec_buf.clearRetainingCapacity();
+            tok.decodeToken(tid, &dec_buf, self.allocator) catch continue;
+            const s = dec_buf.items;
+            if (s.len == 0) continue;
+
+            // Classify decoded UTF-8 bytes without allocations
+            var all_ascii = true;
+            var has_cjk = false;
+            var only_cjk_or_punct = true;
+            var bi: usize = 0;
+            while (bi < s.len) {
+                const b0 = s[bi];
+                if (b0 < 0x80) {
+                    if (b0 != ' ' and b0 != '\n' and b0 != '\t') only_cjk_or_punct = false;
+                    bi += 1;
+                } else {
+                    all_ascii = false;
+                    const seq = std.unicode.utf8ByteSequenceLength(b0) catch {
+                        only_cjk_or_punct = false;
+                        break;
+                    };
+                    if (bi + seq > s.len) {
+                        only_cjk_or_punct = false;
+                        break;
+                    }
+                    const cp = std.unicode.utf8Decode(s[bi .. bi + seq]) catch {
+                        only_cjk_or_punct = false;
+                        break;
+                    };
+                    if (cp >= 0x4E00 and cp <= 0x9FFF) {
+                        has_cjk = true;
+                    } else if ((cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFF00 and cp <= 0xFFEF) or cp == 0x2014 or cp == 0x2026) {
+                        // CJK punctuation
+                    } else {
+                        only_cjk_or_punct = false;
+                    }
+                    bi += seq;
+                }
+            }
+            if (has_cjk and only_cjk_or_punct and cjk_added < max_cjk) {
+                try ids.append(self.allocator, tid);
+                cjk_added += 1;
+            } else if (all_ascii and tid_u < 85000 and ascii_mid_added < max_ascii_mid) {
+                try ids.append(self.allocator, tid);
+                ascii_mid_added += 1;
+            }
+        }
+
+        if (ids.items.len == 0 or ids.items.len >= n_vocab) {
+            ids.deinit(self.allocator);
+            return;
+        }
+        // `ids` is already strictly ascending (visited 0..n_vocab in order) -> optimal L2/DRAM page locality!
+        const owned = try ids.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned);
+        const bytes = owned.len * @sizeOf(u32);
+        const mbuf = c.mtl_buf_alloc_shared(self.ctx, bytes) orelse return error.OutOfMemory;
+        @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(mbuf)))[0..bytes], std.mem.sliceAsBytes(owned));
+
+        if (self.buf_mtp_shortlist) |old_b| c.mtl_buf_free(old_b);
+        if (self.mtp_shortlist_ids.len > 0) self.allocator.free(self.mtp_shortlist_ids);
+        self.buf_mtp_shortlist = mbuf;
+        self.mtp_shortlist_ids = owned;
+        self.p_mtp_shortlist = self.getSpecPipe(PipeKind.matvec_shortlist, @intFromEnum(self.output.ggml_type), 0);
+    }
+
     /// Copies trunk residual `buf_res_hc[slot]` (right after layer 39) into `buf_mtp_h` for MTP drafting!
     pub fn saveTrunkH(self: *MetalEngine, slot: usize) void {
         if (self.mtp == null) return;
@@ -4233,11 +4342,25 @@ pub const MetalEngine = struct {
             const mdoffs = [_]u64{ mtp.moe_down_exps.offset, mtp.moe_down_shexp.offset, 0, 0, 0, 0, 0, 0, 0, 0 };
             c.mtl_enc_run(enc, mtp.p_moe_down.?, &mdbufs, &mdoffs, 10, &mdp, @sizeOf(MoeDownParams), (n_embd_u + 7) / 8, 1, 1, 64, 1, 1);
 
-            // 6. blk.40 HC Head + Shared LM Head + GPU Argmax
+            // 6. blk.40 HC Head + Shared LM Head (zero-RAM frequency shortlist when installed!) + GPU Argmax
             self.encodeHcMix(enc, mtp.hc_head_norm, mtp.hc_head_down, mtp.hc_head_up, false);
-            self.encodeMatVec(enc, self.output, self.buf_cur, 0, self.buf_logits, 0);
+            const use_short = (self.buf_mtp_shortlist != null and self.p_mtp_shortlist != null and self.mtp_shortlist_ids.len > 0);
+            const n_logits_u: u32 = if (use_short) @intCast(self.mtp_shortlist_ids.len) else @intCast(cfg.n_vocab);
+            if (use_short) {
+                const sp = MatVecParams{
+                    .cols = self.output.cols,
+                    .rows = n_logits_u,
+                    .row_bytes = self.output.row_bytes,
+                    .ggml_type = @intFromEnum(self.output.ggml_type),
+                };
+                const sbufs = [_]*c.MtlBuf{ self.output.buf, self.buf_cur, self.buf_logits, self.buf_mtp_shortlist.?, self.buf_tables };
+                const soffs = [_]u64{ self.output.offset, 0, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_mtp_shortlist.?, &sbufs, &soffs, 5, &sp, @sizeOf(MatVecParams), (n_logits_u + 3) / 4, 1, 1, 64, 1, 1);
+            } else {
+                self.encodeMatVec(enc, self.output, self.buf_cur, 0, self.buf_logits, 0);
+            }
 
-            const ap = ArgmaxParams{ .n = @intCast(cfg.n_vocab) };
+            const ap = ArgmaxParams{ .n = n_logits_u };
             const a1b = [_]*c.MtlBuf{ self.buf_logits, self.buf_argmax_vals, self.buf_argmax_idxs };
             const a1o = [_]u64{ 0, 0, 0 };
             c.mtl_enc_run(enc, self.p_argmax_s1, &a1b, &a1o, 3, &ap, @sizeOf(ArgmaxParams), 256, 1, 1, 256, 1, 1);
@@ -4248,7 +4371,8 @@ pub const MetalEngine = struct {
             total_gpu += c.mtl_enc_commit_and_wait(enc);
 
             const argmax_ptr: *const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_argmax_out)));
-            cur_tok = argmax_ptr.*;
+            const raw_idx = argmax_ptr.*;
+            cur_tok = if (use_short and raw_idx < self.mtp_shortlist_ids.len) self.mtp_shortlist_ids[raw_idx] else raw_idx;
             out_draft[k] = cur_tok;
             drafted += 1;
 

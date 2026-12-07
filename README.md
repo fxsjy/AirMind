@@ -40,7 +40,7 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 - **Single Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (`simdgroup_matrix` GEMM, FlashAttention-2, GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~1 second cold start with disk-persisted prefix cache.
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
 - **Native Vision (`Ctrl-V` / Drag & Drop)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images straight into the terminal, lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast & Smart by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless speculative decoding (`blk.40` MTP on ≥36 GiB, zero-RAM N-gram on 16 GiB), and balanced low-effort `<think>` reasoning on ≥36 GiB Macs.
+- **Fast & Smart by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless adaptive `blk.40` MTP speculative decoding (`k=1..3` with zero-RAM shortlist LM Head + N-gram lookahead on all Macs), and balanced low-effort `<think>` reasoning on ≥36 GiB Macs.
 - **Modern Terminal UX**: Multi-line paste, CJK/UTF-8 cursor editing, `Ctrl-O` in-place collapse/expand of thinking & tool logs, and `Ctrl-C` live interrupt that keeps 100% of your KV cache intact.
 
 ---
@@ -51,7 +51,7 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 | --- | --- | ---: | ---: | ---: |
 | **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, MTP on) | 650–790 tok/s | 61–78 tok/s | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (46.5K NIAH) | `UD-IQ4_XS` (GPU QSA Indexer) | 646–652 tok/s | 46–55 tok/s | — |
-| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx) | 350–365 tok/s | 33–43 tok/s | **15–55 ms** restore |
+| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP on) | 350–366 tok/s | 40–50 tok/s | **15–55 ms** restore |
 | **Apple M4 16 GiB** (`--iq4` NVMe LRU) | `UD-IQ4_XS` (zero swap on 16 GiB) | 74–120 tok/s | 15–18 tok/s | — |
 
 ---

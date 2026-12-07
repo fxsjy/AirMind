@@ -647,7 +647,7 @@ pub const Session = struct {
     /// Runs a 1-token warmup forward pass and resets state so macOS Metal wires the
     /// weight pages into the GPU IOMMU table once at boot (making Request #1 instant!).
     /// Extract the byte length of ALL leading static `system`+`<tools>` blocks in a ChatML prompt
-    /// (stopping cleanly before `<fx-turn-context>` or the first `<|im_start|>user\n`).
+    /// (stopping cleanly before `<fx-turn-context>`, `<env>`, or the first `<|im_start|>user\n`).
     pub fn findStaticSystemPrefixEnd(prompt_str: []const u8) ?usize {
         if (!std.mem.startsWith(u8, prompt_str, "<|im_start|>system\n")) return null;
         const user_pos = std.mem.indexOf(u8, prompt_str, "<|im_start|>user\n") orelse return null;
@@ -663,40 +663,170 @@ pub const Session = struct {
         return user_pos;
     }
 
+    /// Extract the L2 project/session prefix boundary: extends past `<env>` and any leading `<system-reminder>...</system-reminder>`
+    /// blocks at the start of the first `user` turn (so repeat cold-start "hello" in the same repo skips ALL ~9,900 setup tokens!).
+    pub fn findExtendedSystemPrefixEnd(prompt_str: []const u8) ?usize {
+        if (!std.mem.startsWith(u8, prompt_str, "<|im_start|>system\n")) return null;
+        const user_tag = "<|im_start|>user\n";
+        const user_pos = std.mem.indexOf(u8, prompt_str, user_tag) orelse return null;
+        var pos = user_pos + user_tag.len;
+        const user_end = std.mem.indexOfPos(u8, prompt_str, pos, "<|im_end|>") orelse prompt_str.len;
+        var last_rem_end: ?usize = null;
+        while (pos < user_end) {
+            // Skip whitespace/newlines between leading <system-reminder> blocks
+            while (pos < user_end and (prompt_str[pos] == ' ' or prompt_str[pos] == '\n' or prompt_str[pos] == '\r' or prompt_str[pos] == '\t')) : (pos += 1) {}
+            if (pos >= user_end) break;
+            if (std.mem.startsWith(u8, prompt_str[pos..user_end], "<system-reminder>")) {
+                const close_tag = "</system-reminder>";
+                if (std.mem.indexOfPos(u8, prompt_str[0..user_end], pos, close_tag)) |ce| {
+                    pos = ce + close_tag.len;
+                    last_rem_end = pos;
+                    continue;
+                }
+            }
+            break;
+        }
+        // Only extend past `user_pos` if there was an actual leading `<system-reminder>` block
+        // AND real user text follows it (never cache the user's own prompt message!).
+        if (last_rem_end) |re| {
+            var rem_after = re;
+            while (rem_after < user_end and (prompt_str[rem_after] == ' ' or prompt_str[rem_after] == '\n' or prompt_str[rem_after] == '\r' or prompt_str[rem_after] == '\t')) : (rem_after += 1) {}
+            if (rem_after < user_end) return re;
+        }
+        return user_pos;
+    }
+
+    fn computePrefixCacheKey(self: *const Session, prefix_ids: []const u32, model_fp: u64) u64 {
+        var hasher = std.hash.Wyhash.init(model_fp);
+        hasher.update(std.mem.asBytes(&self.cfg.n_layer));
+        hasher.update(std.mem.asBytes(&self.cfg.n_embd));
+        const has_mtp_flag: u8 = if (builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.mtp != null) 1 else 0;
+        hasher.update(&.{has_mtp_flag});
+        hasher.update(std.mem.sliceAsBytes(prefix_ids));
+        return hasher.final();
+    }
+
+    fn tryRestorePrefixFromDisk(self: *Session, io: Io, prefix_ids: []const u32, model_fp: u64) !bool {
+        if (builtin.os.tag != .macos or !self.use_gpu) return false;
+        if (prefix_ids.len == 0 or prefix_ids.len + 16 >= self.max_ctx) return false;
+        const fp = self.computePrefixCacheKey(prefix_ids, model_fp);
+        var path_buf: [128]u8 = undefined;
+        const cache_path = try std.fmt.bufPrint(&path_buf, "/tmp/airmind_prefix_{x:0>16}.zqs", .{fp});
+        const eng = &self.gpu_eng.?;
+        const mtp_active = (eng.mtp != null);
+        if (try metal.MetalEngine.StateSnapshot.readFromFile(self.allocator, io, cache_path, fp, self.max_ctx)) |snap_val| {
+            var snap = snap_val;
+            defer snap.deinit(self.allocator);
+            const mtp_ok = !mtp_active or (snap.mtp_kv_k.len > 0 and snap.mtp_h.len > 0);
+            if (mtp_ok and snap.tok_history.len == prefix_ids.len and std.mem.eql(u32, snap.tok_history, prefix_ids)) {
+                eng.restoreSnapshot(&snap);
+                self.fed_tokens.clearRetainingCapacity();
+                try self.fed_tokens.appendSlice(self.allocator, prefix_ids);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn prefillAndSavePrefixDelta(self: *Session, io: Io, prefix_ids: []const u32, model_fp: u64) !void {
+        if (builtin.os.tag != .macos or !self.use_gpu) return;
+        const eng = &self.gpu_eng.?;
+        const mtp_active = (eng.mtp != null);
+        const start_off: usize = if (self.fed_tokens.items.len <= prefix_ids.len and
+            std.mem.eql(u32, self.fed_tokens.items, prefix_ids[0..self.fed_tokens.items.len]))
+            self.fed_tokens.items.len
+        else blk_rst: {
+            self.reset();
+            break :blk_rst 0;
+        };
+
+        const tail = prefix_ids[start_off..];
+        const max_chunk = if (tail.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
+        var p_off: usize = 0;
+        while (p_off < tail.len) {
+            const chunk = @min(max_chunk, tail.len - p_off);
+            const abs_off = start_off + p_off;
+            if (chunk == 1) {
+                _ = try eng.forwardToken(tail[p_off], false, false);
+                if (mtp_active) {
+                    if (abs_off > 0) _ = eng.mtpFeedKv(tail[p_off], 0, abs_off - 1);
+                    eng.saveTrunkH(0);
+                }
+            } else if (chunk <= metal.MAX_BATCH) {
+                _ = try eng.forwardBatch(tail[p_off .. p_off + chunk], .none);
+                if (mtp_active) _ = eng.mtpFeedKvBatch(tail[p_off .. p_off + chunk], abs_off);
+                eng.commitBatch(chunk);
+            } else {
+                _ = try eng.forwardPrefillChunk(tail[p_off .. p_off + chunk], false);
+                if (mtp_active) _ = eng.mtpFeedKvBatch(tail[p_off .. p_off + chunk], abs_off);
+            }
+            try self.fed_tokens.appendSlice(self.allocator, tail[p_off .. p_off + chunk]);
+            p_off += chunk;
+        }
+
+        const fp = self.computePrefixCacheKey(prefix_ids, model_fp);
+        var path_buf: [128]u8 = undefined;
+        const cache_path = try std.fmt.bufPrint(&path_buf, "/tmp/airmind_prefix_{x:0>16}.zqs", .{fp});
+        if (eng.saveSnapshot(self.allocator)) |snap_val| {
+            var snap = snap_val;
+            defer snap.deinit(self.allocator);
+            snap.writeToFile(io, cache_path, fp) catch {};
+        } else |_| {}
+    }
+
     /// Ensure a static system+tools prefix is loaded into GPU KV/GDN cache (restoring from disk in ~50 ms if cached,
     /// or prefilling + persisting to `/tmp/airmind_prefix_<hash>.zqs` on the very first miss).
-    /// Handles BOTH server cold starts AND closing/reopening `fx` (new session diverging from previous conversation)!
+    /// Supports 2-tier caching:
+    ///   - L1 (cross-repo static tools+system before `<env>`): ~8,600 tok, shared across all dirs/dates
+    ///   - L2 (repo-level prefix including `<env>` + leading `<system-reminder>`): ~9,900 tok, makes cold-start "hello" instant!
     pub fn ensureServePrefixCached(self: *Session, io: Io, prompt_str: []const u8, full_prompt_ids: []const u32) !bool {
         if (builtin.os.tag != .macos or !self.use_gpu or self.model_fp == 0) return false;
-        const cut = findStaticSystemPrefixEnd(prompt_str) orelse return false;
-        if (cut < 1024) return false; // only worth disk-caching substantial system+tool prompts (~500+ tok)
+        const cut_l1 = findStaticSystemPrefixEnd(prompt_str) orelse return false;
+        if (cut_l1 < 1024) return false; // only worth disk-caching substantial system+tool prompts (~500+ tok)
 
-        const prefix_ids = try self.tok.encode(self.allocator, prompt_str[0..cut]);
-        defer self.allocator.free(prefix_ids);
-        if (prefix_ids.len < 512 or prefix_ids.len + 16 >= self.max_ctx) return false;
-        if (full_prompt_ids.len <= prefix_ids.len or !std.mem.eql(u32, full_prompt_ids[0..prefix_ids.len], prefix_ids)) return false;
+        const l1_ids = try self.tok.encode(self.allocator, prompt_str[0..cut_l1]);
+        defer self.allocator.free(l1_ids);
+        if (l1_ids.len < 512 or l1_ids.len + 16 >= self.max_ctx) return false;
+        if (full_prompt_ids.len <= l1_ids.len or !std.mem.eql(u32, full_prompt_ids[0..l1_ids.len], l1_ids)) return false;
 
-        // Only skip restoring the static prefix if `Session.generate` will ACTUALLY reuse an active/saved/prompt slot
-        // whose ENTIRE token sequence is a strict prefix of `full_prompt_ids` (and is at least as long as `prefix_ids`)!
-        const active_will_reuse = (self.fed_tokens.items.len >= prefix_ids.len) and
+        // Optional L2 extended prefix (covers `<env>` + leading `<system-reminder>` blocks when >= 64 extra tokens)
+        var l2_ids_opt: ?[]u32 = null;
+        defer if (l2_ids_opt) |buf| self.allocator.free(buf);
+        if (findExtendedSystemPrefixEnd(prompt_str)) |cut_l2| {
+            if (cut_l2 > cut_l1 + 128) {
+                const cand = try self.tok.encode(self.allocator, prompt_str[0..cut_l2]);
+                if (cand.len >= l1_ids.len + 64 and
+                    cand.len + 16 < self.max_ctx and
+                    full_prompt_ids.len > cand.len and
+                    std.mem.eql(u32, full_prompt_ids[0..cand.len], cand))
+                {
+                    l2_ids_opt = cand;
+                } else {
+                    self.allocator.free(cand);
+                }
+            }
+        }
+        const target_len = if (l2_ids_opt) |l2| l2.len else l1_ids.len;
+
+        // Skip disk restore if `Session.generate` will reuse an in-RAM slot at least as long as `target_len`!
+        const active_will_reuse = (self.fed_tokens.items.len >= target_len) and
             (self.fed_tokens.items.len < full_prompt_ids.len) and
             std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
         if (active_will_reuse) return false;
 
         const saved_will_reuse = (self.saved_snap != null) and
-            (self.saved_tokens.items.len >= prefix_ids.len) and
+            (self.saved_tokens.items.len >= target_len) and
             (self.saved_tokens.items.len < full_prompt_ids.len) and
             std.mem.eql(u32, self.saved_tokens.items, full_prompt_ids[0..self.saved_tokens.items.len]);
         if (saved_will_reuse) return false;
 
         const prompt_will_reuse = (self.prompt_snap != null) and
-            (self.prompt_tokens_snap.items.len >= prefix_ids.len) and
+            (self.prompt_tokens_snap.items.len >= target_len) and
             (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
             std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
         if (prompt_will_reuse) return false;
 
-        // Cold start OR new client session after closing/reopening `fx`!
-        // Preserve any existing long active conversation in `saved_snap` before restoring the static prefix.
+        // Preserve any existing long active conversation in `saved_snap` before loading prefix cache.
         if (self.enable_snapshots and self.fed_tokens.items.len > self.saved_tokens.items.len and self.fed_tokens.items.len >= 512) {
             if (self.gpu_eng.?.saveSnapshot(self.allocator)) |snap| {
                 if (self.saved_snap) |*old| old.deinit(self.allocator);
@@ -706,16 +836,37 @@ pub const Session = struct {
             } else |_| {}
         }
 
-        self.reset();
         const t0 = Io.Clock.awake.now(io);
-        const from_disk = try self.prefillPrefix(io, prefix_ids, self.model_fp, false);
-        const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-        if (from_disk) {
-            std.debug.print("[airmind-serve] Restored {d} static system+tool tokens from disk cache in {d:.0}ms!\n", .{ prefix_ids.len, dt_ms });
-        } else {
-            std.debug.print("[airmind-serve] Saved {d} static system+tool tokens to disk cache ({d:.1}s) for instant future cold starts.\n", .{ prefix_ids.len, dt_ms / 1000.0 });
+        // Fast path 1: try restoring L2 (full repo+reminder prefix) directly from disk in ~60ms!
+        if (l2_ids_opt) |l2_ids| {
+            if (try self.tryRestorePrefixFromDisk(io, l2_ids, self.model_fp)) {
+                const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+                std.debug.print("[airmind-serve] Restored {d} L2 repo+system tokens from disk cache in {d:.0}ms!\n", .{ l2_ids.len, dt_ms });
+                return true;
+            }
         }
-        return from_disk;
+
+        // Fast path 2: try restoring L1 (cross-repo static tools+system) from disk, else compute & save L1!
+        const l1_from_disk = try self.tryRestorePrefixFromDisk(io, l1_ids, self.model_fp);
+        if (l1_from_disk) {
+            const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+            std.debug.print("[airmind-serve] Restored {d} static system+tool tokens from disk cache in {d:.0}ms!\n", .{ l1_ids.len, dt_ms });
+        } else {
+            try self.prefillAndSavePrefixDelta(io, l1_ids, self.model_fp);
+            const dt_ms = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+            std.debug.print("[airmind-serve] Saved {d} static system+tool tokens to disk cache ({d:.1}s) for instant future cold starts.\n", .{ l1_ids.len, dt_ms / 1000.0 });
+        }
+
+        // Incrementally extend L1 -> L2 (~1-2s once per repo state) and persist L2 for instant future cold starts!
+        if (l2_ids_opt) |l2_ids| {
+            const t_l2 = Io.Clock.awake.now(io);
+            try self.prefillAndSavePrefixDelta(io, l2_ids, self.model_fp);
+            const dt_l2 = @as(f64, @floatFromInt(t_l2.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+            std.debug.print("[airmind-serve] Saved {d} L2 repo+system tokens (+{d} tok in {d:.1}s) to disk cache.\n", .{
+                l2_ids.len, l2_ids.len - l1_ids.len, dt_l2 / 1000.0,
+            });
+        }
+        return l1_from_disk;
     }
 
     /// Pre-fills a static prefix (e.g. Agent system prompt + tool schemas) into KV/GDN cache at startup
@@ -4005,6 +4156,13 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     const fx_prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n<fx-turn-context>\ncwd: /tmp\n</fx-turn-context><|im_end|>\n<|im_start|>user\nhello<|im_end|>\n";
     const cut = Session.findStaticSystemPrefixEnd(fx_prompt).?;
     try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nStatic instructions...\n", fx_prompt[0..cut]);
+
+    // L2 extended prefix extraction covers `<env>` and leading `<system-reminder>` blocks before user text
+    const cc_prompt = "<|im_start|>system\nStatic tools...\n<env>cwd=/repo</env><|im_end|>\n<|im_start|>user\n<system-reminder>CLAUDE.md here</system-reminder>\n<system-reminder>git status</system-reminder>\nhello<|im_end|>\n";
+    const cut_l1 = Session.findStaticSystemPrefixEnd(cc_prompt).?;
+    try std.testing.expectEqualStrings("<|im_start|>system\nStatic tools...\n", cc_prompt[0..cut_l1]);
+    const cut_l2 = Session.findExtendedSystemPrefixEnd(cc_prompt).?;
+    try std.testing.expectEqualStrings("<|im_start|>system\nStatic tools...\n<env>cwd=/repo</env><|im_end|>\n<|im_start|>user\n<system-reminder>CLAUDE.md here</system-reminder>\n<system-reminder>git status</system-reminder>", cc_prompt[0..cut_l2]);
 
     // Head+tail truncation preserves start schema AND most recent tail entries!
     const mid_pad: [2000]u8 = @splat('x');

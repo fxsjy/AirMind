@@ -7,6 +7,7 @@ const qwen4 = @import("qwen4.zig");
 const expert_cache = @import("expert_cache.zig");
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
+const MADV_WILLNEED_MACOS: c_int = 3;
 const MADV_DONTNEED_MACOS: c_int = 4;
 
 const c = struct {
@@ -80,6 +81,12 @@ const QsaPrepParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32
 const QsaAttnParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32 };
 const QsaSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32 };
 const QsaFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, base_pos: u32, M: u32 };
+const QsaIdxStoreParams = extern struct { idx_dim: u32, kpool: u32, rope_dim: u32, base_pos: u32, M: u32, eps: f32 };
+const QsaIdxPoolParams = extern struct { idx_dim: u32, kpool: u32, rope_dim: u32, first_blk: u32, eps: f32 };
+const QsaIdxQPrepParams = extern struct { idx_heads: u32, idx_dim: u32, rope_dim: u32, base_pos: u32, eps: f32 };
+const QsaIdxSelectParams = extern struct { idx_dim: u32, kpool: u32, base_pos: u32, M: u32, group_size: u32, max_sel_blks: u32 };
+const QsaSparseFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, base_pos: u32, M: u32, kpool: u32, max_sel_blks: u32 };
+const QsaSparseSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32, kpool: u32 };
 
 /// Q8_0 packed KV cache bytes per token per QSA layer:
 /// Each head stores [half scales[head_dim/32]] (16 B) + [int8 qs[head_dim]] (256 B) = 272 B (16-byte aligned).
@@ -191,6 +198,12 @@ const LayerGpu = struct {
     qsa_wo: GpuTensor = undefined,
     qsa_q_norm: u64 = 0,
     qsa_k_norm: u64 = 0,
+    // Native Qwen4 QSA Lightning Indexer (bf16 weights + f32 norms)
+    qsa_idx_q_proj: GpuTensor = undefined,
+    qsa_idx_k_proj: GpuTensor = undefined,
+    qsa_idx_q_norm: u64 = 0,
+    qsa_idx_k_norm: u64 = 0,
+    has_qsa_idx: bool = false,
 
     moe_gate_inp: GpuTensor,
     moe_gate_exps: GpuTensor,
@@ -402,6 +415,17 @@ pub const MetalEngine = struct {
     buf_qsa_split: *c.MtlBuf, // FlashDecoding Split-K scratch: [n_head][QSA_MAX_SPLITS][2 + head_dim] f32 (~264 KiB)
     buf_kv_k: *c.MtlBuf,
     buf_kv_v: *c.MtlBuf,
+    // Native Qwen4 QSA Lightning Indexer caches & scratch
+    buf_idx_k_raw: *c.MtlBuf,    // [n_qsa_layers][max_ctx][idx_head_dim] f16
+    buf_idx_k_pooled: *c.MtlBuf, // [n_qsa_layers][max_blocks][idx_head_dim] f16
+    buf_idx_k_tmp: *c.MtlBuf,    // [prefill_cap][idx_head_dim] f32
+    buf_idx_q_tmp: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f32
+    buf_idx_q_f16: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f16
+    buf_idx_sel_blks: *c.MtlBuf, // [prefill_cap / 4 + 1][max_sel_blks] u32
+    buf_idx_sel_cnts: *c.MtlBuf, // [prefill_cap / 4 + 1] u32
+    idx_max_blocks: usize,
+    idx_max_sel_blks: usize,
+    has_qsa_indexer: bool,
 
     buf_moe_router: *c.MtlBuf,
     buf_moe_top_idx: *c.MtlBuf,
@@ -457,6 +481,12 @@ pub const MetalEngine = struct {
     p_qsa_qk_norm_rope_kv_b: *c.MtlPipe,
     p_qsa_attn_gate_b: *c.MtlPipe,
     p_qsa_attn_flash: *c.MtlPipe,
+    p_qsa_idx_store_raw: *c.MtlPipe,
+    p_qsa_idx_pool_blocks: *c.MtlPipe,
+    p_qsa_idx_q_prep: *c.MtlPipe,
+    p_qsa_idx_select_top512: *c.MtlPipe,
+    p_qsa_attn_sparse_flash: *c.MtlPipe,
+    p_qsa_attn_sparse_splitk: *c.MtlPipe,
     p_moe_top8_b: *c.MtlPipe,
     p_argmax_b_s1: *c.MtlPipe,
     p_argmax_b_s2: *c.MtlPipe,
@@ -716,6 +746,16 @@ pub const MetalEngine = struct {
                 lg.qsa_wo = try mapRegionTensor(model, fmt(&nb, "blk.{d}.attn_output.weight", il), &loader);
                 lg.qsa_q_norm = try appendF32Tensor(&f32_pack, allocator, model, fmt(&nb, "blk.{d}.attn_q_norm.weight", il));
                 lg.qsa_k_norm = try appendF32Tensor(&f32_pack, allocator, model, fmt(&nb, "blk.{d}.attn_k_norm.weight", il));
+                if (cfg.idx_top_k > 0 and cfg.idx_head_dim == 128 and cfg.idx_n_head == 4 and
+                    model.getTensor(fmt(&nb, "blk.{d}.indexer.q_proj.weight", il)) != null and
+                    model.getTensor(fmt(&nb, "blk.{d}.indexer.k_proj.weight", il)) != null)
+                {
+                    lg.qsa_idx_q_proj = try mapRegionTensor(model, fmt(&nb, "blk.{d}.indexer.q_proj.weight", il), &loader);
+                    lg.qsa_idx_k_proj = try mapRegionTensor(model, fmt(&nb, "blk.{d}.indexer.k_proj.weight", il), &loader);
+                    lg.qsa_idx_q_norm = try appendF32Tensor(&f32_pack, allocator, model, fmt(&nb, "blk.{d}.indexer.q_norm.weight", il));
+                    lg.qsa_idx_k_norm = try appendF32Tensor(&f32_pack, allocator, model, fmt(&nb, "blk.{d}.indexer.k_norm.weight", il));
+                    lg.has_qsa_idx = true;
+                }
             }
             layers[il] = lg;
         }
@@ -832,6 +872,18 @@ pub const MetalEngine = struct {
         const ple_hist_len = if (cfg.ple_layer != null) (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size else 1;
 
         const prefill_cap: usize = @min(PREFILL_CHUNK, @max(MAX_BATCH, prefill_hint));
+        var has_qsa_indexer = (cfg.n_qsa_layers > 0 and cfg.idx_top_k > 0 and cfg.idx_kpool > 0 and cfg.idx_head_dim == 128 and cfg.idx_n_head == 4);
+        if (has_qsa_indexer) {
+            for (layers) |lg| {
+                if (!lg.is_recr and !lg.has_qsa_idx) {
+                    has_qsa_indexer = false;
+                    break;
+                }
+            }
+        }
+        const idx_max_blocks: usize = if (has_qsa_indexer) (max_ctx + cfg.idx_kpool - 1) / cfg.idx_kpool else 1;
+        const idx_max_sel_blks: usize = if (has_qsa_indexer) @max(1, cfg.idx_top_k / cfg.idx_kpool) else 1;
+        const idx_max_groups: usize = (prefill_cap + 3) / 4;
         const use_f16_scratch = (exp_cache_opt == null and prefill_cap >= 128);
         const max_dense_w_elems: usize = @max(
             (conv_dim + val_dim) * cfg.n_embd,
@@ -930,6 +982,16 @@ pub const MetalEngine = struct {
             .buf_qsa_split = try allocZeroed(ctx, cfg.n_head * QSA_MAX_SPLITS * (2 + cfg.head_dim) * 4),
             .buf_kv_k = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
             .buf_kv_v = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
+            .buf_idx_k_raw = try allocZeroed(ctx, if (has_qsa_indexer) cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 else 4),
+            .buf_idx_k_pooled = try allocZeroed(ctx, if (has_qsa_indexer) cfg.n_qsa_layers * idx_max_blocks * cfg.idx_head_dim * 2 else 4),
+            .buf_idx_k_tmp = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_head_dim * 4 else 4),
+            .buf_idx_q_tmp = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_n_head * cfg.idx_head_dim * 4 else 4),
+            .buf_idx_q_f16 = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_n_head * cfg.idx_head_dim * 2 else 4),
+            .buf_idx_sel_blks = try allocZeroed(ctx, if (has_qsa_indexer) idx_max_groups * idx_max_sel_blks * 4 else 4),
+            .buf_idx_sel_cnts = try allocZeroed(ctx, if (has_qsa_indexer) idx_max_groups * 4 else 4),
+            .idx_max_blocks = idx_max_blocks,
+            .idx_max_sel_blks = idx_max_sel_blks,
+            .has_qsa_indexer = has_qsa_indexer,
 
             .buf_moe_router = try allocZeroed(ctx, prefill_cap * cfg.n_expert * 4),
             .buf_moe_top_idx = try allocZeroed(ctx, prefill_cap * 8 * 4),
@@ -981,6 +1043,12 @@ pub const MetalEngine = struct {
             .p_qsa_qk_norm_rope_kv_b = try makePipe(ctx, "k_qsa_qk_norm_rope_kv_batch"),
             .p_qsa_attn_gate_b = try makePipe(ctx, "k_qsa_attn_gate_batch"),
             .p_qsa_attn_flash = try makePipe(ctx, "k_qsa_attn_gate_flash"),
+            .p_qsa_idx_store_raw = try makePipe(ctx, "k_qsa_idx_store_raw"),
+            .p_qsa_idx_pool_blocks = try makePipe(ctx, "k_qsa_idx_pool_blocks"),
+            .p_qsa_idx_q_prep = try makePipe(ctx, "k_qsa_idx_q_prep"),
+            .p_qsa_idx_select_top512 = try makePipe(ctx, "k_qsa_idx_select_top512"),
+            .p_qsa_attn_sparse_flash = try makePipe(ctx, "k_qsa_attn_sparse_flash"),
+            .p_qsa_attn_sparse_splitk = try makePipe(ctx, "k_qsa_attn_sparse_splitk"),
             .p_moe_top8_b = try makePipe(ctx, "k_moe_top8_batch"),
             .p_argmax_b_s1 = try makePipe(ctx, "k_argmax_batch_s1"),
             .p_argmax_b_s2 = try makePipe(ctx, "k_argmax_batch_s2"),
@@ -1055,6 +1123,10 @@ pub const MetalEngine = struct {
                 self.resolveMatVec(&lg.qsa_wk);
                 self.resolveMatVec(&lg.qsa_wv);
                 self.resolveMatVecCombine(&lg.qsa_wo);
+                if (lg.has_qsa_idx) {
+                    self.resolveMatVec(&lg.qsa_idx_q_proj);
+                    self.resolveMatVec(&lg.qsa_idx_k_proj);
+                }
             }
             self.resolveMatVec(&lg.moe_gate_inp);
             lg.p_moe_gate_up = self.getSpecPipe(PipeKind.moe_gate_up, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
@@ -1095,6 +1167,12 @@ pub const MetalEngine = struct {
                 _ = self.getSpecPipe(PipeKind.dequant_f16, @intFromEnum(lg.qsa_wk.ggml_type), 0);
                 _ = self.getSpecPipe(PipeKind.dequant_f16, @intFromEnum(lg.qsa_wv.ggml_type), 0);
                 _ = self.getSpecPipe(PipeKind.dequant_f16, @intFromEnum(lg.qsa_wo.ggml_type), 0);
+                if (lg.has_qsa_idx) {
+                    _ = self.getSpecPipe(PipeKind.dequant_f16, @intFromEnum(lg.qsa_idx_q_proj.ggml_type), 0);
+                    _ = self.getSpecPipe(PipeKind.dequant_f16, @intFromEnum(lg.qsa_idx_k_proj.ggml_type), 0);
+                    _ = self.getSpecPipe(PipeKind.gemm_sgm, @intFromEnum(lg.qsa_idx_q_proj.ggml_type), 0);
+                    _ = self.getSpecPipe(PipeKind.gemm_sgm, @intFromEnum(lg.qsa_idx_k_proj.ggml_type), 0);
+                }
             }
             _ = self.getSpecPipe(PipeKind.gemm_sgm, @intFromEnum(lg.hc_attn_down_inject.ggml_type), 2);
             _ = self.getSpecPipe(PipeKind.gemm_sgm, @intFromEnum(lg.hc_attn_up.ggml_type), 0);
@@ -1194,6 +1272,8 @@ pub const MetalEngine = struct {
         gdn_ssm_state: []u8,
         kv_k: []u8, // compact Q8_0: [n_qsa_layers][pos][kv_row_bytes]
         kv_v: []u8,
+        idx_k_raw: []u8 = &.{},    // [n_qsa_layers][pos][idx_head_dim * 2] f16
+        idx_k_pooled: []u8 = &.{}, // [n_qsa_layers][n_complete][idx_head_dim * 2] f16
         mtp_kv_k: []u8 = &.{}, // optional blk.40 MTP Q8_0 KV: [pos][kv_row_bytes]
         mtp_kv_v: []u8 = &.{},
         mtp_h: []u8 = &.{}, // optional blk.40 last trunk residual [hc_dim * 4]
@@ -1205,17 +1285,19 @@ pub const MetalEngine = struct {
             allocator.free(self.gdn_ssm_state);
             allocator.free(self.kv_k);
             allocator.free(self.kv_v);
+            if (self.idx_k_raw.len > 0) allocator.free(self.idx_k_raw);
+            if (self.idx_k_pooled.len > 0) allocator.free(self.idx_k_pooled);
             if (self.mtp_kv_k.len > 0) allocator.free(self.mtp_kv_k);
             if (self.mtp_kv_v.len > 0) allocator.free(self.mtp_kv_v);
             if (self.mtp_h.len > 0) allocator.free(self.mtp_h);
         }
 
-        const DISK_MAGIC = "AMSN0003"; // Q8_0 KV + optional blk.40 MTP KV/H snapshot format
+        const DISK_MAGIC = "AMSN0004"; // Q8_0 KV + QSA Indexer keys + optional blk.40 MTP KV/H snapshot format
 
         pub fn writeToFile(self: *const StateSnapshot, io: std.Io, path: []const u8, fingerprint: u64) !void {
             var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
             defer file.close(io);
-            var hdr: [8 + 8 * 8]u8 = undefined;
+            var hdr: [8 + 10 * 8]u8 = undefined;
             @memcpy(hdr[0..8], DISK_MAGIC);
             std.mem.writeInt(u64, hdr[8..16], fingerprint, .little);
             std.mem.writeInt(u64, hdr[16..24], @intCast(self.pos), .little);
@@ -1225,6 +1307,8 @@ pub const MetalEngine = struct {
             std.mem.writeInt(u64, hdr[48..56], @intCast(self.kv_k.len), .little);
             std.mem.writeInt(u64, hdr[56..64], @intCast(self.mtp_kv_k.len), .little);
             std.mem.writeInt(u64, hdr[64..72], @intCast(self.mtp_h.len), .little);
+            std.mem.writeInt(u64, hdr[72..80], @intCast(self.idx_k_raw.len), .little);
+            std.mem.writeInt(u64, hdr[80..88], @intCast(self.idx_k_pooled.len), .little);
             try file.writeStreamingAll(io, &hdr);
             try file.writeStreamingAll(io, std.mem.sliceAsBytes(self.tok_history));
             try file.writeStreamingAll(io, self.ple_conv_hist);
@@ -1239,12 +1323,18 @@ pub const MetalEngine = struct {
             if (self.mtp_h.len > 0) {
                 try file.writeStreamingAll(io, self.mtp_h);
             }
+            if (self.idx_k_raw.len > 0) {
+                try file.writeStreamingAll(io, self.idx_k_raw);
+            }
+            if (self.idx_k_pooled.len > 0) {
+                try file.writeStreamingAll(io, self.idx_k_pooled);
+            }
         }
 
         pub fn readFromFile(allocator: Allocator, io: std.Io, path: []const u8, expected_fp: u64, max_ctx: usize) !?StateSnapshot {
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
             defer file.close(io);
-            var hdr: [8 + 8 * 8]u8 = undefined;
+            var hdr: [8 + 10 * 8]u8 = undefined;
             const hn = file.readPositionalAll(io, &hdr, 0) catch return null;
             if (hn != hdr.len or !std.mem.eql(u8, hdr[0..8], DISK_MAGIC)) return null;
             const fp = std.mem.readInt(u64, hdr[8..16], .little);
@@ -1257,6 +1347,8 @@ pub const MetalEngine = struct {
             const kv_len: usize = @intCast(std.mem.readInt(u64, hdr[48..56], .little));
             const mtp_kv_len: usize = @intCast(std.mem.readInt(u64, hdr[56..64], .little));
             const mtp_h_len: usize = @intCast(std.mem.readInt(u64, hdr[64..72], .little));
+            const idx_raw_len: usize = @intCast(std.mem.readInt(u64, hdr[72..80], .little));
+            const idx_pool_len: usize = @intCast(std.mem.readInt(u64, hdr[80..88], .little));
 
             const tok_hist = try allocator.alloc(u32, pos);
             errdefer allocator.free(tok_hist);
@@ -1276,6 +1368,10 @@ pub const MetalEngine = struct {
             errdefer if (mtp_kv_v.len > 0) allocator.free(mtp_kv_v);
             const mtp_h: []u8 = if (mtp_h_len > 0) try allocator.alloc(u8, mtp_h_len) else &.{};
             errdefer if (mtp_h.len > 0) allocator.free(mtp_h);
+            const idx_k_raw: []u8 = if (idx_raw_len > 0) try allocator.alloc(u8, idx_raw_len) else &.{};
+            errdefer if (idx_k_raw.len > 0) allocator.free(idx_k_raw);
+            const idx_k_pooled: []u8 = if (idx_pool_len > 0) try allocator.alloc(u8, idx_pool_len) else &.{};
+            errdefer if (idx_k_pooled.len > 0) allocator.free(idx_k_pooled);
 
             var off: u64 = hdr.len;
             const tok_bytes = std.mem.sliceAsBytes(tok_hist);
@@ -1299,6 +1395,14 @@ pub const MetalEngine = struct {
             }
             if (mtp_h_len > 0) {
                 if ((try file.readPositionalAll(io, mtp_h, off)) != mtp_h_len) return null;
+                off += mtp_h_len;
+            }
+            if (idx_raw_len > 0) {
+                if ((try file.readPositionalAll(io, idx_k_raw, off)) != idx_raw_len) return null;
+                off += idx_raw_len;
+            }
+            if (idx_pool_len > 0) {
+                if ((try file.readPositionalAll(io, idx_k_pooled, off)) != idx_pool_len) return null;
             }
 
             return .{
@@ -1309,6 +1413,8 @@ pub const MetalEngine = struct {
                 .gdn_ssm_state = gdn_ssm,
                 .kv_k = kv_k,
                 .kv_v = kv_v,
+                .idx_k_raw = idx_k_raw,
+                .idx_k_pooled = idx_k_pooled,
                 .mtp_kv_k = mtp_kv_k,
                 .mtp_kv_v = mtp_kv_v,
                 .mtp_h = mtp_h,
@@ -1355,6 +1461,15 @@ pub const MetalEngine = struct {
         const mtp_h: []u8 = if (mtp_h_bytes > 0) try allocator.alloc(u8, mtp_h_bytes) else &.{};
         errdefer if (mtp_h.len > 0) allocator.free(mtp_h);
 
+        const idx_row_bytes: usize = cfg.idx_head_dim * 2;
+        const idx_raw_layer_bytes: usize = if (self.has_qsa_indexer) pos * idx_row_bytes else 0;
+        const idx_n_complete: usize = if (self.has_qsa_indexer) pos / cfg.idx_kpool else 0;
+        const idx_pool_layer_bytes: usize = if (self.has_qsa_indexer) idx_n_complete * idx_row_bytes else 0;
+        const idx_k_raw: []u8 = if (idx_raw_layer_bytes > 0) try allocator.alloc(u8, cfg.n_qsa_layers * idx_raw_layer_bytes) else &.{};
+        errdefer if (idx_k_raw.len > 0) allocator.free(idx_k_raw);
+        const idx_k_pooled: []u8 = if (idx_pool_layer_bytes > 0) try allocator.alloc(u8, cfg.n_qsa_layers * idx_pool_layer_bytes) else &.{};
+        errdefer if (idx_k_pooled.len > 0) allocator.free(idx_k_pooled);
+
         const b = self.bank;
         @memcpy(ple_buf, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_ple_conv_hist[b])))[0..ple_bytes]);
         @memcpy(gdn_conv, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_conv_hist[b])))[0..gdn_conv_bytes]);
@@ -1367,6 +1482,20 @@ pub const MetalEngine = struct {
             for (0..cfg.n_qsa_layers) |ql| {
                 @memcpy(kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_k[ql * layer_stride ..][0..kv_layer_active_bytes]);
                 @memcpy(kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_v[ql * layer_stride ..][0..kv_layer_active_bytes]);
+            }
+            if (idx_raw_layer_bytes > 0) {
+                const src_ir: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw));
+                const ir_stride = self.max_ctx * idx_row_bytes;
+                for (0..cfg.n_qsa_layers) |ql| {
+                    @memcpy(idx_k_raw[ql * idx_raw_layer_bytes ..][0..idx_raw_layer_bytes], src_ir[ql * ir_stride ..][0..idx_raw_layer_bytes]);
+                }
+            }
+            if (idx_pool_layer_bytes > 0) {
+                const src_ip: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled));
+                const ip_stride = self.idx_max_blocks * idx_row_bytes;
+                for (0..cfg.n_qsa_layers) |ql| {
+                    @memcpy(idx_k_pooled[ql * idx_pool_layer_bytes ..][0..idx_pool_layer_bytes], src_ip[ql * ip_stride ..][0..idx_pool_layer_bytes]);
+                }
             }
             if (mtp_kv_bytes > 0) {
                 @memcpy(mtp_kv_k, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..mtp_kv_bytes]);
@@ -1385,6 +1514,8 @@ pub const MetalEngine = struct {
             .gdn_ssm_state = gdn_ssm,
             .kv_k = kv_k,
             .kv_v = kv_v,
+            .idx_k_raw = idx_k_raw,
+            .idx_k_pooled = idx_k_pooled,
             .mtp_kv_k = mtp_kv_k,
             .mtp_kv_v = mtp_kv_v,
             .mtp_h = mtp_h,
@@ -1411,6 +1542,26 @@ pub const MetalEngine = struct {
             for (0..cfg.n_qsa_layers) |ql| {
                 @memcpy(dst_k[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
                 @memcpy(dst_v[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
+            }
+            if (self.has_qsa_indexer) {
+                const idx_row_bytes: usize = cfg.idx_head_dim * 2;
+                const idx_raw_layer_bytes: usize = pos * idx_row_bytes;
+                if (snap.idx_k_raw.len == cfg.n_qsa_layers * idx_raw_layer_bytes and idx_raw_layer_bytes > 0) {
+                    const dst_ir: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw));
+                    const ir_stride = self.max_ctx * idx_row_bytes;
+                    for (0..cfg.n_qsa_layers) |ql| {
+                        @memcpy(dst_ir[ql * ir_stride ..][0..idx_raw_layer_bytes], snap.idx_k_raw[ql * idx_raw_layer_bytes ..][0..idx_raw_layer_bytes]);
+                    }
+                }
+                const idx_n_complete: usize = pos / cfg.idx_kpool;
+                const idx_pool_layer_bytes: usize = idx_n_complete * idx_row_bytes;
+                if (snap.idx_k_pooled.len == cfg.n_qsa_layers * idx_pool_layer_bytes and idx_pool_layer_bytes > 0) {
+                    const dst_ip: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled));
+                    const ip_stride = self.idx_max_blocks * idx_row_bytes;
+                    for (0..cfg.n_qsa_layers) |ql| {
+                        @memcpy(dst_ip[ql * ip_stride ..][0..idx_pool_layer_bytes], snap.idx_k_pooled[ql * idx_pool_layer_bytes ..][0..idx_pool_layer_bytes]);
+                    }
+                }
             }
             if (self.mtp != null and snap.mtp_kv_k.len == kv_layer_active_bytes) {
                 @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..kv_layer_active_bytes], snap.mtp_kv_k);
@@ -1477,6 +1628,12 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_qsa_qk_norm_rope_kv_b);
         c.mtl_pipe_free(self.p_qsa_attn_gate_b);
         c.mtl_pipe_free(self.p_qsa_attn_flash);
+        c.mtl_pipe_free(self.p_qsa_idx_store_raw);
+        c.mtl_pipe_free(self.p_qsa_idx_pool_blocks);
+        c.mtl_pipe_free(self.p_qsa_idx_q_prep);
+        c.mtl_pipe_free(self.p_qsa_idx_select_top512);
+        c.mtl_pipe_free(self.p_qsa_attn_sparse_flash);
+        c.mtl_pipe_free(self.p_qsa_attn_sparse_splitk);
         c.mtl_pipe_free(self.p_moe_top8_b);
         c.mtl_pipe_free(self.p_argmax_b_s1);
         c.mtl_pipe_free(self.p_argmax_b_s2);
@@ -1539,6 +1696,13 @@ pub const MetalEngine = struct {
         c.mtl_buf_free(self.buf_qsa_split);
         c.mtl_buf_free(self.buf_kv_k);
         c.mtl_buf_free(self.buf_kv_v);
+        c.mtl_buf_free(self.buf_idx_k_raw);
+        c.mtl_buf_free(self.buf_idx_k_pooled);
+        c.mtl_buf_free(self.buf_idx_k_tmp);
+        c.mtl_buf_free(self.buf_idx_q_tmp);
+        c.mtl_buf_free(self.buf_idx_q_f16);
+        c.mtl_buf_free(self.buf_idx_sel_blks);
+        c.mtl_buf_free(self.buf_idx_sel_cnts);
         c.mtl_buf_free(self.buf_moe_router);
         c.mtl_buf_free(self.buf_moe_top_idx);
         c.mtl_buf_free(self.buf_moe_top_w);
@@ -2062,6 +2226,124 @@ pub const MetalEngine = struct {
         return pb;
     }
 
+    /// Maintain QSA Lightning Indexer raw + pooled block keys for [base_pos .. base_pos + M - 1].
+    fn encodeQsaIdxUpdateKeys(
+        self: *MetalEngine,
+        enc: *c.MtlEnc,
+        lg: *const LayerGpu,
+        qsa_idx: u64,
+        base_pos: usize,
+        M_u: u32,
+        is_prefill_sgm: bool,
+        x_f16_ready: bool,
+    ) void {
+        if (!self.has_qsa_indexer or !lg.has_qsa_idx) return;
+        const cfg = &self.cfg;
+        const idx_dim_u: u32 = @intCast(cfg.idx_head_dim);
+        const kpool_u: u32 = @intCast(cfg.idx_kpool);
+        const raw_layer_off: u64 = qsa_idx * self.max_ctx * cfg.idx_head_dim * 2;
+        const pool_layer_off: u64 = qsa_idx * self.idx_max_blocks * cfg.idx_head_dim * 2;
+
+        // 1. Project idx_k = cur @ idx_k_proj^T -> buf_idx_k_tmp [M][128]
+        if (M_u == 1) {
+            self.encodeMatVec(enc, lg.qsa_idx_k_proj, self.buf_cur, 0, self.buf_idx_k_tmp, 0);
+        } else if (is_prefill_sgm) {
+            self.encodeSgmGemmOpt(enc, lg.qsa_idx_k_proj, self.buf_cur, 0, self.buf_idx_k_tmp, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, x_f16_ready);
+        } else {
+            self.encodeMatMulBatch(enc, lg.qsa_idx_k_proj, self.buf_cur, 0, self.buf_idx_k_tmp, 0, M_u);
+        }
+
+        // 2. Store raw FP16 idx_k into buf_idx_k_raw[qsa_idx][base_pos .. base_pos + M]
+        const sp = QsaIdxStoreParams{
+            .idx_dim = idx_dim_u,
+            .kpool = kpool_u,
+            .rope_dim = @intCast(cfg.rope_dim),
+            .base_pos = @intCast(base_pos),
+            .M = M_u,
+            .eps = cfg.rms_eps,
+        };
+        const sbufs = [_]*c.MtlBuf{ self.buf_idx_k_tmp, self.buf_idx_k_raw };
+        const soffs = [_]u64{ 0, raw_layer_off };
+        c.mtl_enc_run(enc, self.p_qsa_idx_store_raw, &sbufs, &soffs, 2, &sp, @sizeOf(QsaIdxStoreParams), M_u, 1, 1, idx_dim_u, 1, 1);
+
+        // 3. Pool any newly completed kpool-token blocks!
+        const first_blk: usize = base_pos / cfg.idx_kpool;
+        const end_blk: usize = (base_pos + @as(usize, M_u)) / cfg.idx_kpool;
+        if (end_blk > first_blk) {
+            const n_blks: u32 = @intCast(end_blk - first_blk);
+            const pp = QsaIdxPoolParams{
+                .idx_dim = idx_dim_u,
+                .kpool = kpool_u,
+                .rope_dim = @intCast(cfg.rope_dim),
+                .first_blk = @intCast(first_blk),
+                .eps = cfg.rms_eps,
+            };
+            const pbufs = [_]*c.MtlBuf{ self.buf_idx_k_raw, self.buf_f32, self.buf_f32, self.buf_idx_k_pooled };
+            const poffs = [_]u64{ raw_layer_off, lg.qsa_idx_k_norm, self.rope_inv_freq_off, pool_layer_off };
+            c.mtl_enc_run(enc, self.p_qsa_idx_pool_blocks, &pbufs, &poffs, 4, &pp, @sizeOf(QsaIdxPoolParams), n_blks, 1, 1, idx_dim_u, 1, 1);
+        }
+    }
+
+    /// Run QSA Lightning Indexer scoring & Top-512 block selection for [base_pos .. base_pos + M - 1].
+    /// Returns true if sparse attention should be used (seq_len > idx_top_k), false for exact dense attention.
+    fn encodeQsaIdxSelect(
+        self: *MetalEngine,
+        enc: *c.MtlEnc,
+        lg: *const LayerGpu,
+        qsa_idx: u64,
+        base_pos: usize,
+        M_u: u32,
+        group_size: u32,
+        is_prefill_sgm: bool,
+        x_f16_ready: bool,
+    ) bool {
+        if (!self.has_qsa_indexer or !lg.has_qsa_idx) return false;
+        const cfg = &self.cfg;
+        const max_pos: usize = base_pos + @as(usize, M_u);
+        const n_complete: usize = max_pos / cfg.idx_kpool;
+        if (n_complete <= self.idx_max_sel_blks) return false;
+
+        const idx_heads_u: u32 = @intCast(cfg.idx_n_head);
+        const idx_dim_u: u32 = @intCast(cfg.idx_head_dim);
+        const pool_layer_off: u64 = qsa_idx * self.idx_max_blocks * cfg.idx_head_dim * 2;
+
+        // 1. Project idx_q = cur @ idx_q_proj^T -> buf_idx_q_tmp [M][4 * 128]
+        if (M_u == 1) {
+            self.encodeMatVec(enc, lg.qsa_idx_q_proj, self.buf_cur, 0, self.buf_idx_q_tmp, 0);
+        } else if (is_prefill_sgm) {
+            self.encodeSgmGemmOpt(enc, lg.qsa_idx_q_proj, self.buf_cur, 0, self.buf_idx_q_tmp, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, x_f16_ready);
+        } else {
+            self.encodeMatMulBatch(enc, lg.qsa_idx_q_proj, self.buf_cur, 0, self.buf_idx_q_tmp, 0, M_u);
+        }
+
+        // 2. RMSNorm + NeoX RoPE + 1/sqrt(128) scale -> FP16 buf_idx_q_f16
+        const qp = QsaIdxQPrepParams{
+            .idx_heads = idx_heads_u,
+            .idx_dim = idx_dim_u,
+            .rope_dim = @intCast(cfg.rope_dim),
+            .base_pos = @intCast(base_pos),
+            .eps = cfg.rms_eps,
+        };
+        const qbufs = [_]*c.MtlBuf{ self.buf_idx_q_tmp, self.buf_f32, self.buf_f32, self.buf_idx_q_f16 };
+        const qoffs = [_]u64{ 0, lg.qsa_idx_q_norm, self.rope_inv_freq_off, 0 };
+        c.mtl_enc_run(enc, self.p_qsa_idx_q_prep, &qbufs, &qoffs, 4, &qp, @sizeOf(QsaIdxQPrepParams), idx_heads_u, M_u, 1, idx_dim_u, 1, 1);
+
+        // 3. Fast histogram Top-512 block selector per Q-group
+        const n_groups: u32 = (M_u + group_size - 1) / group_size;
+        const selp = QsaIdxSelectParams{
+            .idx_dim = idx_dim_u,
+            .kpool = @intCast(cfg.idx_kpool),
+            .base_pos = @intCast(base_pos),
+            .M = M_u,
+            .group_size = group_size,
+            .max_sel_blks = @intCast(self.idx_max_sel_blks),
+        };
+        const selbufs = [_]*c.MtlBuf{ self.buf_idx_q_f16, self.buf_idx_k_pooled, self.buf_idx_sel_blks, self.buf_idx_sel_cnts };
+        const seloffs = [_]u64{ 0, pool_layer_off, 0, 0 };
+        c.mtl_enc_run(enc, self.p_qsa_idx_select_top512, &selbufs, &seloffs, 4, &selp, @sizeOf(QsaIdxSelectParams), n_groups, 1, 1, 256, 1, 1);
+        return true;
+    }
+
     /// Adaptive single-token Q8_0 QSA Attention + Gate:
     /// - `seq_len < 512`: 1-dispatch zero-barrier warp attention (`k_qsa_attn_gate`)
     /// - `seq_len >= 512`: FlashDecoding Split-K (`k_qsa_attn_splitk` + `k_qsa_attn_reduce`, up to 256 concurrent warps!)
@@ -2094,6 +2376,33 @@ pub const MetalEngine = struct {
             const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
             c.mtl_enc_run(enc, self.p_qsa_attn_gate, &abufs, &aoffs, 5, &qap, @sizeOf(QsaAttnParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
         }
+    }
+
+    fn encodeQsaAttnSingleSparse(self: *MetalEngine, enc: *c.MtlEnc, kv_k_buf: *c.MtlBuf, kv_v_buf: *c.MtlBuf, kv_layer_off: u64, seq_len: usize) void {
+        const cfg = &self.cfg;
+        const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (cfg.idx_top_k + 255) / 256));
+        const ssp = QsaSparseSplitParams{
+            .n_head = @intCast(cfg.n_head),
+            .n_head_kv = @intCast(cfg.n_head_kv),
+            .head_dim = @intCast(cfg.head_dim),
+            .seq_len = @intCast(seq_len),
+            .n_splits = n_splits,
+            .kpool = @intCast(cfg.idx_kpool),
+        };
+        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_split };
+        const soffs = [_]u64{ 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
+        c.mtl_enc_run(enc, self.p_qsa_attn_sparse_splitk, &sbufs, &soffs, 6, &ssp, @sizeOf(QsaSparseSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
+
+        const sp = QsaSplitParams{
+            .n_head = @intCast(cfg.n_head),
+            .n_head_kv = @intCast(cfg.n_head_kv),
+            .head_dim = @intCast(cfg.head_dim),
+            .seq_len = @intCast(seq_len),
+            .n_splits = n_splits,
+        };
+        const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
+        const roffs = [_]u64{ 0, 0, 0 };
+        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
     }
 
     fn encodeSingleLayerToken(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, pos: usize) void {
@@ -2198,6 +2507,9 @@ pub const MetalEngine = struct {
             const kv_v_buf = self.buf_kv_v;
             const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
+            self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, pos, 1, false, false);
+            const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, pos, 1, 1, false, false);
+
             self.encodeMatVec(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0);
             self.encodeMatVec(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0);
             self.encodeMatVec(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0);
@@ -2225,7 +2537,11 @@ pub const MetalEngine = struct {
             c.mtl_enc_set_bytes(enc, &qpp, @sizeOf(QsaPrepParams), 10);
             c.mtl_enc_dispatch(enc, @intCast(cfg.n_head + cfg.n_head_kv), 1, 1, 256, 1, 1);
 
-            self.encodeQsaAttnSingle(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1);
+            if (use_sparse) {
+                self.encodeQsaAttnSingleSparse(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1);
+            } else {
+                self.encodeQsaAttnSingle(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1);
+            }
 
             self.encodeMatVecHcCombine(enc, lg.qsa_wo, self.buf_qsa_out, 0);
         }
@@ -2780,6 +3096,9 @@ pub const MetalEngine = struct {
             const kv_v_buf = self.buf_kv_v;
             const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
+            self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, true, true);
+            const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, true, true);
+
             self.encodeSgmGemmOpt(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
@@ -2789,10 +3108,25 @@ pub const MetalEngine = struct {
             const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
             c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
-            const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos), .M = M_u };
-            const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_qsa_out };
-            const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+            if (use_sparse) {
+                const sfp = QsaSparseFlashParams{
+                    .n_head = @intCast(cfg.n_head),
+                    .n_head_kv = @intCast(cfg.n_head_kv),
+                    .head_dim = @intCast(cfg.head_dim),
+                    .base_pos = @intCast(base_pos),
+                    .M = M_u,
+                    .kpool = @intCast(cfg.idx_kpool),
+                    .max_sel_blks = @intCast(self.idx_max_sel_blks),
+                };
+                const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_out };
+                const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+            } else {
+                const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos), .M = M_u };
+                const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_qsa_out };
+                const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
+                c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+            }
 
             self.encodeSgmGemm(enc, lg.qsa_wo, self.buf_qsa_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
         }
@@ -2900,6 +3234,20 @@ pub const MetalEngine = struct {
                     const c_cfg = &task.eng.cfg;
                     const ne = c_cfg.n_embd;
                     const hm = c_cfg.hc_mult;
+                    // Async kernel page prefetch for PLE rows to saturate NVMe random-read queue depth!
+                    if (task.eng.ple_tok_embd) |ple_tbl| {
+                        var pm = task.start_m;
+                        while (pm < task.end_m) : (pm += 1) {
+                            var rows: [32]u64 = @splat(0);
+                            qwen4.computePleRows(c_cfg, task.eng.tok_history, task.base_pos + pm, rows[0..c_cfg.ple_n_heads]);
+                            for (0..c_cfg.ple_n_heads) |h| {
+                                const rb = ple_tbl.rowBytes(@intCast(rows[h]));
+                                const page_addr = @intFromPtr(rb.ptr) & ~@as(usize, 16383);
+                                const page_end = (@intFromPtr(rb.ptr) + rb.len + 16383) & ~@as(usize, 16383);
+                                _ = madvise(@ptrFromInt(page_addr), page_end - page_addr, MADV_WILLNEED_MACOS);
+                            }
+                        }
+                    }
                     var m = task.start_m;
                     while (m < task.end_m) : (m += 1) {
                         const tok_id = task.tokens[m];
@@ -2922,8 +3270,8 @@ pub const MetalEngine = struct {
                 }
             };
 
-            const n_threads: usize = @min(8, M);
-            var handles: [8]?std.Thread = @splat(null);
+            const n_threads: usize = @min(16, M);
+            var handles: [16]?std.Thread = @splat(null);
             const chunk_m = (M + n_threads - 1) / n_threads;
             for (1..n_threads) |ti| {
                 const s = ti * chunk_m;
@@ -3266,6 +3614,9 @@ pub const MetalEngine = struct {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
                 const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
+                self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, false, false);
+                const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, false, false);
+
                 self.encodeMatMulBatch(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
                 self.encodeMatMulBatch(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, M_u);
                 self.encodeMatMulBatch(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, M_u);
@@ -3283,16 +3634,31 @@ pub const MetalEngine = struct {
                 const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
                 c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
-                const qfp = QsaFlashParams{
-                    .n_head = @intCast(cfg.n_head),
-                    .n_head_kv = @intCast(cfg.n_head_kv),
-                    .head_dim = @intCast(cfg.head_dim),
-                    .base_pos = @intCast(base_pos),
-                    .M = M_u,
-                };
-                const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_out };
-                const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-                c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                if (use_sparse) {
+                    const sfp = QsaSparseFlashParams{
+                        .n_head = @intCast(cfg.n_head),
+                        .n_head_kv = @intCast(cfg.n_head_kv),
+                        .head_dim = @intCast(cfg.head_dim),
+                        .base_pos = @intCast(base_pos),
+                        .M = M_u,
+                        .kpool = @intCast(cfg.idx_kpool),
+                        .max_sel_blks = @intCast(self.idx_max_sel_blks),
+                    };
+                    const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_out };
+                    const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                } else {
+                    const qfp = QsaFlashParams{
+                        .n_head = @intCast(cfg.n_head),
+                        .n_head_kv = @intCast(cfg.n_head_kv),
+                        .head_dim = @intCast(cfg.head_dim),
+                        .base_pos = @intCast(base_pos),
+                        .M = M_u,
+                    };
+                    const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_out };
+                    const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
+                    c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                }
 
                 self.encodeMatMulHcCombineBatch(enc, lg.qsa_wo, self.buf_qsa_out, 0, M_u);
             }

@@ -1026,7 +1026,37 @@ fn toolWebFetch(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
     try cmd_buf.appendSlice(allocator,
         "python3 -c \"" ++
             "import sys, urllib.request, re, html, json\n" ++
-            "req = urllib.request.Request(sys.argv[1], headers={'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'})\n" ++
+            "u = sys.argv[1]\n" ++
+            "ua = {'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'}\n" ++
+            "m = re.match(r'^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/([^/]+/status/\\d+)', u)\n" ++
+            "if m:\n" ++
+            "    try:\n" ++
+            "        raw = urllib.request.urlopen(urllib.request.Request('https://api.fxtwitter.com/' + m.group(1), headers=ua), timeout=8).read().decode('utf-8', 'ignore')\n" ++
+            "        tw = json.loads(raw).get('tweet') or {}\n" ++
+            "        if tw:\n" ++
+            "            au = tw.get('author') or {}\n" ++
+            "            out = []\n" ++
+            "            if au.get('name') or au.get('screen_name'):\n" ++
+            "                out.append(f\\\"Author: {au.get('name','')} (@{au.get('screen_name','')})\\\")\n" ++
+            "            if tw.get('created_at'):\n" ++
+            "                out.append('Date: ' + tw['created_at'])\n" ++
+            "            if tw.get('text'):\n" ++
+            "                out.append(tw['text'].strip())\n" ++
+            "            art = tw.get('article') or {}\n" ++
+            "            if art.get('title'):\n" ++
+            "                out.append('Article: ' + art['title'])\n" ++
+            "            if art.get('preview_text'):\n" ++
+            "                out.append(art['preview_text'].strip())\n" ++
+            "            qt = tw.get('quote') or {}\n" ++
+            "            if qt.get('text'):\n" ++
+            "                qau = qt.get('author') or {}\n" ++
+            "                out.append(f\\\"[Quoted @{qau.get('screen_name','')}] {qt['text'].strip()}\\\")\n" ++
+            "            if len(out) >= 2:\n" ++
+            "                print('\\n'.join(out)[:6000])\n" ++
+            "                sys.exit(0)\n" ++
+            "    except Exception:\n" ++
+            "        pass\n" ++
+            "req = urllib.request.Request(u, headers=ua)\n" ++
             "raw = urllib.request.urlopen(req, timeout=12).read().decode('utf-8', 'ignore')\n" ++
             "s = raw.strip()\n" ++
             "if s.startswith('{') or s.startswith('['):\n" ++
@@ -1035,7 +1065,7 @@ fn toolWebFetch(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
             "        sys.exit(0)\n" ++
             "    except Exception:\n" ++
             "        pass\n" ++
-            "txt = re.sub(r'<(script|style|noscript)[^>]*>.*?</\\1>', ' ', raw, flags=re.S|re.I)\n" ++
+            "txt = re.sub(r'<(head|script|style|noscript|svg|nav|footer)[^>]*>.*?</\\1>', ' ', raw, flags=re.S|re.I)\n" ++
             "txt = html.unescape(re.sub(r'<[^>]+>', ' ', txt))\n" ++
             "txt = re.sub(r'[ \\t]+', ' ', txt)\n" ++
             "txt = re.sub(r'\\n\\s*\\n+', '\\n', txt).strip()\n" ++

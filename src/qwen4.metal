@@ -8813,11 +8813,9 @@ struct DFlashAttnParams {
     uint ctx_scan; // min(ctx_filled, window)
 };
 
-// Causal Sliding-Window GQA Attention for DFlash2 block (B=8, 16 Q heads, 2 KV heads, hd=128).
-// Query i at pos (base_pos + i) attends to:
-//   1. All committed ring entries s in 0..ctx_scan-1 with 0 < (p_q - kv_pos[s]) < window
-//   2. Causal draft block entries j in 0..i
-// Grid: (n_head, B, 1), TG: (64, 1, 1) — each thread handles dims (tid, tid+64)
+// ZERO-BARRIER 1-warp (32-lane) Causal Sliding-Window GQA Attention for DFlash2 (head_dim=128)!
+// Each lane holds 4 dims (`float4 qv` = 128/32) in registers: dot product is a single `simd_sum` with ZERO barriers!
+// Grid: (n_head, B, 1), TG: (32, 1, 1)
 kernel void k_dflash2_attn_swa(
     device const float *Q          [[buffer(0)]], // [B][n_head][128]
     device const float *K_blk      [[buffer(1)]], // [B][n_head_kv][128]
@@ -8828,26 +8826,22 @@ kernel void k_dflash2_attn_swa(
     device float *O                [[buffer(6)]], // [B][n_head][128]
     constant DFlashAttnParams &p   [[buffer(7)]],
     uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint sgitg                     [[simdgroup_index_in_threadgroup]],
     uint lane                      [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float smem[2];
+    constexpr float LOG2E = 1.4426950408889634f;
     uint h = tgid.x;
     uint qi = tgid.y;
     uint h_kv = h / (p.n_head / p.n_head_kv);
     uint kv_dim = p.n_head_kv * p.head_dim;
     int p_q = int(p.base_pos + qi);
-    float scale = rsqrt(float(p.head_dim));
+    float scale_log2 = rsqrt(float(p.head_dim)) * LOG2E;
 
-    device const float *qp = Q + (uint64_t(qi) * p.n_head + h) * p.head_dim;
-    float q0 = qp[tid] * scale;
-    float q1 = qp[tid + 64] * scale;
+    device const float4 *qp4 = (device const float4 *)(Q + (uint64_t(qi) * p.n_head + h) * p.head_dim);
+    float4 qv = qp4[lane] * scale_log2;
 
     float max_s = -1e30f;
     float sum_e = 0.0f;
-    float o0 = 0.0f;
-    float o1 = 0.0f;
+    float4 ov = float4(0.0f);
 
     uint64_t layer_base = uint64_t(p.layer_idx) * p.window * kv_dim + h_kv * p.head_dim;
     for (uint s = 0; s < p.ctx_scan; ++s) {
@@ -8856,46 +8850,161 @@ kernel void k_dflash2_attn_swa(
         if (pc < 0 || dist <= 0 || dist >= int(p.window)) continue;
 
         uint64_t off = layer_base + uint64_t(s) * kv_dim;
-        float k0 = float(K_ring[off + tid]);
-        float k1 = float(K_ring[off + tid + 64]);
-        float dot_p = simd_sum(q0 * k0 + q1 * k1);
-        if (lane == 0) smem[sgitg] = dot_p;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float score = smem[0] + smem[1];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 kv = float4(((device const half4 *)(K_ring + off))[lane]);
+        float score = simd_sum(dot(qv, kv));
 
         float new_max = max(max_s, score);
-        float alpha = (max_s > -1e29f) ? exp(max_s - new_max) : 0.0f;
-        float w = exp(score - new_max);
+        float alpha = (max_s > -1e29f) ? exp2(max_s - new_max) : 0.0f;
+        float w = exp2(score - new_max);
         max_s = new_max;
         sum_e = sum_e * alpha + w;
-        o0 = o0 * alpha + w * float(V_ring[off + tid]);
-        o1 = o1 * alpha + w * float(V_ring[off + tid + 64]);
+        float4 vv = float4(((device const half4 *)(V_ring + off))[lane]);
+        ov = fma(ov, alpha, w * vv);
     }
 
     for (uint j = 0; j <= qi; ++j) {
         uint64_t boff = (uint64_t(j) * p.n_head_kv + h_kv) * p.head_dim;
-        float k0 = K_blk[boff + tid];
-        float k1 = K_blk[boff + tid + 64];
-        float dot_p = simd_sum(q0 * k0 + q1 * k1);
-        if (lane == 0) smem[sgitg] = dot_p;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float score = smem[0] + smem[1];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 kv = ((device const float4 *)(K_blk + boff))[lane];
+        float score = simd_sum(dot(qv, kv));
 
         float new_max = max(max_s, score);
-        float alpha = (max_s > -1e29f) ? exp(max_s - new_max) : 0.0f;
-        float w = exp(score - new_max);
+        float alpha = (max_s > -1e29f) ? exp2(max_s - new_max) : 0.0f;
+        float w = exp2(score - new_max);
         max_s = new_max;
         sum_e = sum_e * alpha + w;
-        o0 = o0 * alpha + w * V_blk[boff + tid];
-        o1 = o1 * alpha + w * V_blk[boff + tid + 64];
+        float4 vv = ((device const float4 *)(V_blk + boff))[lane];
+        ov = fma(ov, alpha, w * vv);
     }
 
     float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-    device float *op = O + (uint64_t(qi) * p.n_head + h) * p.head_dim;
-    op[tid] = o0 * inv;
-    op[tid + 64] = o1 * inv;
+    device float4 *op4 = (device float4 *)(O + (uint64_t(qi) * p.n_head + h) * p.head_dim);
+    op4[lane] = ov * inv;
+}
+
+struct DFlashAttnSplitParams {
+    uint B;
+    uint layer_idx;
+    uint base_pos;
+    uint window;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint ctx_scan;
+    uint n_splits;
+};
+
+// 8-split FlashDecoding for DFlash2 SWA at long context (ctx_scan >= 512): 512 concurrent warps, 0 barriers!
+// Grid: (n_head, B, n_splits), TG: (32, 1, 1)
+kernel void k_dflash2_attn_swa_splitk(
+    device const float *Q               [[buffer(0)]],
+    device const float *K_blk           [[buffer(1)]],
+    device const float *V_blk           [[buffer(2)]],
+    device const half *K_ring           [[buffer(3)]],
+    device const half *V_ring           [[buffer(4)]],
+    device const int *kv_pos            [[buffer(5)]],
+    device float *partial_out           [[buffer(6)]], // [B][n_head][n_splits][130] (128 O + max_s + sum_e)
+    constant DFlashAttnSplitParams &p   [[buffer(7)]],
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint lane                           [[thread_index_in_simdgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    uint sp = tgid.z;
+    uint h_kv = h / (p.n_head / p.n_head_kv);
+    uint kv_dim = p.n_head_kv * p.head_dim;
+    int p_q = int(p.base_pos + qi);
+    float scale_log2 = rsqrt(float(p.head_dim)) * LOG2E;
+
+    device const float4 *qp4 = (device const float4 *)(Q + (uint64_t(qi) * p.n_head + h) * p.head_dim);
+    float4 qv = qp4[lane] * scale_log2;
+
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    float4 ov = float4(0.0f);
+
+    uint chunk = (p.ctx_scan + p.n_splits - 1u) / p.n_splits;
+    uint s_beg = sp * chunk;
+    uint s_end = min(s_beg + chunk, p.ctx_scan);
+
+    uint64_t layer_base = uint64_t(p.layer_idx) * p.window * kv_dim + h_kv * p.head_dim;
+    for (uint s = s_beg; s < s_end; ++s) {
+        int pc = kv_pos[s];
+        int dist = p_q - pc;
+        if (pc < 0 || dist <= 0 || dist >= int(p.window)) continue;
+
+        uint64_t off = layer_base + uint64_t(s) * kv_dim;
+        float4 kv = float4(((device const half4 *)(K_ring + off))[lane]);
+        float score = simd_sum(dot(qv, kv));
+
+        float new_max = max(max_s, score);
+        float alpha = (max_s > -1e29f) ? exp2(max_s - new_max) : 0.0f;
+        float w = exp2(score - new_max);
+        max_s = new_max;
+        sum_e = sum_e * alpha + w;
+        float4 vv = float4(((device const half4 *)(V_ring + off))[lane]);
+        ov = fma(ov, alpha, w * vv);
+    }
+
+    // Split 0 also includes the causal draft block tokens 0..qi
+    if (sp == 0) {
+        for (uint j = 0; j <= qi; ++j) {
+            uint64_t boff = (uint64_t(j) * p.n_head_kv + h_kv) * p.head_dim;
+            float4 kv = ((device const float4 *)(K_blk + boff))[lane];
+            float score = simd_sum(dot(qv, kv));
+
+            float new_max = max(max_s, score);
+            float alpha = (max_s > -1e29f) ? exp2(max_s - new_max) : 0.0f;
+            float w = exp2(score - new_max);
+            max_s = new_max;
+            sum_e = sum_e * alpha + w;
+            float4 vv = ((device const float4 *)(V_blk + boff))[lane];
+            ov = fma(ov, alpha, w * vv);
+        }
+    }
+
+    uint64_t slot_off = ((uint64_t(qi) * p.n_head + h) * p.n_splits + sp) * 130u;
+    device float *dst = partial_out + slot_off;
+    ((device float4 *)dst)[lane] = ov;
+    if (lane == 0) {
+        dst[128] = max_s;
+        dst[129] = sum_e;
+    }
+}
+
+// Merge partial Split-K outputs -> O[B][n_head][128]. Grid: (n_head, B, 1), TG: (32, 1, 1)
+kernel void k_dflash2_attn_swa_reduce(
+    device const float *partial_out     [[buffer(0)]],
+    device float *O                     [[buffer(1)]],
+    constant DFlashAttnSplitParams &p   [[buffer(2)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint lane                           [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    uint64_t base = (uint64_t(qi) * p.n_head + h) * p.n_splits * 130u;
+
+    float g_max = -1e30f;
+    for (uint sp = 0; sp < p.n_splits; ++sp) {
+        float ms = partial_out[base + sp * 130u + 128u];
+        g_max = max(g_max, ms);
+    }
+
+    float g_sum = 0.0f;
+    float4 g_o = float4(0.0f);
+    for (uint sp = 0; sp < p.n_splits; ++sp) {
+        device const float *src = partial_out + base + sp * 130u;
+        float ms = src[128];
+        float se = src[129];
+        if (se > 0.0f) {
+            float sc = exp2(ms - g_max);
+            g_sum += se * sc;
+            g_o = fma(((device const float4 *)src)[lane], sc, g_o);
+        }
+    }
+    float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+    device float4 *op4 = (device float4 *)(O + (uint64_t(qi) * p.n_head + h) * p.head_dim);
+    op4[lane] = g_o * inv;
 }
 
 struct DFlashElemParams {

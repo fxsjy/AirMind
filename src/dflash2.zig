@@ -142,6 +142,18 @@ const DFlashAttnParams = extern struct {
     ctx_scan: u32,
 };
 
+const DFlashAttnSplitParams = extern struct {
+    B: u32,
+    layer_idx: u32,
+    base_pos: u32,
+    window: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    ctx_scan: u32,
+    n_splits: u32,
+};
+
 const DFlashElemParams = extern struct {
     count: u32,
 };
@@ -224,6 +236,8 @@ pub const DFlash2Drafter = struct {
     p_head_norm_rope: *c.MtlPipe,
     p_kv_store: *c.MtlPipe,
     p_attn_swa: *c.MtlPipe,
+    p_attn_swa_splitk: *c.MtlPipe,
+    p_attn_swa_reduce: *c.MtlPipe,
     p_silu_mul: *c.MtlPipe,
     p_add_inplace: *c.MtlPipe,
     p_top16_s1: *c.MtlPipe,
@@ -254,6 +268,7 @@ pub const DFlash2Drafter = struct {
     buf_k: *c.MtlBuf, // [B][n_head_kv * head_dim]
     buf_v: *c.MtlBuf, // [B][n_head_kv * head_dim]
     buf_attn: *c.MtlBuf, // [B][n_head * head_dim]
+    buf_attn_split: *c.MtlBuf, // [B][n_head][8][130] f32 (~520 KiB)
     buf_wo: *c.MtlBuf, // [B][n_embd]
     buf_ff_g: *c.MtlBuf, // [B][n_ff]
     buf_ff_u: *c.MtlBuf, // [B][n_ff]
@@ -441,6 +456,8 @@ pub const DFlash2Drafter = struct {
             .p_head_norm_rope = c.mtl_pipe_create(ctx, "k_dflash2_head_norm_rope") orelse return error.ShaderCompileFailed,
             .p_kv_store = c.mtl_pipe_create(ctx, "k_dflash2_kv_store") orelse return error.ShaderCompileFailed,
             .p_attn_swa = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa") orelse return error.ShaderCompileFailed,
+            .p_attn_swa_splitk = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa_splitk") orelse return error.ShaderCompileFailed,
+            .p_attn_swa_reduce = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa_reduce") orelse return error.ShaderCompileFailed,
             .p_silu_mul = c.mtl_pipe_create(ctx, "k_dflash2_silu_mul") orelse return error.ShaderCompileFailed,
             .p_add_inplace = c.mtl_pipe_create(ctx, "k_dflash2_add_inplace") orelse return error.ShaderCompileFailed,
             .p_top16_s1 = c.mtl_pipe_create(ctx, "k_dflash2_top16_s1") orelse return error.ShaderCompileFailed,
@@ -463,6 +480,7 @@ pub const DFlash2Drafter = struct {
             .buf_k = c.mtl_buf_alloc_shared(ctx, block_size * kv_dim * 4) orelse return error.OutOfMemory,
             .buf_v = c.mtl_buf_alloc_shared(ctx, block_size * kv_dim * 4) orelse return error.OutOfMemory,
             .buf_attn = c.mtl_buf_alloc_shared(ctx, block_size * n_head * head_dim * 4) orelse return error.OutOfMemory,
+            .buf_attn_split = c.mtl_buf_alloc_shared(ctx, block_size * n_head * 8 * 130 * 4) orelse return error.OutOfMemory,
             .buf_wo = c.mtl_buf_alloc_shared(ctx, block_size * n_embd * 4) orelse return error.OutOfMemory,
             .buf_ff_g = c.mtl_buf_alloc_shared(ctx, block_size * n_ff * 4) orelse return error.OutOfMemory,
             .buf_ff_u = c.mtl_buf_alloc_shared(ctx, block_size * n_ff * 4) orelse return error.OutOfMemory,
@@ -494,6 +512,8 @@ pub const DFlash2Drafter = struct {
         c.mtl_pipe_free(self.p_head_norm_rope);
         c.mtl_pipe_free(self.p_kv_store);
         c.mtl_pipe_free(self.p_attn_swa);
+        c.mtl_pipe_free(self.p_attn_swa_splitk);
+        c.mtl_pipe_free(self.p_attn_swa_reduce);
         c.mtl_pipe_free(self.p_silu_mul);
         c.mtl_pipe_free(self.p_add_inplace);
         c.mtl_pipe_free(self.p_top16_s1);
@@ -518,6 +538,7 @@ pub const DFlash2Drafter = struct {
         c.mtl_buf_free(self.buf_k);
         c.mtl_buf_free(self.buf_v);
         c.mtl_buf_free(self.buf_attn);
+        c.mtl_buf_free(self.buf_attn_split);
         c.mtl_buf_free(self.buf_wo);
         c.mtl_buf_free(self.buf_ff_g);
         c.mtl_buf_free(self.buf_ff_u);
@@ -785,7 +806,27 @@ pub const DFlash2Drafter = struct {
                 c.mtl_enc_run(enc, self.p_head_norm_rope, &krb, &kro, 2, &krp, @sizeOf(DFlashHeadNormRopeParams), @intCast(self.n_head_kv), B_u, 1, 64, 1, 1);
             }
             // 2d. Causal Sliding-Window GQA Attention over [ctx_ring, blk_B]
-            {
+            if (self.ctx_filled >= 384) {
+                const n_splits: u32 = @intCast(@min(@as(usize, 8), (self.ctx_filled + 255) / 256));
+                const asp = DFlashAttnSplitParams{
+                    .B = B_u,
+                    .layer_idx = @intCast(dl),
+                    .base_pos = @intCast(draft_pos_base),
+                    .window = @intCast(self.window),
+                    .n_head = @intCast(self.n_head),
+                    .n_head_kv = @intCast(self.n_head_kv),
+                    .head_dim = @intCast(self.head_dim),
+                    .ctx_scan = @intCast(self.ctx_filled),
+                    .n_splits = n_splits,
+                };
+                const sbufs = [_]*c.MtlBuf{ self.buf_q, self.buf_k, self.buf_v, self.buf_kv_k, self.buf_kv_v, self.buf_kv_pos, self.buf_attn_split };
+                const soffs = [_]u64{ 0, 0, 0, 0, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_attn_swa_splitk, &sbufs, &soffs, 7, &asp, @sizeOf(DFlashAttnSplitParams), @intCast(self.n_head), B_u, n_splits, 32, 1, 1);
+
+                const rbufs = [_]*c.MtlBuf{ self.buf_attn_split, self.buf_attn };
+                const roffs = [_]u64{ 0, 0 };
+                c.mtl_enc_run(enc, self.p_attn_swa_reduce, &rbufs, &roffs, 2, &asp, @sizeOf(DFlashAttnSplitParams), @intCast(self.n_head), B_u, 1, 32, 1, 1);
+            } else {
                 const ap = DFlashAttnParams{
                     .B = B_u,
                     .layer_idx = @intCast(dl),
@@ -798,7 +839,7 @@ pub const DFlash2Drafter = struct {
                 };
                 const abufs = [_]*c.MtlBuf{ self.buf_q, self.buf_k, self.buf_v, self.buf_kv_k, self.buf_kv_v, self.buf_kv_pos, self.buf_attn };
                 const aoffs = [_]u64{ 0, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, self.p_attn_swa, &abufs, &aoffs, 7, &ap, @sizeOf(DFlashAttnParams), @intCast(self.n_head), B_u, 1, 64, 1, 1);
+                c.mtl_enc_run(enc, self.p_attn_swa, &abufs, &aoffs, 7, &ap, @sizeOf(DFlashAttnParams), @intCast(self.n_head), B_u, 1, 32, 1, 1);
             }
             // 2e. wo + post-attn dynamic conv (side=1) + residual add to buf_x
             {

@@ -3859,18 +3859,59 @@ pub const MetalEngine = struct {
                 c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
                 if (use_sparse) {
-                    const sfp = QsaSparseFlashParams{
-                        .n_head = @intCast(cfg.n_head),
-                        .n_head_kv = @intCast(cfg.n_head_kv),
-                        .head_dim = @intCast(cfg.head_dim),
-                        .base_pos = @intCast(base_pos),
-                        .M = M_u,
-                        .kpool = @intCast(cfg.idx_kpool),
-                        .max_sel_blks = @intCast(self.idx_max_sel_blks),
-                    };
-                    const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, self.buf_kv_k, self.buf_kv_v, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_out };
-                    const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
-                    c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                    const q_stride: u64 = @intCast(cfg.n_head * cfg.head_dim * 4);
+                    const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (cfg.idx_top_k + 255) / 256));
+                    for (0..M) |m| {
+                        const q_off = @as(u64, @intCast(m)) * q_stride;
+                        const grp: u64 = @intCast(m / 4);
+                        const sel_off = grp * @as(u64, @intCast(self.idx_max_sel_blks)) * 4;
+                        const cnt_off = grp * 4;
+                        const seq_len_m: u32 = @intCast(base_pos + m + 1);
+                        const ssp = QsaSparseSplitParams{
+                            .n_head = @intCast(cfg.n_head),
+                            .n_head_kv = @intCast(cfg.n_head_kv),
+                            .head_dim = @intCast(cfg.head_dim),
+                            .seq_len = seq_len_m,
+                            .n_splits = n_splits,
+                            .kpool = @intCast(cfg.idx_kpool),
+                        };
+                        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_kv_k, self.buf_kv_v, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_split };
+                        const soffs = [_]u64{ q_off, kv_layer_off, kv_layer_off, sel_off, cnt_off, 0 };
+                        c.mtl_enc_run(enc, self.p_qsa_attn_sparse_splitk, &sbufs, &soffs, 6, &ssp, @sizeOf(QsaSparseSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
+
+                        const sp = QsaSplitParams{
+                            .n_head = @intCast(cfg.n_head),
+                            .n_head_kv = @intCast(cfg.n_head_kv),
+                            .head_dim = @intCast(cfg.head_dim),
+                            .seq_len = seq_len_m,
+                            .n_splits = n_splits,
+                        };
+                        const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
+                        const roffs = [_]u64{ 0, q_off, q_off };
+                        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
+                    }
+                } else if (base_pos >= 256) {
+                    // FlashDecoding Split-K for M<=8 verify at ctx>=256: launches 128-256 concurrent warps instead of 2 TGs!
+                    const q_stride: u64 = @intCast(cfg.n_head * cfg.head_dim * 4);
+                    for (0..M) |m| {
+                        const q_off = @as(u64, @intCast(m)) * q_stride;
+                        const seq_len_m = base_pos + m + 1;
+                        const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (seq_len_m + 255) / 256));
+                        const sp = QsaSplitParams{
+                            .n_head = @intCast(cfg.n_head),
+                            .n_head_kv = @intCast(cfg.n_head_kv),
+                            .head_dim = @intCast(cfg.head_dim),
+                            .seq_len = @intCast(seq_len_m),
+                            .n_splits = n_splits,
+                        };
+                        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_split };
+                        const soffs = [_]u64{ q_off, kv_layer_off, kv_layer_off, 0 };
+                        c.mtl_enc_run(enc, self.p_qsa_attn_splitk, &sbufs, &soffs, 4, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
+
+                        const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
+                        const roffs = [_]u64{ 0, q_off, q_off };
+                        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
+                    }
                 } else {
                     const qfp = QsaFlashParams{
                         .n_head = @intCast(cfg.n_head),

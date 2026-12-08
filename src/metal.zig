@@ -325,6 +325,11 @@ const PipeKind = struct {
     const matmul_hc_combine_m8: u8 = 36;
     const moe_gate_up_dedup_m8: u8 = 37;
     const moe_down_dedup_m8: u8 = 38;
+    // Phase 1 zero-spill M <= 4 verify kernels
+    const hc_down_m4: u8 = 39;
+    const hc_up_m4: u8 = 40;
+    // Phase 3 fused on-the-fly dequant BM=64xBN=64 SGM GEMM for prefill
+    const gemm_q_sgm64: u8 = 41;
 };
 
 const MoeDedupM4Params = extern struct { M: u32, k_used: u32 };
@@ -545,6 +550,9 @@ pub const MetalEngine = struct {
     p_transpose_m8: *c.MtlPipe,
     p_q8_matmul_m4: *c.MtlPipe,
     p_q8_matmul_m8: *c.MtlPipe,
+    p_moe_shexp_gu_m4: *c.MtlPipe,
+    p_hc_norm_trans_m4: *c.MtlPipe,
+    p_f16_matmul_m4: *c.MtlPipe,
     p_moe_gather_x_f16: *c.MtlPipe,
     p_moe_reduce_hc_grp: *c.MtlPipe,
     p_silu_mul_b: *c.MtlPipe,
@@ -1191,6 +1199,9 @@ pub const MetalEngine = struct {
             .p_transpose_m8 = try makePipe(ctx, "k_transpose_m8"),
             .p_q8_matmul_m4 = try makePipe(ctx, "k_dflash2_q8_m4"),
             .p_q8_matmul_m8 = try makePipe(ctx, "k_dflash2_q8_m8"),
+            .p_moe_shexp_gu_m4 = try makePipe(ctx, "k_moe_shexp_gate_up_m4"),
+            .p_hc_norm_trans_m4 = try makePipe(ctx, "k_hc_norm_trans_m4"),
+            .p_f16_matmul_m4 = try makePipe(ctx, "k_f16_matmul_m4"),
             .p_moe_gather_x_f16 = try makePipe(ctx, "k_moe_gather_x_f16"),
             .p_moe_reduce_hc_grp = try makePipe(ctx, "k_moe_reduce_hc_grouped"),
             .p_silu_mul_b = try makePipe(ctx, "k_silu_mul_batch"),
@@ -1397,6 +1408,9 @@ pub const MetalEngine = struct {
             PipeKind.matmul_hc_combine_m8 => "k_matmul_hc_combine_m8",
             PipeKind.moe_gate_up_dedup_m8 => "k_moe_gate_up_dedup_m8",
             PipeKind.moe_down_dedup_m8 => "k_moe_down_combine_dedup_m8",
+            PipeKind.hc_down_m4 => "k_hc_down_m4",
+            PipeKind.hc_up_m4 => "k_hc_up_m4",
+            PipeKind.gemm_q_sgm64 => "k_gemm_q_sgm64",
             else => unreachable,
         };
         const pipe = c.mtl_pipe_create_spec(self.ctx, name, fc0, fc1) orelse @panic("Metal specialized pipeline failed");
@@ -1795,6 +1809,9 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_transpose_m8);
         c.mtl_pipe_free(self.p_q8_matmul_m4);
         c.mtl_pipe_free(self.p_q8_matmul_m8);
+        c.mtl_pipe_free(self.p_moe_shexp_gu_m4);
+        c.mtl_pipe_free(self.p_hc_norm_trans_m4);
+        c.mtl_pipe_free(self.p_f16_matmul_m4);
         c.mtl_pipe_free(self.p_moe_gather_x_f16);
         c.mtl_pipe_free(self.p_moe_reduce_hc_grp);
         c.mtl_pipe_free(self.p_silu_mul_b);
@@ -3568,6 +3585,21 @@ pub const MetalEngine = struct {
         };
         const w_f16_need: usize = @as(usize, w.rows) * @as(usize, w.cols) * 2;
         const x_f16_need: usize = @as(usize, M) * @as(usize, w.cols) * 2;
+        // Fused on-the-fly dequant BM=64xBN=64 SGM GEMM for Q8_0 when buf_w_f16 is too small (e.g., 16 GiB Macs):
+        if (M >= 128 and gt == 8 and w_f16_need > self.buf_w_f16_bytes and x_f16_need <= self.buf_x_f16_bytes and (w.cols & 31) == 0) {
+            if (!x_f16_ready) {
+                const cnt4: u32 = (M * w.cols) >> 2;
+                const cp = F32ToF16Params{ .count4 = cnt4 };
+                const cbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_f16 };
+                const coffs = [_]u64{ x_off, 0 };
+                c.mtl_enc_run(enc, self.p_f32_to_f16, &cbufs, &coffs, 2, &cp, @sizeOf(F32ToF16Params), (cnt4 + 255) / 256, 1, 1, 256, 1, 1);
+            }
+            const pipe = self.getSpecPipe(PipeKind.gemm_q_sgm64, gt, epilogue);
+            const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_f16, y_buf, aux_buf, self.buf_tables };
+            const offs = [_]u64{ w.offset, 0, y_off, aux_off, 0 };
+            c.mtl_enc_run(enc, pipe, &bufs, &offs, 5, &p, @sizeOf(SgmGemmParams), (M + 63) / 64, (w.rows + 63) / 64, 1, 128, 1, 1);
+            return;
+        }
         if (M >= 128 and (gt == 1 or w_f16_need <= self.buf_w_f16_bytes) and x_f16_need <= self.buf_x_f16_bytes and (w.cols & 31) == 0) {
             // 1. Dequantize W ONCE into private FP16 buffer (SKIPPED if W is already native FP16, e.g. repacked MoE routers!)
             var w_src_buf = self.buf_w_f16;
@@ -3797,7 +3829,8 @@ pub const MetalEngine = struct {
                 const save_ba_off = recr_idx * MAX_BATCH * 2 * cfg.ssm_n_v_heads * 4;
 
                 self.encodeMatMulBatch(enc, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_save_gdn_qkvz, save_qkvz_off, M_u);
-                self.encodeMatMulBatch(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_save_gdn_ba, save_ba_off, M_u);
+                const gdn_t_ok = (M_u <= 4 and (@intFromEnum(lg.gdn_qkv_gate.ggml_type) == 13 or @intFromEnum(lg.gdn_qkv_gate.ggml_type) == 12 or @intFromEnum(lg.gdn_qkv_gate.ggml_type) == 8));
+                self.encodeMatMulBatchOpt(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_save_gdn_ba, save_ba_off, M_u, gdn_t_ok);
 
                 const gcp = BatchGdnConvParams{
                     .conv_dim = conv_dim,
@@ -3842,8 +3875,9 @@ pub const MetalEngine = struct {
                 const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, false, false);
 
                 self.encodeMatMulBatch(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
-                self.encodeMatMulBatch(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, M_u);
-                self.encodeMatMulBatch(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, M_u);
+                const qsa_t_ok = (M_u <= 8 and @intFromEnum(lg.qsa_wq.ggml_type) == 8);
+                self.encodeMatMulBatchOpt(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, M_u, qsa_t_ok);
+                self.encodeMatMulBatchOpt(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, M_u, qsa_t_ok);
 
                 const qpp = QsaPrepParams{
                     .n_head = @intCast(cfg.n_head),
@@ -3930,7 +3964,8 @@ pub const MetalEngine = struct {
 
             self.encodeHcMixBatch(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, true, M_u);
 
-            // Batched MoE
+            // Batched MoE: for M <= 4 F16 router + dedup MoE + ShExp share ONE buf_x_trans!
+            const router_trans_m4 = (M_u <= 4 and @intFromEnum(lg.moe_gate_inp.ggml_type) == 1);
             self.encodeMatMulBatch(enc, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, M_u);
 
             {
@@ -3945,10 +3980,12 @@ pub const MetalEngine = struct {
                     // Ultra-fast Deduplicated Small-M MoE (M <= 4 uses half4 X_T, M = 5..8 uses interleaved half4[2] X_T + uint2 masks):
                     const is_m8 = (M_u > 4);
                     {
-                        const tp = TransParams{ .cols = n_embd_u, .M = M_u };
-                        const tbufs_tr = [_]*c.MtlBuf{ self.buf_cur, self.buf_x_trans };
-                        const toffs_tr = [_]u64{ 0, 0 };
-                        c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs_tr, &toffs_tr, 2, &tp, @sizeOf(TransParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+                        if (is_m8 or !router_trans_m4) {
+                            const tp = TransParams{ .cols = n_embd_u, .M = M_u };
+                            const tbufs_tr = [_]*c.MtlBuf{ self.buf_cur, self.buf_x_trans };
+                            const toffs_tr = [_]u64{ 0, 0 };
+                            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs_tr, &toffs_tr, 2, &tp, @sizeOf(TransParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+                        }
 
                         const dp = MoeDedupM4Params{ .M = M_u, .k_used = @intCast(cfg.n_expert_used) };
                         const dbufs = [_]*c.MtlBuf{ self.buf_moe_top_idx, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed };
@@ -3966,10 +4003,16 @@ pub const MetalEngine = struct {
                             .exp_bytes_u = lg.moe_up_exps.exp_bytes,
                             .M = M_u,
                         };
-                        const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_x_trans, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
-                        const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0 };
-                        const gu_grid_x: u32 = if (is_m8) (@as(u32, @intCast(cfg.n_ff_exp)) + 1) / 2 else (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4;
-                        c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 7, &gup, @sizeOf(MoeGateUpDedupM4Params), gu_grid_x, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
+                        if (is_m8) {
+                            const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_x_trans, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
+                            const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0 };
+                            c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 7, &gup, @sizeOf(MoeGateUpDedupM4Params), (@as(u32, @intCast(cfg.n_ff_exp)) + 1) / 2, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
+                        } else {
+                            // 2-row/SG (halves cur_T loads) + pre-weighted half4 moe_act_u[u][512]
+                            const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_x_trans, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_moe_top_w, self.buf_tables };
+                            const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
+                            c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 8, &gup, @sizeOf(MoeGateUpDedupM4Params), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
+                        }
                     }
                     {
                         const sbp = BatchShExpParams{
@@ -3979,9 +4022,16 @@ pub const MetalEngine = struct {
                             .row_bytes_u = lg.moe_up_shexp.row_bytes,
                             .M = M_u,
                         };
-                        const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
-                        const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
-                        c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
+                        if (!is_m8 and @intFromEnum(lg.moe_gate_shexp.ggml_type) == 8 and @intFromEnum(lg.moe_up_shexp.ggml_type) == 8) {
+                            // Reuse ALREADY-TRANSPOSED half4 `buf_x_trans` from dedup MoE right above!
+                            const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_x_trans, self.buf_moe_sh_act };
+                            const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0 };
+                            c.mtl_enc_run(enc, self.p_moe_shexp_gu_m4, &sbufs, &soffs, 4, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 3) / 4, 1, 1, 64, 1, 1);
+                        } else {
+                            const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
+                            const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
+                            c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
+                        }
                     }
                     {
                         const pipe_dn = self.getSpecPipe(if (is_m8) PipeKind.moe_down_dedup_m8 else PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
@@ -4020,9 +4070,16 @@ pub const MetalEngine = struct {
                         .row_bytes_u = lg.moe_up_shexp.row_bytes,
                         .M = M_u,
                     };
-                    const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
-                    const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
-                    c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
+                    if (router_trans_m4 and @intFromEnum(lg.moe_gate_shexp.ggml_type) == 8 and @intFromEnum(lg.moe_up_shexp.ggml_type) == 8) {
+                        // Reuse ALREADY-TRANSPOSED half4 `buf_x_trans` from F16 MoE Router!
+                        const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_x_trans, self.buf_moe_sh_act };
+                        const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0 };
+                        c.mtl_enc_run(enc, self.p_moe_shexp_gu_m4, &sbufs, &soffs, 4, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 3) / 4, 1, 1, 64, 1, 1);
+                    } else {
+                        const sbufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
+                        const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
+                        c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
+                    }
 
                     const mdp = MoeDownParams{
                         .n_ff = @intCast(cfg.n_ff_exp),
@@ -4650,6 +4707,10 @@ pub const MetalEngine = struct {
     }
 
     fn encodeMatMulBatch(self: *MetalEngine, enc: *c.MtlEnc, w: GpuTensor, x_buf: *c.MtlBuf, x_off: u64, y_buf: *c.MtlBuf, y_off: u64, M: u32) void {
+        self.encodeMatMulBatchOpt(enc, w, x_buf, x_off, y_buf, y_off, M, false);
+    }
+
+    fn encodeMatMulBatchOpt(self: *MetalEngine, enc: *c.MtlEnc, w: GpuTensor, x_buf: *c.MtlBuf, x_off: u64, y_buf: *c.MtlBuf, y_off: u64, M: u32, x_trans_ready: bool) void {
         const gt = @intFromEnum(w.ggml_type);
         const is_kq = (gt == 12 or gt == 13 or gt == 14);
         const p = BatchMatParams{
@@ -4659,12 +4720,26 @@ pub const MetalEngine = struct {
             .ggml_type = gt,
             .M = M,
         };
+        if (gt == 1 and M <= 4 and w.cols <= 8192 and (w.cols & 3) == 0) {
+            if (!x_trans_ready) {
+                const tp = TransParams{ .cols = w.cols, .M = M };
+                const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
+                const toffs = [_]u64{ x_off, 0 };
+                c.mtl_enc_run(enc, self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            }
+            const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, y_buf };
+            const offs = [_]u64{ w.offset, 0, y_off };
+            c.mtl_enc_run(enc, self.p_f16_matmul_m4, &bufs, &offs, 3, &p, @sizeOf(BatchMatParams), (w.rows + 1) / 2, 1, 1, 64, 1, 1);
+            return;
+        }
         if (gt == 8 and M <= 8 and w.cols <= 8192) {
             const is_m8 = (M > 4);
-            const tp = TransParams{ .cols = w.cols, .M = M };
-            const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
-            const toffs = [_]u64{ x_off, 0 };
-            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            if (!x_trans_ready) {
+                const tp = TransParams{ .cols = w.cols, .M = M };
+                const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
+                const toffs = [_]u64{ x_off, 0 };
+                c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            }
 
             const q8p = extern struct { cols: u32, rows: u32, row_bytes: u32, M: u32 }{
                 .cols = w.cols,
@@ -4679,10 +4754,12 @@ pub const MetalEngine = struct {
         }
         if (is_kq and M <= 8 and w.cols <= 8192) {
             const is_m8 = (M > 4);
-            const tp = TransParams{ .cols = w.cols, .M = M };
-            const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
-            const toffs = [_]u64{ x_off, 0 };
-            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            if (!x_trans_ready) {
+                const tp = TransParams{ .cols = w.cols, .M = M };
+                const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
+                const toffs = [_]u64{ x_off, 0 };
+                c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            }
 
             const pipe = self.getSpecPipe(if (is_m8) PipeKind.matmul_kquant_m8 else PipeKind.matmul_kquant_m4, gt, 0);
             const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, y_buf, self.buf_tables };
@@ -4736,10 +4813,6 @@ pub const MetalEngine = struct {
         const hc_lr: u32 = @intCast(self.cfg.hc_low_rank);
 
         const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
-        const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc };
-        const noffs = [_]u64{ 0, norm_off, 0 };
-        c.mtl_enc_run(enc, self.p_hc_norm_b, &nbufs, &noffs, 3, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
-
         const dp = BatchHcDownParams{
             .hc_dim = hc_dim,
             .hc_lr = hc_lr,
@@ -4749,11 +4822,6 @@ pub const MetalEngine = struct {
             .has_inject = if (has_inject) 1 else 0,
             .M = M,
         };
-        const down_rows = hc_lr + (if (has_inject) hc_mult else 0);
-        const dbufs = [_]*c.MtlBuf{ down_w.buf, self.buf_xn_hc, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
-        const doffs = [_]u64{ down_w.offset, 0, 0, 0, 0 };
-        c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_down_b, dp.ggml_type, M), &dbufs, &doffs, 5, &dp, @sizeOf(BatchHcDownParams), (down_rows + 1) / 2, 1, 1, 64, 1, 1);
-
         const up = BatchHcUpParams{
             .n_embd = n_embd,
             .hc_lr = hc_lr,
@@ -4762,9 +4830,34 @@ pub const MetalEngine = struct {
             .ggml_type = @intFromEnum(up_w.ggml_type),
             .M = M,
         };
-        const ubufs = [_]*c.MtlBuf{ up_w.buf, self.buf_hc_lo, self.buf_xn_hc, self.buf_cur, self.buf_tables };
-        const uoffs = [_]u64{ up_w.offset, 0, 0, 0, 0 };
-        c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_up_b, up.ggml_type, M), &ubufs, &uoffs, 5, &up, @sizeOf(BatchHcUpParams), (n_embd + 3) / 4, 1, 1, 128, 1, 1);
+        const down_rows = hc_lr + (if (has_inject) hc_mult else 0);
+        const fast_hc_m4 = (M <= 4 and (dp.ggml_type == 8 or dp.ggml_type == 12) and (up.ggml_type == 14 or up.ggml_type == 12) and hc_dim <= 8192);
+        if (fast_hc_m4) {
+            // Zero-xn_hc fused M<=4 HC Mix: norm writes ONLY half4 buf_x_trans -> down & up both read half4 buf_x_trans!
+            const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc, self.buf_x_trans };
+            const noffs = [_]u64{ 0, norm_off, 0, 0 };
+            c.mtl_enc_run(enc, self.p_hc_norm_trans_m4, &nbufs, &noffs, 4, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
+
+            const dbufs = [_]*c.MtlBuf{ down_w.buf, self.buf_x_trans, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
+            const doffs = [_]u64{ down_w.offset, 0, 0, 0, 0 };
+            c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_down_m4, dp.ggml_type, 0), &dbufs, &doffs, 5, &dp, @sizeOf(BatchHcDownParams), (down_rows + 1) / 2, 1, 1, 64, 1, 1);
+
+            const ubufs = [_]*c.MtlBuf{ up_w.buf, self.buf_hc_lo, self.buf_x_trans, self.buf_cur, self.buf_tables };
+            const uoffs = [_]u64{ up_w.offset, 0, 0, 0, 0 };
+            c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_up_m4, up.ggml_type, 0), &ubufs, &uoffs, 5, &up, @sizeOf(BatchHcUpParams), (n_embd + 3) / 4, 1, 1, 128, 1, 1);
+        } else {
+            const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc };
+            const noffs = [_]u64{ 0, norm_off, 0 };
+            c.mtl_enc_run(enc, self.p_hc_norm_b, &nbufs, &noffs, 3, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
+
+            const dbufs = [_]*c.MtlBuf{ down_w.buf, self.buf_xn_hc, self.buf_hc_lo, self.buf_hc_inject, self.buf_tables };
+            const doffs = [_]u64{ down_w.offset, 0, 0, 0, 0 };
+            c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_down_b, dp.ggml_type, M), &dbufs, &doffs, 5, &dp, @sizeOf(BatchHcDownParams), (down_rows + 1) / 2, 1, 1, 64, 1, 1);
+
+            const ubufs = [_]*c.MtlBuf{ up_w.buf, self.buf_hc_lo, self.buf_xn_hc, self.buf_cur, self.buf_tables };
+            const uoffs = [_]u64{ up_w.offset, 0, 0, 0, 0 };
+            c.mtl_enc_run(enc, self.getSpecPipe(PipeKind.hc_up_b, up.ggml_type, M), &ubufs, &uoffs, 5, &up, @sizeOf(BatchHcUpParams), (n_embd + 3) / 4, 1, 1, 128, 1, 1);
+        }
     }
 
     fn encodeMatVec(self: *MetalEngine, enc: *c.MtlEnc, w: GpuTensor, x_buf: *c.MtlBuf, x_off: u64, y_buf: *c.MtlBuf, y_off: u64) void {

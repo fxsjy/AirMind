@@ -73,6 +73,51 @@ inline float dot_grid8_signed_f4(uint64_t g64, uchar signs, float4 x0, float4 x1
     return dot(g0, x0) + dot(g1, x1);
 }
 
+inline float sub32_iq2_f4(uint ggml_type, device const uchar *b, uint ib, thread const float4 x[8], constant QuantTables &tbl) {
+    if (ggml_type == 16) {
+        device const uchar *aux0 = b + 2 + ib * 8;
+        uchar4 idxs = uchar4(*(device const packed_uchar4 *)aux0);
+        uint aux1 = rd_u32(aux0 + 4);
+        float db = rd_f16(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
+        return db * (dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.x], tbl.ksigns_iq2xs[(aux1 >>  0) & 127], x[0], x[1])
+                   + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.y], tbl.ksigns_iq2xs[(aux1 >>  7) & 127], x[2], x[3])
+                   + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.z], tbl.ksigns_iq2xs[(aux1 >> 14) & 127], x[4], x[5])
+                   + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.w], tbl.ksigns_iq2xs[(aux1 >> 21) & 127], x[6], x[7]));
+    } else if (ggml_type == 17) {
+        float d = rd_f16(b) * 0.25f;
+        uchar sc = b[66 + ib];
+        ushort4 qv = ushort4(*(device const packed_ushort4 *)(b + 2 + ib * 8));
+        float sa = dot_grid8_signed_f4(tbl.iq2xs_grid[qv.x & 511], tbl.ksigns_iq2xs[qv.x >> 9], x[0], x[1])
+                 + dot_grid8_signed_f4(tbl.iq2xs_grid[qv.y & 511], tbl.ksigns_iq2xs[qv.y >> 9], x[2], x[3]);
+        float sb = dot_grid8_signed_f4(tbl.iq2xs_grid[qv.z & 511], tbl.ksigns_iq2xs[qv.z >> 9], x[4], x[5])
+                 + dot_grid8_signed_f4(tbl.iq2xs_grid[qv.w & 511], tbl.ksigns_iq2xs[qv.w >> 9], x[6], x[7]);
+        return d * ((0.5f + float(sc & 0xF)) * sa + (0.5f + float(sc >> 4)) * sb);
+    } else if (ggml_type == 22) {
+        float d = rd_f16(b) * 0.25f;
+        device const uchar *qs = b + 2 + ib * 4;
+        device const uchar *sg = b + 34 + ib * 4;
+        uint qh_b = b[66 + ib];
+        uchar sc = b[74 + ib];
+        float sa = dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[0]) | ((qh_b << 8) & 0x300)], sg[0], x[0], x[1])
+                 + dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[1]) | ((qh_b << 6) & 0x300)], sg[1], x[2], x[3]);
+        float sb = dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[2]) | ((qh_b << 4) & 0x300)], sg[2], x[4], x[5])
+                 + dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[3]) | ((qh_b << 2) & 0x300)], sg[3], x[6], x[7]);
+        return d * ((0.5f + float(sc & 0xF)) * sa + (0.5f + float(sc >> 4)) * sb);
+    } else { // 18 == IQ3_XXS
+        device const uchar *qs = b + 2 + ib * 8;
+        uint aux32 = rd_u32(b + 66 + ib * 4);
+        float db = rd_f16(b) * (0.5f + float(aux32 >> 28)) * 0.5f;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint l = 0; l < 4; ++l) {
+            uchar signs = tbl.ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+            uint64_t g64 = uint64_t(tbl.iq3xxs_grid[qs[2 * l]]) | (uint64_t(tbl.iq3xxs_grid[qs[2 * l + 1]]) << 32);
+            acc += dot_grid8_signed_f4(g64, signs, x[2 * l], x[2 * l + 1]);
+        }
+        return db * acc;
+    }
+}
+
 inline float sub32_q8_0(device const uchar *row, uint idx, thread const float4 xv[8]) {
     device const uchar *blk = row + idx * 34;
     float d = rd_f16(blk);
@@ -321,6 +366,21 @@ inline void load_x32(device const float *x, uint idx, thread float4 xv[8], threa
 // Loads x_lo/x_hi ONCE per super-block and reuses across 2 (or 4) rows in parallel!
 // ============================================================================
 
+// Branchless 12-byte Q4_K/Q5_K scales/mins unpack (replaces 16 branchy byte reads per superblock!)
+inline void unpack_k4_scales(device const uchar *sc_ptr, thread uchar sc[8], thread uchar mn[8]) {
+    uint u0 = rd_u32(sc_ptr + 0);
+    uint u1 = rd_u32(sc_ptr + 4);
+    uint u2 = rd_u32(sc_ptr + 8);
+    uint sc_lo = u0 & 0x3F3F3F3Fu;
+    uint mn_lo = u1 & 0x3F3F3F3Fu;
+    uint sc_hi = (u2 & 0x0F0F0F0Fu) | ((u0 >> 2) & 0x30303030u);
+    uint mn_hi = ((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 >> 2) & 0x30303030u);
+    sc[0] = sc_lo & 0xFF; sc[1] = (sc_lo >> 8) & 0xFF; sc[2] = (sc_lo >> 16) & 0xFF; sc[3] = (sc_lo >> 24) & 0xFF;
+    sc[4] = sc_hi & 0xFF; sc[5] = (sc_hi >> 8) & 0xFF; sc[6] = (sc_hi >> 16) & 0xFF; sc[7] = (sc_hi >> 24) & 0xFF;
+    mn[0] = mn_lo & 0xFF; mn[1] = (mn_lo >> 8) & 0xFF; mn[2] = (mn_lo >> 16) & 0xFF; mn[3] = (mn_lo >> 24) & 0xFF;
+    mn[4] = mn_hi & 0xFF; mn[5] = (mn_hi >> 8) & 0xFF; mn[6] = (mn_hi >> 16) & 0xFF; mn[7] = (mn_hi >> 24) & 0xFF;
+}
+
 inline float2 dot_q4_k_2row(device const uchar *row0, device const uchar *row1, device const float *x, uint cols, uint lane) {
     uint nb = cols >> 8;
     uint sb0 = lane >> 3;
@@ -332,28 +392,27 @@ inline float2 dot_q4_k_2row(device const uchar *row0, device const uchar *row1, 
         device const uchar *b1 = row1 + sb * 144;
         float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
         float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+        uchar sc0[8], mn0[8], sc1[8], mn1[8];
+        unpack_k4_scales(b0 + 4, sc0, mn0);
+        unpack_k4_scales(b1 + 4, sc1, mn1);
         device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 16);
         device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 16);
         device const float4 *x4 = (device const float4 *)(x + (sb << 8));
 
+        #pragma unroll
         for (uint pair = 0; pair < 4; ++pair) {
             float4 x_lo = x4[pair * 16 + l8];
             float4 x_hi = x4[pair * 16 + 8 + l8];
             float sum_lo = x_lo.x + x_lo.y + x_lo.z + x_lo.w;
             float sum_hi = x_hi.x + x_hi.y + x_hi.z + x_hi.w;
 
-            uchar sc0, m0, sc1, m1;
-            get_scale_min_k4(pair * 2 + 0, b0 + 4, sc0, m0);
-            get_scale_min_k4(pair * 2 + 1, b0 + 4, sc1, m1);
             uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
-            s0 += (d0 * float(sc0)) * dot(float4(qb0 & uchar4(0x0F)), x_lo) - (dm0 * float(m0)) * sum_lo
-                + (d0 * float(sc1)) * dot(float4(qb0 >> uchar4(4)),   x_hi) - (dm0 * float(m1)) * sum_hi;
+            s0 += (d0 * float(sc0[pair * 2]))     * dot(float4(qb0 & uchar4(0x0F)), x_lo) - (dm0 * float(mn0[pair * 2]))     * sum_lo
+                + (d0 * float(sc0[pair * 2 + 1])) * dot(float4(qb0 >> uchar4(4)),   x_hi) - (dm0 * float(mn0[pair * 2 + 1])) * sum_hi;
 
-            get_scale_min_k4(pair * 2 + 0, b1 + 4, sc0, m0);
-            get_scale_min_k4(pair * 2 + 1, b1 + 4, sc1, m1);
             uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
-            s1 += (d1 * float(sc0)) * dot(float4(qb1 & uchar4(0x0F)), x_lo) - (dm1 * float(m0)) * sum_lo
-                + (d1 * float(sc1)) * dot(float4(qb1 >> uchar4(4)),   x_hi) - (dm1 * float(m1)) * sum_hi;
+            s1 += (d1 * float(sc1[pair * 2]))     * dot(float4(qb1 & uchar4(0x0F)), x_lo) - (dm1 * float(mn1[pair * 2]))     * sum_lo
+                + (d1 * float(sc1[pair * 2 + 1])) * dot(float4(qb1 >> uchar4(4)),   x_hi) - (dm1 * float(mn1[pair * 2 + 1])) * sum_hi;
         }
     }
     return float2(simd_sum(s0), simd_sum(s1));
@@ -370,12 +429,16 @@ inline float2 dot_q5_k_2row(device const uchar *row0, device const uchar *row1, 
         device const uchar *b1 = row1 + sb * 176;
         float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
         float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+        uchar sc0[8], mn0[8], sc1[8], mn1[8];
+        unpack_k4_scales(b0 + 4, sc0, mn0);
+        unpack_k4_scales(b1 + 4, sc1, mn1);
         uchar4 qh0 = uchar4(((device const packed_uchar4 *)(b0 + 16))[l8]);
         uchar4 qh1 = uchar4(((device const packed_uchar4 *)(b1 + 16))[l8]);
         device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 48);
         device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 48);
         device const float4 *x4 = (device const float4 *)(x + (sb << 8));
 
+        #pragma unroll
         for (uint pair = 0; pair < 4; ++pair) {
             float4 x_lo = x4[pair * 16 + l8];
             float4 x_hi = x4[pair * 16 + 8 + l8];
@@ -384,22 +447,17 @@ inline float2 dot_q5_k_2row(device const uchar *row0, device const uchar *row1, 
             uchar sh0 = uchar(pair * 2);
             uchar sh1 = uchar(pair * 2 + 1);
 
-            uchar sc0, m0, sc1, m1;
-            get_scale_min_k4(pair * 2 + 0, b0 + 4, sc0, m0);
-            get_scale_min_k4(pair * 2 + 1, b0 + 4, sc1, m1);
             uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
             uchar4 hi0_0 = ((qh0 >> uchar4(sh0)) & uchar4(1)) << uchar4(4);
             uchar4 hi0_1 = ((qh0 >> uchar4(sh1)) & uchar4(1)) << uchar4(4);
-            s0 += (d0 * float(sc0)) * dot(float4((qb0 & uchar4(0x0F)) | hi0_0), x_lo) - (dm0 * float(m0)) * sum_lo
-                + (d0 * float(sc1)) * dot(float4((qb0 >> uchar4(4))   | hi0_1), x_hi) - (dm0 * float(m1)) * sum_hi;
+            s0 += (d0 * float(sc0[pair * 2]))     * dot(float4((qb0 & uchar4(0x0F)) | hi0_0), x_lo) - (dm0 * float(mn0[pair * 2]))     * sum_lo
+                + (d0 * float(sc0[pair * 2 + 1])) * dot(float4((qb0 >> uchar4(4))   | hi0_1), x_hi) - (dm0 * float(mn0[pair * 2 + 1])) * sum_hi;
 
-            get_scale_min_k4(pair * 2 + 0, b1 + 4, sc0, m0);
-            get_scale_min_k4(pair * 2 + 1, b1 + 4, sc1, m1);
             uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
             uchar4 hi1_0 = ((qh1 >> uchar4(sh0)) & uchar4(1)) << uchar4(4);
             uchar4 hi1_1 = ((qh1 >> uchar4(sh1)) & uchar4(1)) << uchar4(4);
-            s1 += (d1 * float(sc0)) * dot(float4((qb1 & uchar4(0x0F)) | hi1_0), x_lo) - (dm1 * float(m0)) * sum_lo
-                + (d1 * float(sc1)) * dot(float4((qb1 >> uchar4(4))   | hi1_1), x_hi) - (dm1 * float(m1)) * sum_hi;
+            s1 += (d1 * float(sc1[pair * 2]))     * dot(float4((qb1 & uchar4(0x0F)) | hi1_0), x_lo) - (dm1 * float(mn1[pair * 2]))     * sum_lo
+                + (d1 * float(sc1[pair * 2 + 1])) * dot(float4((qb1 >> uchar4(4))   | hi1_1), x_hi) - (dm1 * float(mn1[pair * 2 + 1])) * sum_hi;
         }
     }
     return float2(simd_sum(s0), simd_sum(s1));
@@ -2165,32 +2223,19 @@ kernel void k_moe_gate_up_silu(
             }
             g0 += vals[0]; g1 += vals[1]; u0 += vals[2]; u1 += vals[3];
         }
-    } else if (FC_TYPE0 == 16 && FC_TYPE1 == 16) {
-        // Coalesced 8-lane/superblock IQ2_XXS fast path: loads cur ONCE for all 4 rows (rg0/rg1/ru0/ru1) + single 64-bit load!
-        uint nb = p.n_embd >> 8; // 8 super-blocks for n_embd=2048
-        uint sb0 = lane >> 3;    // 0..3
-        uint ib  = lane & 7;     // 0..7 (32-elem sub-block inside super-block)
+    } else if ((FC_TYPE0 == 16 || FC_TYPE0 == 17 || FC_TYPE0 == 22) && FC_TYPE0 == FC_TYPE1) {
+        // Coalesced 8-lane/superblock IQ2_XXS / IQ2_XS / IQ2_S fast path (100% of all 40 UD-IQ2_XXS layers!):
+        uint blk_sz = (FC_TYPE0 == 16) ? 66u : ((FC_TYPE0 == 17) ? 74u : 82u);
+        uint nb = p.n_embd >> 8;
+        uint sb0 = lane >> 3;
+        uint ib  = lane & 7;
         for (uint sb = sb0; sb < nb; sb += 4) {
             device const float4 *x4 = (device const float4 *)(cur + (sb << 8) + (ib << 5));
-            float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
-            float4 x4v = x4[4], x5 = x4[5], x6 = x4[6], x7 = x4[7];
-
-            device const uchar *rows[4] = { rg0 + sb * 66, rg1 + sb * 66, ru0 + sb * 66, ru1 + sb * 66 };
-            float vals[4];
-            #pragma unroll
-            for (uint ri = 0; ri < 4; ++ri) {
-                device const uchar *b = rows[ri];
-                device const uchar *aux0 = b + 2 + ib * 8;
-                uchar4 idxs = uchar4(*(device const packed_uchar4 *)aux0);
-                uint aux1 = rd_u32(aux0 + 4);
-                float db = rd_f16(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
-                float acc = dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.x], tbl.ksigns_iq2xs[(aux1 >>  0) & 127], x0, x1)
-                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.y], tbl.ksigns_iq2xs[(aux1 >>  7) & 127], x2, x3)
-                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.z], tbl.ksigns_iq2xs[(aux1 >> 14) & 127], x4v, x5)
-                          + dot_grid8_signed_f4(tbl.iq2xxs_grid[idxs.w], tbl.ksigns_iq2xs[(aux1 >> 21) & 127], x6, x7);
-                vals[ri] = db * acc;
-            }
-            g0 += vals[0]; g1 += vals[1]; u0 += vals[2]; u1 += vals[3];
+            float4 xv[8] = { x4[0], x4[1], x4[2], x4[3], x4[4], x4[5], x4[6], x4[7] };
+            g0 += sub32_iq2_f4(FC_TYPE0, rg0 + sb * blk_sz, ib, xv, tbl);
+            g1 += sub32_iq2_f4(FC_TYPE0, rg1 + sb * blk_sz, ib, xv, tbl);
+            u0 += sub32_iq2_f4(FC_TYPE1, ru0 + sb * blk_sz, ib, xv, tbl);
+            u1 += sub32_iq2_f4(FC_TYPE1, ru1 + sb * blk_sz, ib, xv, tbl);
         }
     } else {
         for (uint idx = lane; idx < n_sub; idx += 32) {
@@ -2333,36 +2378,20 @@ kernel void k_moe_down_combine(
                       + (d1 * float(sc1)) * dot(float4(qb1 >> uchar4(4)),   xh) - (dm1 * float(m1)) * sh;
             }
         }
-    } else if (FC_TYPE0 == 17 && p.n_ff == 512) {
-        // Coalesced 8-lane/superblock IQ2_XS fast path (sub_idx 0..7 -> sb=0, 8..15 -> sb=1): loads ak ONCE for rd0+rd1!
+    } else if ((FC_TYPE0 == 17 || FC_TYPE0 == 22 || FC_TYPE0 == 18) && p.n_ff == 512) {
+        // Coalesced 8-lane/superblock IQ2_XS / IQ2_S / IQ3_XXS fast path (100% of all 40 UD-IQ2_XXS layers!):
+        uint blk_sz = (FC_TYPE0 == 17) ? 74u : ((FC_TYPE0 == 22) ? 82u : 98u);
         uint sb = sub_idx >> 3; // 0 or 1
         uint ib = sub_idx & 7;  // 0..7
         for (uint k = 0; k < 8; ++k) {
             device const float4 *x4 = (device const float4 *)(moe_act + k * 512 + (sub_idx << 5));
-            float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
-            float4 x4v = x4[4], x5 = x4[5], x6 = x4[6], x7 = x4[7];
+            float4 xv[8] = { x4[0], x4[1], x4[2], x4[3], x4[4], x4[5], x4[6], x4[7] };
             uint e = top_idx[k];
-            float w = top_w[k] * 0.25f;
-            device const uchar *b0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d + sb * 74;
+            float w = top_w[k];
+            device const uchar *b0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d + sb * blk_sz;
             device const uchar *b1 = b0 + p.row_bytes_d;
-
-            float d0 = rd_f16(b0) * w;
-            uchar sc0 = b0[66 + ib];
-            ushort4 qv0 = ushort4(*(device const packed_ushort4 *)(b0 + 2 + ib * 8));
-            float s0a = dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.x & 511], tbl.ksigns_iq2xs[qv0.x >> 9], x0, x1)
-                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.y & 511], tbl.ksigns_iq2xs[qv0.y >> 9], x2, x3);
-            float s0b = dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.z & 511], tbl.ksigns_iq2xs[qv0.z >> 9], x4v, x5)
-                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv0.w & 511], tbl.ksigns_iq2xs[qv0.w >> 9], x6, x7);
-            acc0 += d0 * ((0.5f + float(sc0 & 0xF)) * s0a + (0.5f + float(sc0 >> 4)) * s0b);
-
-            float d1 = rd_f16(b1) * w;
-            uchar sc1 = b1[66 + ib];
-            ushort4 qv1 = ushort4(*(device const packed_ushort4 *)(b1 + 2 + ib * 8));
-            float s1a = dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.x & 511], tbl.ksigns_iq2xs[qv1.x >> 9], x0, x1)
-                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.y & 511], tbl.ksigns_iq2xs[qv1.y >> 9], x2, x3);
-            float s1b = dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.z & 511], tbl.ksigns_iq2xs[qv1.z >> 9], x4v, x5)
-                      + dot_grid8_signed_f4(tbl.iq2xs_grid[qv1.w & 511], tbl.ksigns_iq2xs[qv1.w >> 9], x6, x7);
-            acc1 += d1 * ((0.5f + float(sc1 & 0xF)) * s1a + (0.5f + float(sc1 >> 4)) * s1b);
+            acc0 += w * sub32_iq2_f4(FC_TYPE0, b0, ib, xv, tbl);
+            acc1 += w * sub32_iq2_f4(FC_TYPE0, b1, ib, xv, tbl);
         }
     } else {
         for (uint k = 0; k < 8; ++k) {
@@ -3493,12 +3522,10 @@ kernel void k_gdn_recurrence_batch(
             threadgroup const float4 *q4 = (threadgroup const float4 *)(q_sh[b] + r0);
 
             float pk = 0.0f;
-            float4 kv_r[8];
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
-                kv_r[i] = k4[i];
                 sc[i] *= decay;
-                pk += dot(sc[i], kv_r[i]);
+                pk += dot(sc[i], k4[i]);
             }
             pk += simd_shuffle_xor(pk, 1);
             pk += simd_shuffle_xor(pk, 2);
@@ -3508,7 +3535,7 @@ kernel void k_gdn_recurrence_batch(
             float pq = 0.0f;
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
-                sc[i] = fma(kv_r[i], float4(delta_j), sc[i]);
+                sc[i] = fma(k4[i], float4(delta_j), sc[i]);
                 if (p.write_out) {
                     pq += dot(sc[i], q4[i]);
                 }
@@ -4624,15 +4651,45 @@ struct MoeGateUpDedupM4Params {
 // Uses pre-transposed `cur_T[n_embd]` half4(m0,m1,m2,m3) (only 16 KiB -> 100% L1 resident!):
 // loads 4 packed bytes at a time (packed_uchar4) and reuses each half4 across 4 rows (rg0, rg1, ru0, ru1)!
 // Grid: (n_ff / 4, M * 8, 1), TG: (64, 1, 1)
+// ZERO-SPILL half4 X_T F16 MatMul for M <= 4 (1-row/SG = 128 TGs -> full 20-core occupancy on 40x MoE Router!)
+// Grid: ((rows + 1) / 2, 1, 1), TG: (64, 1, 1) -> 2 SGs * 1 row/SG = 2 rows/TG
+kernel void k_f16_matmul_m4(
+    device const half *W        [[buffer(0)]],
+    device const half4 *X_T     [[buffer(1)]], // [cols] half4(m0, m1, m2, m3)
+    device float *Y             [[buffer(2)]], // [M][rows]
+    constant BatchMatParams &p  [[buffer(3)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sgitg                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    uint r0 = tgid * 2 + sgitg;
+    if (r0 >= p.rows) return;
+    device const half4 *w0 = (device const half4 *)(W + uint64_t(r0) * p.cols);
+    uint n4 = p.cols >> 2;
+    float4 a0 = float4(0.0f);
+    for (uint i = lane; i < n4; i += 32) {
+        uint c = i << 2;
+        half4 x0 = X_T[c + 0], x1 = X_T[c + 1], x2 = X_T[c + 2], x3 = X_T[c + 3];
+        half4 v0 = w0[i];
+        a0 += float4(fma(x0, v0.x, fma(x1, v0.y, fma(x2, v0.z, x3 * v0.w))));
+    }
+    a0 = simd_sum(a0);
+    if (lane == 0) {
+        float y0[4] = { a0.x, a0.y, a0.z, a0.w };
+        for (uint m = 0; m < p.M; ++m) Y[m * p.rows + r0] = y0[m];
+    }
+}
+
 kernel void k_moe_gate_up_dedup_m4(
     device const uchar *W_gate        [[buffer(0)]],
     device const uchar *W_up          [[buffer(1)]],
     device const half4 *cur_T         [[buffer(2)]], // [n_embd] half4(m0, m1, m2, m3)
     device const uint *uniq_exp       [[buffer(3)]], // [32]
     device const uint *uniq_slots     [[buffer(4)]], // [32]
-    device float *moe_act             [[buffer(5)]], // [M][8 * n_ff]
-    constant QuantTables &tbl         [[buffer(6)]],
-    constant MoeGateUpDedupM4Params &p [[buffer(7)]],
+    device half4 *moe_act_u           [[buffer(5)]], // [32][n_ff] pre-weighted half4(w0*act0, w1*act1, w2*act2, w3*act3)
+    device const float *top_w         [[buffer(6)]], // [M][8]
+    constant QuantTables &tbl         [[buffer(7)]],
+    constant MoeGateUpDedupM4Params &p [[buffer(8)]],
     uint2 tgid                        [[threadgroup_position_in_grid]],
     uint sgitg                        [[simdgroup_index_in_threadgroup]],
     uint lane                         [[thread_index_in_simdgroup]]
@@ -4640,6 +4697,7 @@ kernel void k_moe_gate_up_dedup_m4(
     uint u = tgid.y;
     uint e = uniq_exp[u];
     if (e == 0xFFFFFFFFu) return;
+    // 2-row/SG (halves cur_T loads) + pre-weighted half4 moe_act_u output for zero-branch MoE Down!
     uint r0 = (tgid.x * 2 + sgitg) * 2;
     if (r0 >= p.n_ff) return;
 
@@ -4711,10 +4769,12 @@ kernel void k_moe_gate_up_dedup_m4(
     g0_acc = simd_sum(g0_acc); g1_acc = simd_sum(g1_acc);
     u0_acc = simd_sum(u0_acc); u1_acc = simd_sum(u1_acc);
     if (lane == 0) {
-        if (s0 != 0xFFu) { uint ob = (0 * 8 + s0) * p.n_ff + r0; moe_act[ob] = silu_f(g0_acc.x) * u0_acc.x; moe_act[ob + 1] = silu_f(g1_acc.x) * u1_acc.x; }
-        if (s1 != 0xFFu) { uint ob = (1 * 8 + s1) * p.n_ff + r0; moe_act[ob] = silu_f(g0_acc.y) * u0_acc.y; moe_act[ob + 1] = silu_f(g1_acc.y) * u1_acc.y; }
-        if (s2 != 0xFFu) { uint ob = (2 * 8 + s2) * p.n_ff + r0; moe_act[ob] = silu_f(g0_acc.z) * u0_acc.z; moe_act[ob + 1] = silu_f(g1_acc.z) * u1_acc.z; }
-        if (s3 != 0xFFu) { uint ob = (3 * 8 + s3) * p.n_ff + r0; moe_act[ob] = silu_f(g0_acc.w) * u0_acc.w; moe_act[ob + 1] = silu_f(g1_acc.w) * u1_acc.w; }
+        float w0 = (s0 != 0xFFu) ? top_w[0 * 8 + s0] : 0.0f;
+        float w1 = (s1 != 0xFFu) ? top_w[1 * 8 + s1] : 0.0f;
+        float w2 = (s2 != 0xFFu) ? top_w[2 * 8 + s2] : 0.0f;
+        float w3 = (s3 != 0xFFu) ? top_w[3 * 8 + s3] : 0.0f;
+        moe_act_u[u * p.n_ff + r0 + 0] = half4(w0 * silu_f(g0_acc.x) * u0_acc.x, w1 * silu_f(g0_acc.y) * u0_acc.y, w2 * silu_f(g0_acc.z) * u0_acc.z, w3 * silu_f(g0_acc.w) * u0_acc.w);
+        moe_act_u[u * p.n_ff + r0 + 1] = half4(w0 * silu_f(g1_acc.x) * u1_acc.x, w1 * silu_f(g1_acc.y) * u1_acc.y, w2 * silu_f(g1_acc.z) * u1_acc.z, w3 * silu_f(g1_acc.w) * u1_acc.w);
     }
 }
 
@@ -4760,83 +4820,62 @@ kernel void k_moe_down_combine_dedup_m4(
     float4 acc1 = float4(0.0f);
 
     if (FC_TYPE0 == 12 && p.n_ff == 512) {
+        // ZERO-BRANCH, ZERO-GATHER vectorized half4 Q4_K dot product over pre-weighted moe_act_u[u][512]!
+        device const half4 *act_all = (device const half4 *)moe_act;
         uint sb = sub_idx >> 3; // 0 or 1
         uint l8 = sub_idx & 7;
         for (uint u = 0; u < n_u; ++u) {
             uint e = uniq_exp[u];
-            uint packed_s = uniq_slots[u];
-            uint s0 = packed_s & 0xFFu;
-            uint s1 = (packed_s >> 8) & 0xFFu;
-            uint s2 = (packed_s >> 16) & 0xFFu;
-            uint s3 = (packed_s >> 24) & 0xFFu;
-            float w0 = (s0 != 0xFFu) ? top_w[0 * 8 + s0] : 0.0f;
-            float w1 = (s1 != 0xFFu) ? top_w[1 * 8 + s1] : 0.0f;
-            float w2 = (s2 != 0xFFu) ? top_w[2 * 8 + s2] : 0.0f;
-            float w3 = (s3 != 0xFFu) ? top_w[3 * 8 + s3] : 0.0f;
-
+            device const half4 *au = act_all + u * 512 + (sb << 8);
             device const uchar *rd0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d + sb * 144;
             device const uchar *rd1 = rd0 + p.row_bytes_d;
             float d_0 = rd_f16(rd0), dm_0 = rd_f16(rd0 + 2);
             float d_1 = rd_f16(rd1), dm_1 = rd_f16(rd1 + 2);
+            uchar sc0[8], mn0[8], sc1[8], mn1[8];
+            unpack_k4_scales(rd0 + 4, sc0, mn0);
+            unpack_k4_scales(rd1 + 4, sc1, mn1);
             device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(rd0 + 16);
             device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(rd1 + 16);
 
+            #pragma unroll
             for (uint pair = 0; pair < 4; ++pair) {
-                uchar sc0_0, m0_0, sc1_0, m1_0, sc0_1, m0_1, sc1_1, m1_1;
-                get_scale_min_k4(pair * 2 + 0, rd0 + 4, sc0_0, m0_0);
-                get_scale_min_k4(pair * 2 + 1, rd0 + 4, sc1_0, m1_0);
-                get_scale_min_k4(pair * 2 + 0, rd1 + 4, sc0_1, m0_1);
-                get_scale_min_k4(pair * 2 + 1, rd1 + 4, sc1_1, m1_1);
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
-                float4 q0_lo = float4(qb0 & uchar4(0x0F)), q0_hi = float4(qb0 >> uchar4(4));
-                float4 q1_lo = float4(qb1 & uchar4(0x0F)), q1_hi = float4(qb1 >> uchar4(4));
-                float c0l = d_0 * float(sc0_0), c0ml = dm_0 * float(m0_0);
-                float c0h = d_0 * float(sc1_0), c0mh = dm_0 * float(m1_0);
-                float c1l = d_1 * float(sc0_1), c1ml = dm_1 * float(m0_1);
-                float c1h = d_1 * float(sc1_1), c1mh = dm_1 * float(m1_1);
-                uint x_off = (sb << 8) + pair * 64 + l8 * 4;
-                if (s0 != 0xFFu) {
-                    device const float *ak = moe_act + (0 * 8 + s0) * p.n_ff + x_off;
-                    float4 xl = *(device const float4 *)(ak), xh = *(device const float4 *)(ak + 32);
-                    float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
-                    acc0.x += w0 * (c0l * dot(q0_lo, xl) - c0ml * sl + c0h * dot(q0_hi, xh) - c0mh * sh);
-                    acc1.x += w0 * (c1l * dot(q1_lo, xl) - c1ml * sl + c1h * dot(q1_hi, xh) - c1mh * sh);
-                }
-                if (s1 != 0xFFu) {
-                    device const float *ak = moe_act + (1 * 8 + s1) * p.n_ff + x_off;
-                    float4 xl = *(device const float4 *)(ak), xh = *(device const float4 *)(ak + 32);
-                    float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
-                    acc0.y += w1 * (c0l * dot(q0_lo, xl) - c0ml * sl + c0h * dot(q0_hi, xh) - c0mh * sh);
-                    acc1.y += w1 * (c1l * dot(q1_lo, xl) - c1ml * sl + c1h * dot(q1_hi, xh) - c1mh * sh);
-                }
-                if (s2 != 0xFFu) {
-                    device const float *ak = moe_act + (2 * 8 + s2) * p.n_ff + x_off;
-                    float4 xl = *(device const float4 *)(ak), xh = *(device const float4 *)(ak + 32);
-                    float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
-                    acc0.z += w2 * (c0l * dot(q0_lo, xl) - c0ml * sl + c0h * dot(q0_hi, xh) - c0mh * sh);
-                    acc1.z += w2 * (c1l * dot(q1_lo, xl) - c1ml * sl + c1h * dot(q1_hi, xh) - c1mh * sh);
-                }
-                if (s3 != 0xFFu) {
-                    device const float *ak = moe_act + (3 * 8 + s3) * p.n_ff + x_off;
-                    float4 xl = *(device const float4 *)(ak), xh = *(device const float4 *)(ak + 32);
-                    float sl = xl.x + xl.y + xl.z + xl.w, sh = xh.x + xh.y + xh.z + xh.w;
-                    acc0.w += w3 * (c0l * dot(q0_lo, xl) - c0ml * sl + c0h * dot(q0_hi, xh) - c0mh * sh);
-                    acc1.w += w3 * (c1l * dot(q1_lo, xl) - c1ml * sl + c1h * dot(q1_hi, xh) - c1mh * sh);
-                }
+                half4 q0_lo = half4(qb0 & uchar4(0x0F)), q0_hi = half4(qb0 >> uchar4(4));
+                half4 q1_lo = half4(qb1 & uchar4(0x0F)), q1_hi = half4(qb1 >> uchar4(4));
+
+                uint kl = pair * 64 + l8 * 4;
+                half4 x0 = au[kl + 0], x1 = au[kl + 1], x2 = au[kl + 2], x3 = au[kl + 3];
+                float4 sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, q0_lo.x, fma(x1, q0_lo.y, fma(x2, q0_lo.z, x3 * q0_lo.w)))), d_0 * float(sc0[pair * 2]), fma(sx, -dm_0 * float(mn0[pair * 2]), acc0));
+                acc1 = fma(float4(fma(x0, q1_lo.x, fma(x1, q1_lo.y, fma(x2, q1_lo.z, x3 * q1_lo.w)))), d_1 * float(sc1[pair * 2]), fma(sx, -dm_1 * float(mn1[pair * 2]), acc1));
+
+                uint kh = kl + 32;
+                x0 = au[kh + 0]; x1 = au[kh + 1]; x2 = au[kh + 2]; x3 = au[kh + 3];
+                sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, q0_hi.x, fma(x1, q0_hi.y, fma(x2, q0_hi.z, x3 * q0_hi.w)))), d_0 * float(sc0[pair * 2 + 1]), fma(sx, -dm_0 * float(mn0[pair * 2 + 1]), acc0));
+                acc1 = fma(float4(fma(x0, q1_hi.x, fma(x1, q1_hi.y, fma(x2, q1_hi.z, x3 * q1_hi.w)))), d_1 * float(sc1[pair * 2 + 1]), fma(sx, -dm_1 * float(mn1[pair * 2 + 1]), acc1));
             }
         }
     } else {
+        // Fallback for non-Q4_K down_exps: unpack pre-weighted half4[u][512] into per-token float4[8] for sub32_const
+        device const half4 *act_all = (device const half4 *)moe_act;
         for (uint u = 0; u < n_u; ++u) {
             uint e = uniq_exp[u];
-            uint packed_s = uniq_slots[u];
             device const uchar *rd0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d;
             device const uchar *rd1 = rd0 + p.row_bytes_d;
-            uint s0 = packed_s & 0xFFu, s1 = (packed_s >> 8) & 0xFFu, s2 = (packed_s >> 16) & 0xFFu, s3 = (packed_s >> 24) & 0xFFu;
-            if (s0 != 0xFFu) { float w = top_w[0*8+s0]; device const float *ak = moe_act + (0*8+s0)*p.n_ff; acc0.x += w*sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl); acc1.x += w*sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl); }
-            if (s1 != 0xFFu) { float w = top_w[1*8+s1]; device const float *ak = moe_act + (1*8+s1)*p.n_ff; acc0.y += w*sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl); acc1.y += w*sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl); }
-            if (s2 != 0xFFu) { float w = top_w[2*8+s2]; device const float *ak = moe_act + (2*8+s2)*p.n_ff; acc0.z += w*sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl); acc1.z += w*sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl); }
-            if (s3 != 0xFFu) { float w = top_w[3*8+s3]; device const float *ak = moe_act + (3*8+s3)*p.n_ff; acc0.w += w*sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl); acc1.w += w*sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl); }
+            device const half4 *au = act_all + u * p.n_ff + (sub_idx << 5);
+            for (uint m = 0; m < M; ++m) {
+                float4 xh[8];
+                float sx = 0.0f;
+                for (uint g = 0; g < 8; ++g) {
+                    float4 v = float4(float(au[g*4+0][m]), float(au[g*4+1][m]), float(au[g*4+2][m]), float(au[g*4+3][m]));
+                    xh[g] = v;
+                    sx += v.x + v.y + v.z + v.w;
+                }
+                acc0[m] += sub32_const(FC_TYPE0, rd0, sub_idx, xh, sx, tbl);
+                acc1[m] += sub32_const(FC_TYPE0, rd1, sub_idx, xh, sx, tbl);
+            }
         }
     }
 
@@ -4923,11 +4962,27 @@ kernel void k_moe_gate_up_batch(
     device const uchar *ru1 = ru0 + p.row_bytes_u;
 
     float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-    for (uint idx = lane; idx < n_sub; idx += 32) {
-        g0 += sub32_l1(FC_TYPE0, rg0, idx, cm, tbl);
-        g1 += sub32_l1(FC_TYPE0, rg1, idx, cm, tbl);
-        u0 += sub32_l1(FC_TYPE1, ru0, idx, cm, tbl);
-        u1 += sub32_l1(FC_TYPE1, ru1, idx, cm, tbl);
+    if ((FC_TYPE0 == 16 || FC_TYPE0 == 17 || FC_TYPE0 == 22) && FC_TYPE0 == FC_TYPE1) {
+        // Coalesced 8-lane/superblock IQ2_XXS / IQ2_XS / IQ2_S fast path for M=2..4 (ZERO dead tokens, cur loaded ONCE for all 4 rows!)
+        uint blk_sz = (FC_TYPE0 == 16) ? 66u : ((FC_TYPE0 == 17) ? 74u : 82u);
+        uint nb = p.n_embd >> 8;
+        uint sb0 = lane >> 3;
+        uint ib  = lane & 7;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const float4 *x4 = (device const float4 *)(cm + (sb << 8) + (ib << 5));
+            float4 xv[8] = { x4[0], x4[1], x4[2], x4[3], x4[4], x4[5], x4[6], x4[7] };
+            g0 += sub32_iq2_f4(FC_TYPE0, rg0 + sb * blk_sz, ib, xv, tbl);
+            g1 += sub32_iq2_f4(FC_TYPE0, rg1 + sb * blk_sz, ib, xv, tbl);
+            u0 += sub32_iq2_f4(FC_TYPE1, ru0 + sb * blk_sz, ib, xv, tbl);
+            u1 += sub32_iq2_f4(FC_TYPE1, ru1 + sb * blk_sz, ib, xv, tbl);
+        }
+    } else {
+        for (uint idx = lane; idx < n_sub; idx += 32) {
+            g0 += sub32_l1(FC_TYPE0, rg0, idx, cm, tbl);
+            g1 += sub32_l1(FC_TYPE0, rg1, idx, cm, tbl);
+            u0 += sub32_l1(FC_TYPE1, ru0, idx, cm, tbl);
+            u1 += sub32_l1(FC_TYPE1, ru1, idx, cm, tbl);
+        }
     }
     g0 = simd_sum(g0); g1 = simd_sum(g1);
     u0 = simd_sum(u0); u1 = simd_sum(u1);
@@ -5027,22 +5082,56 @@ kernel void k_moe_down_combine_batch(
     if (r0 >= p.n_embd) return;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    for (uint k = 0; k < 8; ++k) {
-        device const float *ak = moe_act + (m * 8 + k) * p.n_ff;
-        uint e = top_idx[m * 8 + k];
-        float w = top_w[m * 8 + k];
-        device const uchar *rd0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d;
-        device const uchar *rd1 = rd0 + p.row_bytes_d;
-        acc0 += w * sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl);
-        acc1 += w * sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl);
+    if ((FC_TYPE0 == 17 || FC_TYPE0 == 22 || FC_TYPE0 == 18) && p.n_ff == 512) {
+        // Coalesced 8-lane/superblock IQ2_XS / IQ2_S / IQ3_XXS fast path for M=2..4 (loads moe_act ONCE for rd0+rd1!)
+        uint blk_sz = (FC_TYPE0 == 17) ? 74u : ((FC_TYPE0 == 22) ? 82u : 98u);
+        uint sb = sub_idx >> 3;
+        uint ib = sub_idx & 7;
+        for (uint k = 0; k < 8; ++k) {
+            device const float4 *x4 = (device const float4 *)(moe_act + (m * 8 + k) * 512 + (sub_idx << 5));
+            float4 xv[8] = { x4[0], x4[1], x4[2], x4[3], x4[4], x4[5], x4[6], x4[7] };
+            uint e = top_idx[m * 8 + k];
+            float w = top_w[m * 8 + k];
+            device const uchar *b0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d + sb * blk_sz;
+            device const uchar *b1 = b0 + p.row_bytes_d;
+            acc0 += w * sub32_iq2_f4(FC_TYPE0, b0, ib, xv, tbl);
+            acc1 += w * sub32_iq2_f4(FC_TYPE0, b1, ib, xv, tbl);
+        }
+    } else {
+        for (uint k = 0; k < 8; ++k) {
+            device const float *ak = moe_act + (m * 8 + k) * p.n_ff;
+            uint e = top_idx[m * 8 + k];
+            float w = top_w[m * 8 + k];
+            device const uchar *rd0 = W_down + uint64_t(e) * p.exp_bytes_d + uint64_t(r0) * p.row_bytes_d;
+            device const uchar *rd1 = rd0 + p.row_bytes_d;
+            acc0 += w * sub32_l1(FC_TYPE0, rd0, sub_idx, ak, tbl);
+            acc1 += w * sub32_l1(FC_TYPE0, rd1, sub_idx, ak, tbl);
+        }
     }
     {
         float sg = sh_gate[m];
-        device const float *sa = sh_act + m * p.n_ff;
         device const uchar *rs0 = W_sh_down + uint64_t(r0) * p.row_bytes_sh;
         device const uchar *rs1 = rs0 + p.row_bytes_sh;
-        acc0 += sg * sub32_l1(FC_TYPE1, rs0, sub_idx, sa, tbl);
-        acc1 += sg * sub32_l1(FC_TYPE1, rs1, sub_idx, sa, tbl);
+        if (FC_TYPE1 == 8 && p.n_ff == 512) {
+            // Coalesced Q8_0 Shared Expert Down: reads sh_act ONCE for rs0+rs1!
+            device const float4 *x4 = (device const float4 *)(sh_act + m * 512 + (sub_idx << 5));
+            device const uchar *k0 = rs0 + sub_idx * 34;
+            device const uchar *k1 = rs1 + sub_idx * 34;
+            device const packed_char4 *q0 = (device const packed_char4 *)(k0 + 2);
+            device const packed_char4 *q1 = (device const packed_char4 *)(k1 + 2);
+            float b0 = 0.0f, b1 = 0.0f;
+            for (uint g = 0; g < 8; ++g) {
+                float4 xv = x4[g];
+                b0 += dot(float4(char4(q0[g])), xv);
+                b1 += dot(float4(char4(q1[g])), xv);
+            }
+            acc0 += (sg * rd_f16(k0)) * b0;
+            acc1 += (sg * rd_f16(k1)) * b1;
+        } else {
+            device const float *sa = sh_act + m * p.n_ff;
+            acc0 += sg * sub32_l1(FC_TYPE1, rs0, sub_idx, sa, tbl);
+            acc1 += sg * sub32_l1(FC_TYPE1, rs1, sub_idx, sa, tbl);
+        }
     }
 
     acc0 += simd_shuffle_xor(acc0, 8); acc0 += simd_shuffle_xor(acc0, 4);
@@ -5187,15 +5276,14 @@ kernel void k_matmul_kquant_m4(
             device const uchar *b1 = row1 + sb * 144;
             float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
             float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+            uchar sc0[8], mn0[8], sc1[8], mn1[8];
+            unpack_k4_scales(b0 + 4, sc0, mn0);
+            unpack_k4_scales(b1 + 4, sc1, mn1);
             device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 16);
             device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 16);
             uint x_sb = (sb << 8);
+            #pragma unroll
             for (uint pair = 0; pair < 4; ++pair) {
-                uchar sc0_0, m0_0, sc1_0, m1_0, sc0_1, m0_1, sc1_1, m1_1;
-                get_scale_min_k4(pair * 2 + 0, b0 + 4, sc0_0, m0_0);
-                get_scale_min_k4(pair * 2 + 1, b0 + 4, sc1_0, m1_0);
-                get_scale_min_k4(pair * 2 + 0, b1 + 4, sc0_1, m0_1);
-                get_scale_min_k4(pair * 2 + 1, b1 + 4, sc1_1, m1_1);
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
                 half4 qlo0 = half4(qb0 & uchar4(0x0F)), qhi0 = half4(qb0 >> uchar4(4));
@@ -5204,13 +5292,13 @@ kernel void k_matmul_kquant_m4(
                 uint kh = kl + 32;
                 half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
                 float4 sx = float4(x0 + x1 + x2 + x3);
-                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0_0), fma(sx, -dm0 * float(m0_0), acc0));
-                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc0_1), fma(sx, -dm1 * float(m0_1), acc1));
+                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0[pair * 2]), fma(sx, -dm0 * float(mn0[pair * 2]), acc0));
+                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc1[pair * 2]), fma(sx, -dm1 * float(mn1[pair * 2]), acc1));
 
                 x0 = X_T[kh + 0]; x1 = X_T[kh + 1]; x2 = X_T[kh + 2]; x3 = X_T[kh + 3];
                 sx = float4(x0 + x1 + x2 + x3);
-                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc1_0), fma(sx, -dm0 * float(m1_0), acc0));
-                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1_1), fma(sx, -dm1 * float(m1_1), acc1));
+                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc0[pair * 2 + 1]), fma(sx, -dm0 * float(mn0[pair * 2 + 1]), acc0));
+                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1[pair * 2 + 1]), fma(sx, -dm1 * float(mn1[pair * 2 + 1]), acc1));
             }
         }
     } else if (FC_TYPE0 == 13) {
@@ -5219,17 +5307,16 @@ kernel void k_matmul_kquant_m4(
             device const uchar *b1 = row1 + sb * 176;
             float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
             float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+            uchar sc0[8], mn0[8], sc1[8], mn1[8];
+            unpack_k4_scales(b0 + 4, sc0, mn0);
+            unpack_k4_scales(b1 + 4, sc1, mn1);
             uchar4 qh0 = uchar4(((device const packed_uchar4 *)(b0 + 16))[l8]);
             uchar4 qh1 = uchar4(((device const packed_uchar4 *)(b1 + 16))[l8]);
             device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 48);
             device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 48);
             uint x_sb = (sb << 8);
+            #pragma unroll
             for (uint pair = 0; pair < 4; ++pair) {
-                uchar sc0_0, m0_0, sc1_0, m1_0, sc0_1, m0_1, sc1_1, m1_1;
-                get_scale_min_k4(pair * 2 + 0, b0 + 4, sc0_0, m0_0);
-                get_scale_min_k4(pair * 2 + 1, b0 + 4, sc1_0, m1_0);
-                get_scale_min_k4(pair * 2 + 0, b1 + 4, sc0_1, m0_1);
-                get_scale_min_k4(pair * 2 + 1, b1 + 4, sc1_1, m1_1);
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
                 uchar sh0 = uchar(pair * 2), sh1 = uchar(pair * 2 + 1);
@@ -5241,13 +5328,13 @@ kernel void k_matmul_kquant_m4(
                 uint kh = kl + 32;
                 half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
                 float4 sx = float4(x0 + x1 + x2 + x3);
-                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0_0), fma(sx, -dm0 * float(m0_0), acc0));
-                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc0_1), fma(sx, -dm1 * float(m0_1), acc1));
+                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0[pair * 2]), fma(sx, -dm0 * float(mn0[pair * 2]), acc0));
+                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc1[pair * 2]), fma(sx, -dm1 * float(mn1[pair * 2]), acc1));
 
                 x0 = X_T[kh + 0]; x1 = X_T[kh + 1]; x2 = X_T[kh + 2]; x3 = X_T[kh + 3];
                 sx = float4(x0 + x1 + x2 + x3);
-                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc1_0), fma(sx, -dm0 * float(m1_0), acc0));
-                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1_1), fma(sx, -dm1 * float(m1_1), acc1));
+                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc0[pair * 2 + 1]), fma(sx, -dm0 * float(mn0[pair * 2 + 1]), acc0));
+                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1[pair * 2 + 1]), fma(sx, -dm1 * float(mn1[pair * 2 + 1]), acc1));
             }
         }
     } else if (FC_TYPE0 == 14) {
@@ -5863,6 +5950,131 @@ struct SgmGemmParams {
 // - stride=36 halves (9 KiB shmem total -> 3 TGs/core, halved bank conflicts vs stride=40!)
 // - Grid: ((M + 63) / 64, (rows + 63) / 64, 1), TG: (128, 1, 1)
 // FC_TYPE1 = epilogue mode (0 = plain store, 1 = hc_combine, 2 = hc_down_inject_silu)
+// FUSED ON-THE-FLY DEQUANT BM=64 x BN=64 `simdgroup_matrix` GEMM (FC_TYPE0 = ggml_type, FC_TYPE1 = epilogue 0..3)!
+// Eliminates `k_dequant_to_f16` & 4+ GB of intermediate FP16 weight writes/reads while keeping 2.0 MMAs/load + X_f16 reuse!
+// Shrinks GDN/QSA/HC weights 2-3x in Apple M4 Pro's 24 MiB SLC (gdn_qkv_gate: 50.3 MiB FP16 -> 17.3 MiB Q5_K!).
+// Grid: ((M + 63) / 64, (rows + 63) / 64, 1), TG: (128, 1, 1)
+kernel void k_gemm_q_sgm64(
+    device const uchar *W       [[buffer(0)]], // quantized [rows][cols]
+    device const half *X_f16    [[buffer(1)]], // [M][cols]
+    device float *Y             [[buffer(2)]],
+    device float *aux           [[buffer(3)]],
+    constant QuantTables &tbl   [[buffer(4)]],
+    constant SgmGemmParams &p   [[buffer(5)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgitg                  [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float s_buf[2304];
+    threadgroup half *sW = (threadgroup half *)s_buf;          // 64 * 36
+    threadgroup half *sX = (threadgroup half *)(s_buf + 1152); // 64 * 36
+
+    uint m0 = tgid.x * 64;
+    uint n0 = tgid.y * 64;
+    uint sg_m = (sgitg >> 1) * 32;
+    uint sg_n = (sgitg & 1)  * 32;
+
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint row_local = tid >> 1; // 0..63
+    uint half16    = tid & 1;  // 0..1
+    uint g_row     = n0 + row_local;
+    uint g_m       = m0 + row_local;
+    bool row_valid = (g_row < p.rows);
+    bool m_valid   = (g_m < p.M);
+
+    uint K = p.cols;
+    uint n_sub = K >> 5;
+    device const uchar *w_row = row_valid ? (W + uint64_t(g_row) * p.row_bytes) : W;
+    device const half  *x_row = m_valid   ? (X_f16 + uint64_t(g_m) * K + half16 * 16) : X_f16;
+
+    for (uint sub = 0; sub < n_sub; ++sub) {
+        half4 wr[4], xr[4];
+        if (row_valid) {
+            dequant16_to_reg(FC_TYPE0, w_row, sub, half16, wr, tbl);
+        } else {
+            wr[0] = half4(0); wr[1] = half4(0); wr[2] = half4(0); wr[3] = half4(0);
+        }
+        if (m_valid) {
+            device const half4 *sx = (device const half4 *)(x_row + (sub << 5));
+            xr[0] = sx[0]; xr[1] = sx[1]; xr[2] = sx[2]; xr[3] = sx[3];
+        } else {
+            xr[0] = half4(0); xr[1] = half4(0); xr[2] = half4(0); xr[3] = half4(0);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half4 *dw = (threadgroup half4 *)(sW + row_local * 36 + half16 * 16);
+        dw[0] = wr[0]; dw[1] = wr[1]; dw[2] = wr[2]; dw[3] = wr[3];
+        threadgroup half4 *dx = (threadgroup half4 *)(sX + row_local * 36 + half16 * 16);
+        dx[0] = xr[0]; dx[1] = xr[1]; dx[2] = xr[2]; dx[3] = xr[3];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 mA[4], mB[4];
+            simdgroup_load(mA[0], sX + (sg_m +  0) * 36 + kk, 36);
+            simdgroup_load(mA[1], sX + (sg_m +  8) * 36 + kk, 36);
+            simdgroup_load(mA[2], sX + (sg_m + 16) * 36 + kk, 36);
+            simdgroup_load(mA[3], sX + (sg_m + 24) * 36 + kk, 36);
+            simdgroup_load(mB[0], sW + (sg_n +  0) * 36 + kk, 36, ulong2(0, 0), true);
+            simdgroup_load(mB[1], sW + (sg_n +  8) * 36 + kk, 36, ulong2(0, 0), true);
+            simdgroup_load(mB[2], sW + (sg_n + 16) * 36 + kk, 36, ulong2(0, 0), true);
+            simdgroup_load(mB[3], sW + (sg_n + 24) * 36 + kk, 36, ulong2(0, 0), true);
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], mA[i], mB[j], acc[i][j]);
+        }
+    }
+
+    if (FC_TYPE1 == 0 && (m0 + 64 <= p.M) && (n0 + 64 <= p.rows)) {
+        device float *y_base = Y + uint64_t(m0 + sg_m) * p.rows + (n0 + sg_n);
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_store(acc[i][j], y_base + (i * 8) * p.rows + j * 8, p.rows);
+        return;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint half_m = 0; half_m < 2; ++half_m) {
+        uint m_base = m0 + half_m * 32;
+        if (m_base >= p.M) break;
+        if ((sgitg >> 1) == half_m) {
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_store(acc[i][j], s_buf + (i * 8) * 64 + (sg_n + j * 8), 64);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < 32 * 64; idx += 128) {
+            uint lm = idx >> 6, ln = idx & 63;
+            uint gm_o = m_base + lm, gn_o = n0 + ln;
+            if (gm_o < p.M && gn_o < p.rows) {
+                float val = s_buf[idx];
+                if (FC_TYPE1 == 0) {
+                    Y[gm_o * p.rows + gn_o] = val;
+                } else if (FC_TYPE1 == 1) {
+                    device float *rm = Y + gm_o * 4 * p.rows;
+                    device const float *im = aux + gm_o * 4;
+                    for (uint s = 0; s < 4; ++s) rm[s * p.rows + gn_o] += (2.0f * sigmoid_f(im[s])) * val;
+                } else if (FC_TYPE1 == 2) {
+                    float scaled = val * (1.0f / float(p.extra1));
+                    if (gn_o < p.extra0) Y[gm_o * p.extra0 + gn_o] = silu_f(scaled);
+                    else aux[gm_o * p.extra1 + (gn_o - p.extra0)] = scaled;
+                } else if (FC_TYPE1 == 3) {
+                    uint64_t gidx = uint64_t(gm_o) * p.rows + gn_o;
+                    Y[gidx] = 0.25f * aux[gidx] * sigmoid_f(val);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void k_gemm_f16_sgm(
     device const half *W_f16    [[buffer(0)]], // [rows][cols]
     device const half *X_f16    [[buffer(1)]], // [M][cols]
@@ -9007,9 +9219,320 @@ kernel void k_dflash2_attn_swa_reduce(
     op4[lane] = g_o * inv;
 }
 
-struct DFlashElemParams {
-    uint count;
-};
+// ============================================================================
+// PHASE 1 M <= 4 ZERO-SPILL VERIFY KERNELS (HC MIX, SHEXP, BATCHED SPLIT-K QSA)
+// ============================================================================
+
+// Batched HC Norm -> half4 X_T ONLY (ZERO 128 KiB xn_hc write when paired with k_hc_down_m4 + k_hc_up_m4!)
+// Grid: (4, M, 1), TG: (256, 1, 1)
+kernel void k_hc_norm_trans_m4(
+    device const float *res_hc [[buffer(0)]], // [M][4 * n_embd]
+    device const float *w_norm [[buffer(1)]], // [4 * n_embd]
+    device float *xn_hc        [[buffer(2)]], // unused when write_xn==0 (kept for ABI)
+    device half *x_trans       [[buffer(3)]], // [4 * n_embd][4] half (viewed as half4[8192])
+    constant HcNormParams &p   [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgitg                 [[simdgroup_index_in_threadgroup]]
+) {
+    (void)xn_hc;
+    threadgroup float smem[8];
+    uint s = tgid.x;
+    uint m = tgid.y;
+    uint hc_dim = 4 * p.n_embd;
+    uint off = m * hc_dim + s * p.n_embd;
+    uint woff = s * p.n_embd;
+    float ss = 0.0f;
+    if (p.n_embd == 2048) {
+        device const float4 *r4 = (device const float4 *)(res_hc + off);
+        device const float4 *w4 = (device const float4 *)(w_norm + woff);
+        float4 v0 = r4[tid];
+        float4 v1 = r4[tid + 256];
+        ss = dot(v0, v0) + dot(v1, v1);
+        ss = simd_sum(ss);
+        if (lane == 0) smem[sgitg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            float t = (lane < 8) ? smem[lane] : 0.0f;
+            smem[0] = rsqrt(simd_sum(t) / float(p.n_embd) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float scale = smem[0];
+        float4 o0 = v0 * scale * w4[tid];
+        float4 o1 = v1 * scale * w4[tid + 256];
+
+        uint c0 = woff + tid * 4;
+        uint c1 = woff + (tid + 256) * 4;
+        x_trans[(c0 + 0) * 4 + m] = half(o0.x);
+        x_trans[(c0 + 1) * 4 + m] = half(o0.y);
+        x_trans[(c0 + 2) * 4 + m] = half(o0.z);
+        x_trans[(c0 + 3) * 4 + m] = half(o0.w);
+        x_trans[(c1 + 0) * 4 + m] = half(o1.x);
+        x_trans[(c1 + 1) * 4 + m] = half(o1.y);
+        x_trans[(c1 + 2) * 4 + m] = half(o1.z);
+        x_trans[(c1 + 3) * 4 + m] = half(o1.w);
+    } else {
+        for (uint i = tid; i < p.n_embd; i += 256) {
+            float v = res_hc[off + i];
+            ss += v * v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) smem[sgitg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            float t = (lane < 8) ? smem[lane] : 0.0f;
+            smem[0] = rsqrt(simd_sum(t) / float(p.n_embd) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float scale = smem[0];
+        for (uint i = tid; i < p.n_embd; i += 256) {
+            float o = res_hc[off + i] * scale * w_norm[woff + i];
+            x_trans[(woff + i) * 4 + m] = half(o);
+        }
+    }
+}
+
+// 1-row/SG ZERO-SPILL HC Down + Inject + SiLU for M <= 4 using half4 X_T[hc_dim] (130 TGs = full 20-core occupancy!)
+// Grid: ((total_rows + 1) / 2, 1, 1), TG: (64, 1, 1)
+kernel void k_hc_down_m4(
+    device const uchar *W          [[buffer(0)]],
+    device const half4 *X_T        [[buffer(1)]], // [hc_dim] half4(m0, m1, m2, m3)
+    device float *lo_out           [[buffer(2)]], // [M][hc_lr]
+    device float *inject_out       [[buffer(3)]], // [M][hc_mult]
+    constant QuantTables &tbl      [[buffer(4)]],
+    constant BatchHcDownParams &p  [[buffer(5)]],
+    uint tgid                      [[threadgroup_position_in_grid]],
+    uint sgitg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint total_rows = p.hc_lr + (p.has_inject ? p.hc_mult : 0);
+    uint r0 = tgid * 2 + sgitg;
+    if (r0 >= total_rows) return;
+    device const uchar *row0 = W + uint64_t(r0) * p.row_bytes;
+
+    float4 a0 = float4(0.0f);
+
+    if (FC_TYPE0 == 8) {
+        uint nb = p.hc_dim >> 5;
+        uint b0 = lane >> 2;
+        uint l4 = lane & 3;
+        for (uint b = b0; b < nb; b += 8) {
+            device const uchar *blk0 = row0 + b * 34;
+            float d0 = rd_f16(blk0);
+            device const packed_char4 *q0p = (device const packed_char4 *)(blk0 + 2 + l4 * 8);
+            uint xb = (b << 5) + l4 * 8;
+            char4 q0a = q0p[0], q0b = q0p[1];
+
+            half4 x0 = X_T[xb + 0], x1 = X_T[xb + 1], x2 = X_T[xb + 2], x3 = X_T[xb + 3];
+            half4 s0 = fma(x0, half(q0a.x), fma(x1, half(q0a.y), fma(x2, half(q0a.z), x3 * half(q0a.w))));
+            x0 = X_T[xb + 4]; x1 = X_T[xb + 5]; x2 = X_T[xb + 6]; x3 = X_T[xb + 7];
+            s0 = fma(x0, half(q0b.x), fma(x1, half(q0b.y), fma(x2, half(q0b.z), fma(x3, half(q0b.w), s0))));
+            a0 = fma(float4(s0), d0, a0);
+        }
+    } else if (FC_TYPE0 == 12) {
+        uint nb = p.hc_dim >> 8;
+        uint sb0 = lane >> 3;
+        uint l8 = lane & 7;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const uchar *b0 = row0 + sb * 144;
+            float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
+            device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 16);
+            uint x_sb = (sb << 8);
+            for (uint pair = 0; pair < 4; ++pair) {
+                uchar sc0_0, m0_0, sc1_0, m1_0;
+                get_scale_min_k4(pair * 2 + 0, b0 + 4, sc0_0, m0_0);
+                get_scale_min_k4(pair * 2 + 1, b0 + 4, sc1_0, m1_0);
+                uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
+                half4 qlo0 = half4(qb0 & uchar4(0x0F)), qhi0 = half4(qb0 >> uchar4(4));
+                uint kl = x_sb + pair * 64 + l8 * 4;
+                uint kh = kl + 32;
+                half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
+                float4 sx = float4(x0 + x1 + x2 + x3);
+                a0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0_0), fma(sx, -dm0 * float(m0_0), a0));
+
+                x0 = X_T[kh + 0]; x1 = X_T[kh + 1]; x2 = X_T[kh + 2]; x3 = X_T[kh + 3];
+                sx = float4(x0 + x1 + x2 + x3);
+                a0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc1_0), fma(sx, -dm0 * float(m1_0), a0));
+            }
+        }
+    }
+
+    a0 = simd_sum(a0);
+    if (lane == 0) {
+        float inv_hc = 1.0f / float(p.hc_mult);
+        float v0[4] = { a0.x, a0.y, a0.z, a0.w };
+        for (uint m = 0; m < p.M; ++m) {
+            float s0 = v0[m] * inv_hc;
+            if (r0 < p.hc_lr) lo_out[m * p.hc_lr + r0] = silu_f(s0);
+            else inject_out[m * p.hc_mult + (r0 - p.hc_lr)] = s0;
+        }
+    }
+}
+
+// ZERO-SPILL HC Up + Sigmoid + Mean for M <= 4 (uses float4 register accumulator, 0 stack spills!)
+// Grid: ((n_embd + 3) / 4, 1, 1), TG: (128, 1, 1) -> 4 SGs/TG = 4 output dims/TG
+kernel void k_hc_up_m4(
+    device const uchar *W_up     [[buffer(0)]],
+    device const float *lo       [[buffer(1)]], // [M][hc_lr=256]
+    device const half4 *x_trans  [[buffer(2)]], // [4 * n_embd] half4 (ZERO xn_hc read!)
+    device float *cur_out        [[buffer(3)]], // [M][n_embd]
+    constant QuantTables &tbl    [[buffer(4)]],
+    constant BatchHcUpParams &p  [[buffer(5)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sgitg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    // Cache transposed lo[256] as 2 KiB half4 in threadgroup shmem -> single vectorized half4 FMA across all M <= 4!
+    threadgroup half4 lo_sh[256];
+    uint M = p.M;
+    for (uint i = tid; i < p.hc_lr; i += 128) {
+        half v0 = half(lo[0 * p.hc_lr + i]);
+        half v1 = (M > 1) ? half(lo[1 * p.hc_lr + i]) : half(0);
+        half v2 = (M > 2) ? half(lo[2 * p.hc_lr + i]) : half(0);
+        half v3 = (M > 3) ? half(lo[3 * p.hc_lr + i]) : half(0);
+        lo_sh[i] = half4(v0, v1, v2, v3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint d = tgid * 4 + sgitg;
+    if (d >= p.n_embd) return;
+    uint s  = lane >> 3;  // stream 0..3
+    uint l8 = lane & 7;   // 0..7 inside 256-elem row
+    uint r  = s * p.n_embd + d;
+
+    float4 part = float4(0.0f);
+    if (FC_TYPE0 == 14) {
+        device const uchar *b = W_up + uint64_t(r) * p.row_bytes;
+        float dv = rd_f16(b + 208);
+        uint is_off = l8 >> 2;
+        float4 acc = float4(0.0f);
+        for (uint half_i = 0; half_i < 2; ++half_i) {
+            device const packed_uchar4 *ql = (device const packed_uchar4 *)(b + half_i * 64);
+            device const packed_uchar4 *qh = (device const packed_uchar4 *)(b + 128 + half_i * 32);
+            device const char *sc = (device const char *)(b + 192 + half_i * 8);
+            uchar4 ql0 = uchar4(ql[l8]);
+            uchar4 ql1 = uchar4(ql[8 + l8]);
+            uchar4 qhb = uchar4(qh[l8]);
+            half4 q1 = half4(short4((ql0 & uchar4(0x0F)) | (((qhb >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
+            half4 q2 = half4(short4((ql1 & uchar4(0x0F)) | (((qhb >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
+            half4 q3 = half4(short4((ql0 >> uchar4(4))   | (((qhb >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
+            half4 q4 = half4(short4((ql1 >> uchar4(4))   | (((qhb >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
+            uint bx = half_i * 128 + l8 * 4;
+            half4 t1 = fma(lo_sh[bx +  0], q1.x, fma(lo_sh[bx +  1], q1.y, fma(lo_sh[bx +  2], q1.z, lo_sh[bx +  3] * q1.w)));
+            half4 t2 = fma(lo_sh[bx + 32], q2.x, fma(lo_sh[bx + 33], q2.y, fma(lo_sh[bx + 34], q2.z, lo_sh[bx + 35] * q2.w)));
+            half4 t3 = fma(lo_sh[bx + 64], q3.x, fma(lo_sh[bx + 65], q3.y, fma(lo_sh[bx + 66], q3.z, lo_sh[bx + 67] * q3.w)));
+            half4 t4 = fma(lo_sh[bx + 96], q4.x, fma(lo_sh[bx + 97], q4.y, fma(lo_sh[bx + 98], q4.z, lo_sh[bx + 99] * q4.w)));
+            acc = fma(float4(t1), float(sc[is_off + 0]),
+                  fma(float4(t2), float(sc[is_off + 2]),
+                  fma(float4(t3), float(sc[is_off + 4]),
+                  fma(float4(t4), float(sc[is_off + 6]), acc))));
+        }
+        part = acc * dv;
+    } else if (FC_TYPE0 == 12) {
+        device const uchar *b = W_up + uint64_t(r) * p.row_bytes;
+        float dv = rd_f16(b), dmv = rd_f16(b + 2);
+        uchar sc_a[8], mn_a[8];
+        unpack_k4_scales(b + 4, sc_a, mn_a);
+        device const packed_uchar4 *ql = (device const packed_uchar4 *)(b + 16);
+        #pragma unroll
+        for (uint pair = 0; pair < 4; ++pair) {
+            uchar4 qb = uchar4(ql[pair * 8 + l8]);
+            half4 q_lo = half4(qb & uchar4(0x0F)), q_hi = half4(qb >> uchar4(4));
+            uint kl = pair * 64 + l8 * 4;
+            half4 x0 = lo_sh[kl + 0], x1 = lo_sh[kl + 1], x2 = lo_sh[kl + 2], x3 = lo_sh[kl + 3];
+            float4 sx = float4(x0 + x1 + x2 + x3);
+            part = fma(float4(fma(x0, q_lo.x, fma(x1, q_lo.y, fma(x2, q_lo.z, x3 * q_lo.w)))), dv * float(sc_a[pair * 2]), fma(sx, -dmv * float(mn_a[pair * 2]), part));
+
+            uint kh = kl + 32;
+            x0 = lo_sh[kh + 0]; x1 = lo_sh[kh + 1]; x2 = lo_sh[kh + 2]; x3 = lo_sh[kh + 3];
+            sx = float4(x0 + x1 + x2 + x3);
+            part = fma(float4(fma(x0, q_hi.x, fma(x1, q_hi.y, fma(x2, q_hi.z, x3 * q_hi.w)))), dv * float(sc_a[pair * 2 + 1]), fma(sx, -dmv * float(mn_a[pair * 2 + 1]), part));
+        }
+    }
+
+    // Reduce across 8 lanes per stream
+    part += simd_shuffle_xor(part, 4);
+    part += simd_shuffle_xor(part, 2);
+    part += simd_shuffle_xor(part, 1);
+
+    float4 weighted = float4(0.0f);
+    if (l8 == 0) {
+        float4 xv = float4(x_trans[r]);
+        weighted = xv * float4(sigmoid_f(part.x), sigmoid_f(part.y), sigmoid_f(part.z), sigmoid_f(part.w));
+    }
+    // Sum across the 4 streams (lanes 0, 8, 16, 24)
+    weighted += simd_shuffle_xor(weighted, 16);
+    weighted += simd_shuffle_xor(weighted, 8);
+    if (lane == 0) {
+        float inv_hc = 1.0f / float(p.hc_mult);
+        cur_out[0 * p.n_embd + d] = weighted.x * inv_hc;
+        if (M > 1) cur_out[1 * p.n_embd + d] = weighted.y * inv_hc;
+        if (M > 2) cur_out[2 * p.n_embd + d] = weighted.z * inv_hc;
+        if (M > 3) cur_out[3 * p.n_embd + d] = weighted.w * inv_hc;
+    }
+}
+
+// 2-row/SG ZERO-SPILL Shared Expert Gate+Up+SiLU for M <= 4 reusing ALREADY-TRANSPOSED half4 cur_T!
+// Grid: ((n_ff + 3) / 4, 1, 1), TG: (64, 1, 1)
+kernel void k_moe_shexp_gate_up_m4(
+    device const uchar *W_gate    [[buffer(0)]],
+    device const uchar *W_up      [[buffer(1)]],
+    device const half4 *cur_T     [[buffer(2)]], // [n_embd] half4 (already transposed for dedup MoE!)
+    device float *sh_act          [[buffer(3)]], // [M][n_ff]
+    constant BatchShExpParams &p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint sgitg                    [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    uint r0 = (tgid * 2 + sgitg) * 2;
+    if (r0 >= p.n_ff) return;
+    bool ok1 = (r0 + 1 < p.n_ff);
+    device const uchar *rg0 = W_gate + uint64_t(r0) * p.row_bytes_g;
+    device const uchar *rg1 = ok1 ? (rg0 + p.row_bytes_g) : rg0;
+    device const uchar *ru0 = W_up   + uint64_t(r0) * p.row_bytes_u;
+    device const uchar *ru1 = ok1 ? (ru0 + p.row_bytes_u) : ru0;
+
+    uint nb = p.n_embd >> 5;
+    uint b0 = lane >> 2;
+    uint l4 = lane & 3;
+    float4 g0 = 0, g1 = 0, u0 = 0, u1 = 0;
+
+    for (uint b = b0; b < nb; b += 8) {
+        uint xb = (b << 5) + l4 * 8;
+        half4 x0 = cur_T[xb + 0], x1 = cur_T[xb + 1], x2 = cur_T[xb + 2], x3 = cur_T[xb + 3];
+        half4 x4 = cur_T[xb + 4], x5 = cur_T[xb + 5], x6 = cur_T[xb + 6], x7 = cur_T[xb + 7];
+
+        #define SHEXP_Q8_ROW(ROW_PTR, ACC) { \
+            device const uchar *blk = (ROW_PTR) + b * 34; \
+            float dv = rd_f16(blk); \
+            device const packed_char4 *qp = (device const packed_char4 *)(blk + 2 + l4 * 8); \
+            char4 qa = qp[0], qb = qp[1]; \
+            half4 s = fma(x0, half(qa.x), fma(x1, half(qa.y), fma(x2, half(qa.z), x3 * half(qa.w)))); \
+            s = fma(x4, half(qb.x), fma(x5, half(qb.y), fma(x6, half(qb.z), fma(x7, half(qb.w), s)))); \
+            (ACC) = fma(float4(s), dv, (ACC)); \
+        }
+        SHEXP_Q8_ROW(rg0, g0);
+        if (ok1) SHEXP_Q8_ROW(rg1, g1);
+        SHEXP_Q8_ROW(ru0, u0);
+        if (ok1) SHEXP_Q8_ROW(ru1, u1);
+        #undef SHEXP_Q8_ROW
+    }
+
+    g0 = simd_sum(g0); g1 = simd_sum(g1); u0 = simd_sum(u0); u1 = simd_sum(u1);
+    if (lane == 0) {
+        float g0a[4] = { g0.x, g0.y, g0.z, g0.w }, g1a[4] = { g1.x, g1.y, g1.z, g1.w };
+        float u0a[4] = { u0.x, u0.y, u0.z, u0.w }, u1a[4] = { u1.x, u1.y, u1.z, u1.w };
+        for (uint m = 0; m < p.M; ++m) {
+            sh_act[m * p.n_ff + r0] = silu_f(g0a[m]) * u0a[m];
+            if (ok1) sh_act[m * p.n_ff + r0 + 1] = silu_f(g1a[m]) * u1a[m];
+        }
+    }
+}
+
+
+struct DFlashElemParams { uint count; };
 
 kernel void k_dflash2_silu_mul(
     device float *gate           [[buffer(0)]],

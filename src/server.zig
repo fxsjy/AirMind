@@ -5864,6 +5864,7 @@ fn handleWebAgent(
 
     const use_tools = jsonBool(obj, "tools", true);
     const allow_write = jsonBool(obj, "allow_write", false);
+    const write_just_enabled = jsonBool(obj, "write_just_enabled", false);
     const max_steps: usize = @min(jsonUsize(obj, "max_steps", 10), 16);
 
     var params = base_params;
@@ -5899,7 +5900,10 @@ fn handleWebAgent(
     }
 
     if (use_tools) {
-        const web_hint = "Web UI note: You are running inside the AirMind Web UI. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly—do not call `plot_chart` or create files unless the user explicitly asks to save a file.";
+        const web_hint = if (allow_write)
+            "Web UI note: You are running inside the AirMind Web UI with Write/Shell mode ON. You HAVE full access to `write_file`, `edit_file`, and `run_shell`—use `run_shell` to compile, build, test, or run shell commands (e.g. xmake, zig build, make, pytest); never claim you lack shell access even if an earlier turn ran in read-only mode. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly—do not call `plot_chart` or create files unless the user explicitly asks to save a file."
+        else
+            "Web UI note: You are running inside the AirMind Web UI with Write/Shell mode OFF (read-only). `write_file`, `edit_file`, and `run_shell` are disabled until the user clicks `Write/Shell · Off` in the bottom bar to turn it On. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly.";
         const asp = try agent.buildAgentSystemPrompt(allocator, web_hint);
         try msgs.append(allocator, .{ .role = "system", .content = asp });
     }
@@ -5966,6 +5970,36 @@ fn handleWebAgent(
             .tool_calls = try tcs_in.toOwnedSlice(allocator),
             .image_pad_count = if (has_fresh_img) 0 else hist_img_tokens,
         });
+    }
+
+    // If the user switched Write/Shell ON mid-conversation (or a prior assistant turn refused due to read-only mode),
+    // prepend a crisp 1-line runtime note to the latest user turn so the model overrides its earlier refusal and uses `run_shell`/`write_file` immediately!
+    if (use_tools and allow_write and msgs.items.len >= 3) {
+        const last_m = &msgs.items[msgs.items.len - 1];
+        if (std.mem.eql(u8, last_m.role, "user")) {
+            var prior_refusal = write_just_enabled;
+            if (!prior_refusal) {
+                for (msgs.items[0 .. msgs.items.len - 1]) |pm| {
+                    if (std.mem.eql(u8, pm.role, "assistant") and
+                        (std.mem.indexOf(u8, pm.content, "shell") != null or
+                            std.mem.indexOf(u8, pm.content, "Write/Shell") != null or
+                            std.mem.indexOf(u8, pm.content, "run_shell") != null))
+                    {
+                        prior_refusal = true;
+                        break;
+                    }
+                }
+            }
+            if (prior_refusal and std.mem.indexOf(u8, last_m.content, "[System: Write/Shell mode is NOW ON") == null) {
+                const updated = try std.fmt.allocPrint(
+                    allocator,
+                    "[System: Write/Shell mode is NOW ON — `write_file`, `edit_file`, and `run_shell` are enabled. Use `run_shell` directly for commands/builds.]\n{s}",
+                    .{last_m.content},
+                );
+                allocator.free(last_m.content);
+                last_m.content = updated;
+            }
+        }
     }
 
     // When Write/Shell is OFF, expose ONLY the 7 read-only tools (omit write_file/edit_file/run_shell)

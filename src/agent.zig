@@ -107,7 +107,7 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
         "\nRules:\n" ++
             "- Reply directly, concisely, and in the user's language.\n" ++
             "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
-            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading.\n" ++
+            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading, and use run_shell to build, compile, test, or run commands whenever run_shell is in <tools>.\n" ++
             "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
     );
     return buf.toOwnedSlice(allocator);

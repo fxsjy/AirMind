@@ -500,7 +500,7 @@
             <button class="opt-btn" onclick="pickImage()">+ Image</button>
             <button class="opt-btn" onclick="cycleThink()">Think · <b class="thinkLbl">Low</b></button>
             <button class="opt-btn" onclick="toggleTools()">Tools · <b class="toolsLbl">On</b></button>
-            <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write · <b class="writeLbl">Off</b></button>
+            <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write/Shell · <b class="writeLbl">Off</b></button>
           </div>
           <button class="run-btn" id="homeRunBtn" onclick="submitFrom('home')">Run <kbd>⌘↵</kbd></button>
         </div>
@@ -551,7 +551,7 @@
             <button class="opt-btn" onclick="pickImage()">+ Image</button>
             <button class="opt-btn" onclick="cycleThink()">Think · <b class="thinkLbl">Low</b></button>
             <button class="opt-btn" onclick="toggleTools()">Tools · <b class="toolsLbl">On</b></button>
-            <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write · <b class="writeLbl">Off</b></button>
+            <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write/Shell · <b class="writeLbl">Off</b></button>
           </div>
           <button class="run-btn" id="docRunBtn" onclick="handleDocRunBtn()">Run <kbd>⌘↵</kbd></button>
         </div>
@@ -567,6 +567,7 @@ const state = {
   think: 'low',
   tools: true,
   allowWrite: false,
+  writeJustEnabled: false,
   sessions: [],
   activeId: null,
   pendingImg: null, // { dataUrl, base64, name }
@@ -629,7 +630,13 @@ function cycleThink() {
   updateOptLabels();
 }
 function toggleTools() { state.tools = !state.tools; updateOptLabels(); }
-function toggleWrite() { state.allowWrite = !state.allowWrite; updateOptLabels(); }
+function toggleWrite() {
+  const wasOff = !state.allowWrite;
+  state.allowWrite = !state.allowWrite;
+  if (wasOff && state.allowWrite) state.writeJustEnabled = true;
+  else if (!state.allowWrite) state.writeJustEnabled = false;
+  updateOptLabels();
+}
 
 function setDrawer(open) {
   $('drawer').classList.toggle('open', open);
@@ -1228,6 +1235,8 @@ async function submitFrom(which) {
   };
 
   try {
+    const sendWriteEnabled = state.writeJustEnabled;
+    state.writeJustEnabled = false;
     const resp = await fetch('/api/agent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1237,6 +1246,7 @@ async function submitFrom(which) {
         think: state.think,
         tools: state.tools,
         allow_write: state.allowWrite,
+        write_just_enabled: sendWriteEnabled,
       }),
     });
     if (!resp.ok) {

@@ -70,6 +70,9 @@ pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
     tool_calls: []const ToolCallMsg = &.{},
+    /// When > 1, this message contains a single `<|image_pad|>` marker whose historical KV/GDN
+    /// prefix used `image_pad_count` vision tokens (preserves 100% KV cache across tool steps & follow-up turns!).
+    image_pad_count: usize = 0,
 };
 
 /// Returns the largest prefix length of `bytes` that ends on a complete UTF-8 codepoint boundary.
@@ -559,7 +562,18 @@ fn fitHttpChatPromptToCtx(
     no_think: bool,
     max_ctx: usize,
 ) !FittedHttpPrompt {
-    var prompt_str = try formatChatPromptWithTools(allocator, msgs, tools_json, no_think);
+    return fitHttpChatPromptToCtxWithEffort(allocator, tok, msgs, tools_json, ReasoningEffort.fromNoThink(no_think), max_ctx);
+}
+
+fn fitHttpChatPromptToCtxWithEffort(
+    allocator: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    msgs: []ChatMessage,
+    tools_json: []const []const u8,
+    effort: ReasoningEffort,
+    max_ctx: usize,
+) !FittedHttpPrompt {
+    var prompt_str = try formatChatPromptWithEffort(allocator, msgs, tools_json, effort);
     errdefer allocator.free(prompt_str);
     var prompt_ids = try tok.encode(allocator, prompt_str);
     errdefer allocator.free(prompt_ids);
@@ -618,11 +632,70 @@ fn fitHttpChatPromptToCtx(
 
         allocator.free(prompt_str);
         allocator.free(prompt_ids);
-        prompt_str = try formatChatPromptWithTools(allocator, msgs, tools_json, no_think);
+        prompt_str = try formatChatPromptWithEffort(allocator, msgs, tools_json, effort);
         prompt_ids = try tok.encode(allocator, prompt_str);
     }
 
     return .{ .prompt_str = prompt_str, .prompt_ids = prompt_ids, .orig_tokens = orig_tokens };
+}
+
+/// Expand any historical `<|image_pad|>` tokens in `prompt_ids_ptr` using each message's recorded
+/// `image_pad_count` so subsequent tool steps and follow-up turns match `Session.fed_tokens` 100%
+/// without invalidating KV/GDN cache or forgetting previously encoded images!
+fn expandHistoricalImagePads(
+    allocator: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    msgs: []const ChatMessage,
+    prompt_ids_ptr: *[]u32,
+    max_ctx: usize,
+) !void {
+    var counts: std.ArrayList(usize) = .empty;
+    defer counts.deinit(allocator);
+    var extra_total: usize = 0;
+    for (msgs) |m| {
+        if (std.mem.indexOf(u8, m.content, "<|image_pad|>") != null) {
+            const cnt: usize = if (m.image_pad_count > 1) m.image_pad_count else 1;
+            try counts.append(allocator, cnt);
+            if (cnt > 1) extra_total += cnt - 1;
+        }
+    }
+    if (extra_total == 0) return;
+    const cur = prompt_ids_ptr.*;
+    if (cur.len + extra_total >= max_ctx) return;
+
+    const pad_toks = tok.encode(allocator, "<|image_pad|>") catch return;
+    defer allocator.free(pad_toks);
+    const img_pad_id: u32 = if (pad_toks.len == 1) pad_toks[0] else 248056;
+
+    var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, cur.len + extra_total);
+    var occ: usize = 0;
+    for (cur) |tid| {
+        if (tid == img_pad_id and occ < counts.items.len) {
+            const cnt = counts.items[occ];
+            occ += 1;
+            for (0..cnt) |_| out.appendAssumeCapacity(img_pad_id);
+        } else {
+            out.appendAssumeCapacity(tid);
+        }
+    }
+    allocator.free(cur);
+    prompt_ids_ptr.* = try out.toOwnedSlice(allocator);
+}
+
+/// Returns true if an earlier turn in `prior_msgs` already called `plot_chart` with the same title
+/// or identical arguments JSON (prevents accidental replay of Turn 1's chart on Turn 2!).
+fn hasPriorPlotChart(prior_msgs: []const ChatMessage, title_opt: ?[]const u8, args_json: []const u8) bool {
+    for (prior_msgs) |m| {
+        if (!std.mem.eql(u8, m.role, "assistant")) continue;
+        if (std.mem.indexOf(u8, m.content, "<function=plot_chart>") == null) continue;
+        if (title_opt) |t| {
+            if (t.len > 0 and std.mem.indexOf(u8, m.content, t) != null) return true;
+        }
+        if (args_json.len > 8 and std.mem.indexOf(u8, m.content, args_json) != null) return true;
+    }
+    return false;
 }
 
 /// Unified resident inference session with exact token-prefix KV/GDN state caching.
@@ -2753,7 +2826,9 @@ pub fn runRepl(
     defer if (builtin.os.tag == .macos) {
         if (pending_img) |*p| p.deinit(allocator);
     };
-    const img_max_pixels: u32 = if (session.max_ctx >= 32768) (768 * 768) else (512 * 512);
+    // Crisp Retina-readable vision pixel budgets: ~1.05M px (e.g. 1248x832 = 1014 tok) on 16 GiB,
+    // ~1.57M px (e.g. 1568x992 = 1519 tok) on >=32K ctx Macs so screenshot text stays razor sharp!
+    const img_max_pixels: u32 = if (session.max_ctx >= 32768) 1_572_864 else 1_048_576;
 
     var prompt_buf: [80]u8 = undefined;
     while (true) {
@@ -4120,7 +4195,6 @@ pub fn decodeBase64Image(allocator: Allocator, raw_in: []const u8) !?[]u8 {
 /// Lazy native Metal VisionEncoder shared across HTTP `serve` requests (0 RAM until first image arrives!).
 const ServeVision = struct {
     enc: if (builtin.os.tag == .macos) ?vision.VisionEncoder else ?void = null,
-    tried: bool = false,
 
     fn deinit(self: *ServeVision) void {
         if (builtin.os.tag == .macos) {
@@ -4138,8 +4212,7 @@ const ServeVision = struct {
         prompt_ids_ptr: *[]u32,
     ) if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void {
         if (builtin.os.tag != .macos or !session.use_gpu or session.gpu_eng == null) return null;
-        if (self.enc == null and !self.tried) {
-            self.tried = true;
+        if (self.enc == null) {
             if (vision.discoverMmprojPath(allocator, io)) |mpath| {
                 defer allocator.free(mpath);
                 if (vision.VisionEncoder.init(allocator, io, &session.gpu_eng.?, mpath)) |ve| {
@@ -4149,11 +4222,13 @@ const ServeVision = struct {
                     std.debug.print("[airmind-serve] VisionEncoder init failed: {s}\n", .{@errorName(err)});
                 }
             } else {
-                std.debug.print("[airmind-serve] Image received, but mmproj-F16.gguf not found (run `airmind setup --mmproj`)\n", .{});
+                std.debug.print("[airmind-serve] Image received, but complete mmproj-F16.gguf not found (run `airmind setup --mmproj`)\n", .{});
             }
         }
         if (self.enc) |*ve| {
-            const max_px: u32 = if (session.max_ctx >= 32768) 784_000 else 400_000;
+            // Crisp Retina-readable pixel budgets: 1.05M px (~1248x832, 1014 tok) on 16K-24K ctx,
+            // 1.57M px (~1568x992, 1519 tok) on >=32K ctx so UI/code screenshots stay sharp!
+            const max_px: u32 = if (session.max_ctx >= 32768) 1_572_864 else 1_048_576;
             const emb = ve.encodeImageBytes(img_bytes, max_px) catch |err| {
                 std.debug.print("[airmind-serve] Image encode failed: {s}\n", .{@errorName(err)});
                 return null;
@@ -4186,7 +4261,7 @@ const ServeVision = struct {
                         }
                         gpu.setEmbeddingOverride(img_pos, emb.n_tokens, emb.data);
                     }
-                    std.debug.print("[airmind-serve] Encoded HTTP image ({d}x{d} -> {d} vision tokens)\n", .{ emb.grid_w * 32, emb.grid_h * 32, emb.n_tokens });
+                    std.debug.print("[airmind-serve] Encoded HTTP image ({d}x{d} -> {d} vision tokens)\n", .{ emb.img_w, emb.img_h, emb.n_tokens });
                     return emb;
                 }
             }
@@ -4754,6 +4829,12 @@ fn handleConnection(
         defer allocator.free(prompt_str);
         defer allocator.free(prompt_ids);
 
+        // Auto-restore (or persist once) static system+tools prefix cache BEFORE binding any vision embedding
+        // so static prefix restore never runs after image encoding or confuses turn logs!
+        if (is_chat) {
+            _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
+        }
+
         var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
         defer if (builtin.os.tag == .macos) {
             if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
@@ -4766,12 +4847,6 @@ fn handleConnection(
         if (prompt_ids.len >= session.max_ctx) {
             try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\"}}");
             return;
-        }
-
-        // Auto-restore (or persist once) static system+tools prefix cache so even the VERY FIRST `hello`
-        // after restarting `airmind serve` or opening a new `fx` session responds in ~1s!
-        if (is_chat) {
-            _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
         }
 
         const created: i64 = 1765000000 + @as(i64, @intCast(req_id));
@@ -5386,6 +5461,8 @@ fn handleAnthropicMessages(
     defer allocator.free(prompt_str);
     defer allocator.free(prompt_ids);
 
+    _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
+
     var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
     defer if (builtin.os.tag == .macos) {
         if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
@@ -5404,8 +5481,6 @@ fn handleAnthropicMessages(
         try sendJsonResponse(w, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt exceeds context window\"}}");
         return;
     }
-
-    _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
 
     const msg_id = try std.fmt.allocPrint(allocator, "msg_airmind_{d}", .{req_id});
     defer allocator.free(msg_id);
@@ -5824,13 +5899,14 @@ fn handleWebAgent(
     }
 
     if (use_tools) {
-        const web_hint = "Web UI note: You are running inside the AirMind Web UI. Tool `plot_chart` and fenced ```svg or ```html code blocks render directly as live visual charts/widgets inside the page—use `plot_chart` or fenced ```svg/```html instead of creating files unless the user explicitly asks to save a file.";
+        const web_hint = "Web UI note: You are running inside the AirMind Web UI. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly—do not call `plot_chart` or create files unless the user explicitly asks to save a file.";
         const asp = try agent.buildAgentSystemPrompt(allocator, web_hint);
         try msgs.append(allocator, .{ .role = "system", .content = asp });
     }
 
     var latest_img_bytes: ?[]u8 = null;
     defer if (latest_img_bytes) |ib| allocator.free(ib);
+    var latest_img_msg_idx: ?usize = null;
 
     for (msgs_val.array.items) |item| {
         if (item != .object) continue;
@@ -5845,13 +5921,16 @@ fn handleWebAgent(
         else
             "user";
         const ctext = if (item.object.get("content")) |cv| (if (cv == .string) cv.string else "") else "";
+        const hist_img_tokens = jsonUsize(item.object, "image_tokens", 0);
         var content_buf: std.ArrayList(u8) = .empty;
         errdefer content_buf.deinit(allocator);
+        var has_fresh_img = false;
         if (item.object.get("image_base64")) |iv| {
             if (iv == .string and iv.string.len > 0) {
                 if (try decodeBase64Image(allocator, iv.string)) |raw_bytes| {
                     if (latest_img_bytes) |old| allocator.free(old);
                     latest_img_bytes = raw_bytes;
+                    has_fresh_img = true;
                     try content_buf.appendSlice(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n");
                 }
             }
@@ -5880,10 +5959,12 @@ fn handleWebAgent(
                 }
             }
         }
+        if (has_fresh_img) latest_img_msg_idx = msgs.items.len;
         try msgs.append(allocator, .{
             .role = role,
             .content = try content_buf.toOwnedSlice(allocator),
             .tool_calls = try tcs_in.toOwnedSlice(allocator),
+            .image_pad_count = if (has_fresh_img) 0 else hist_img_tokens,
         });
     }
 
@@ -6005,13 +6086,22 @@ fn handleWebAgent(
         }
     };
 
+    const initial_msgs_len = msgs.items.len;
     var step_i: usize = 0;
     while (step_i < max_steps) : (step_i += 1) {
-        const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_slice, no_think, session.max_ctx);
+        const fitted = try fitHttpChatPromptToCtxWithEffort(allocator, session.tok, msgs.items, tools_slice, effort, session.max_ctx);
         const prompt_str = fitted.prompt_str;
         var prompt_ids = fitted.prompt_ids;
         defer allocator.free(prompt_str);
         defer allocator.free(prompt_ids);
+
+        // Expand any prior turn / step `<|image_pad|>` tokens to their exact vision token counts
+        // so `Session.fed_tokens` matches 100% with ZERO cache invalidation or repeated `Restored`!
+        try expandHistoricalImagePads(allocator, session.tok, msgs.items, &prompt_ids, session.max_ctx);
+
+        // Restore static prefix BEFORE encoding any fresh image so Turn 1 never logs `Restored` after
+        // image encode, and Turn 2+/Step 1+ hits `active_will_reuse == true` with ZERO disk restore!
+        _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
 
         var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
         defer if (builtin.os.tag == .macos) {
@@ -6024,8 +6114,22 @@ fn handleWebAgent(
                 active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
                 const tv1 = Io.Clock.awake.now(io);
                 const vis_ms = @as(f64, @floatFromInt(tv0.durationTo(tv1).nanoseconds)) / 1e6;
-                try w.print("event: vision\ndata: {{\"ms\":{d:.1}}}\n\n", .{vis_ms});
-                try w.flush();
+                if (builtin.os.tag == .macos) {
+                    if (active_img_emb) |emb| {
+                        if (latest_img_msg_idx) |idx| {
+                            msgs.items[idx].image_pad_count = emb.n_tokens;
+                        }
+                        try w.print(
+                            "event: vision\ndata: {{\"ms\":{d:.1},\"w\":{d},\"h\":{d},\"tokens\":{d}}}\n\n",
+                            .{ vis_ms, emb.img_w, emb.img_h, emb.n_tokens },
+                        );
+                        try w.flush();
+                    } else {
+                        try w.writeAll("event: error\ndata: {\"message\":\"Vision encoder unavailable: mmproj-F16.gguf is missing or incomplete. Run `airmind setup --mmproj` to finish downloading it, then retry.\"}\n\n");
+                        try w.flush();
+                        return;
+                    }
+                }
             }
         }
         if (prompt_ids.len >= session.max_ctx) {
@@ -6033,8 +6137,6 @@ fn handleWebAgent(
             try w.flush();
             return;
         }
-
-        _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
 
         var raw_reply: std.ArrayList(u8) = .empty;
         defer raw_reply.deinit(allocator);
@@ -6161,13 +6263,23 @@ fn handleWebAgent(
             try w.flush();
 
             // Emit structured chart data for inline interactive SVG rendering in Web UI!
+            // Guard against accidental replay of an identical `plot_chart` from an earlier turn.
             if (tool_ok and std.mem.eql(u8, tc.name, "plot_chart")) {
                 if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments_json, .{})) |pv| {
                     defer pv.deinit();
-                    try w.writeAll("event: chart\ndata: ");
-                    try writeJsonValue(w, pv.value);
-                    try w.writeAll("\n\n");
-                    try w.flush();
+                    const chart_title: ?[]const u8 = if (pv.value == .object)
+                        (if (pv.value.object.get("title")) |tv| (if (tv == .string) tv.string else null) else null)
+                    else
+                        null;
+                    if (hasPriorPlotChart(msgs.items[0..initial_msgs_len], chart_title, tc.arguments_json)) {
+                        allocator.free(tool_output);
+                        tool_output = try allocator.dupe(u8, "Note: This exact chart was already rendered in an earlier turn, so it was not duplicated. Proceed directly to answer the user's latest request.");
+                    } else {
+                        try w.writeAll("event: chart\ndata: ");
+                        try writeJsonValue(w, pv.value);
+                        try w.writeAll("\n\n");
+                        try w.flush();
+                    }
                 } else |_| {}
             }
 
@@ -6194,6 +6306,9 @@ fn handleWebAgent(
             try writeJsonString(hw, m.role);
             try hw.writeAll(",\"content\":");
             try writeJsonString(hw, m.content);
+            if (m.image_pad_count > 1) {
+                try hw.print(",\"image_tokens\":{d}", .{m.image_pad_count});
+            }
             if (m.tool_calls.len > 0) {
                 try hw.writeAll(",\"tool_calls\":[");
                 for (m.tool_calls, 0..) |tc, ti| {
@@ -6458,4 +6573,17 @@ test "decodeBase64Image handles raw base64 and data URIs with embedded whitespac
     const plain = (try decodeBase64Image(allocator, "aGVsbG8=")).?;
     defer allocator.free(plain);
     try std.testing.expectEqualStrings("hello", plain);
+}
+
+test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {
+    const prior = [_]ChatMessage{
+        .{ .role = "user", .content = "画一个btc的价格走势" },
+        .{
+            .role = "assistant",
+            .content = "<think>ok</think>\n<tool_call>\n<function=plot_chart>\n<parameter=title>\nBTC/USDT 7D Trend\n</parameter>\n</function>\n</tool_call>",
+        },
+        .{ .role = "tool", .content = "Chart rendered." },
+    };
+    try std.testing.expect(hasPriorPlotChart(&prior, "BTC/USDT 7D Trend", "{\"title\":\"BTC/USDT 7D Trend\"}"));
+    try std.testing.expect(!hasPriorPlotChart(&prior, "ETH/USDT 7D Trend", "{\"title\":\"ETH/USDT 7D Trend\"}"));
 }

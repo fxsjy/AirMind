@@ -987,7 +987,10 @@ function renderTurnEl(turn, idx) {
   if (turn.imageDataUrl) {
     const att = document.createElement('div');
     att.className = 'attach-strip';
-    att.innerHTML = `<img src="${turn.imageDataUrl}" alt="img"><div class="attach-info"><b>${esc(turn.imageName || 'image')}</b>${turn.visionMs ? `<br>Metal ViT · ${(turn.visionMs/1000).toFixed(2)}s` : ''}</div>`;
+    const visDetail = turn.visionInfo
+      ? `<br>${esc(turn.visionInfo)}`
+      : (turn.visionMs ? `<br>Metal ViT · ${(turn.visionMs/1000).toFixed(2)}s` : '');
+    att.innerHTML = `<img src="${turn.imageDataUrl}" alt="img"><div class="attach-info"><b>${esc(turn.imageName || 'image')}</b>${visDetail}</div>`;
     pr.appendChild(att);
   }
   wrap.appendChild(pr);
@@ -1068,6 +1071,7 @@ function renderActiveSession() {
   const s = getActiveSession();
   const col = $('docCol');
   col.innerHTML = '';
+  col.dataset.sessionId = s ? s.id : '';
   if (!s) return;
   s.turns.forEach((t, i) => col.appendChild(renderTurnEl(t, i)));
   $('docScroll').scrollTop = $('docScroll').scrollHeight;
@@ -1146,7 +1150,13 @@ async function submitFrom(which) {
   sess.turns.push(turn);
   showView('doc');
   renderSessionList();
-  renderActiveSession();
+  const col = $('docCol');
+  if (col.dataset.sessionId === sess.id && col.children.length === sess.turns.length - 1) {
+    col.appendChild(renderTurnEl(turn, sess.turns.length - 1));
+    $('docScroll').scrollTop = $('docScroll').scrollHeight;
+  } else {
+    renderActiveSession();
+  }
 
   // Reuse full server wireMsgs (includes exact tool_calls & tool results!) so Turn 2+ hits 100% KV/GDN prefix cache!
   const payloadMsgs = Array.isArray(sess.wireMsgs) ? sess.wireMsgs.slice() : [];
@@ -1247,6 +1257,10 @@ async function submitFrom(which) {
       while ((nl = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, nl).replace(/\r$/, '');
         buf = buf.slice(nl + 1);
+        if (!line) {
+          curEvent = 'message';
+          continue;
+        }
         if (line.startsWith('event:')) {
           curEvent = line.slice(6).trim();
         } else if (line.startsWith('data:')) {
@@ -1256,6 +1270,9 @@ async function submitFrom(which) {
           try { d = JSON.parse(raw); } catch { continue; }
           if (curEvent === 'vision') {
             turn.visionMs = d.ms;
+            if (d.w && d.h && d.tokens) {
+              turn.visionInfo = `Metal ViT · ${d.w}×${d.h} (${d.tokens} tok · ${(d.ms/1000).toFixed(2)}s)`;
+            }
             turn.statusText = 'Prefilling context...';
             scheduleRender(true);
           } else if (curEvent === 'prefill') {

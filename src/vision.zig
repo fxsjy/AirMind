@@ -158,6 +158,15 @@ pub const VisionEncoder = struct {
     p_attn_full: *c.MtlPipe,
 
     pub fn init(allocator: Allocator, io: Io, eng: *metal.MetalEngine, mmproj_path: []const u8) !VisionEncoder {
+        // Reject incomplete aria2c downloads before mmap'ing zero-filled sparse weights!
+        if (std.fmt.allocPrint(allocator, "{s}.aria2", .{mmproj_path})) |aria_path| {
+            defer allocator.free(aria_path);
+            if (Io.Dir.cwd().access(io, aria_path, .{})) |_| {
+                std.debug.print("[airmind-vision] Incomplete mmproj detected ({s}.aria2 exists). Run `airmind setup --mmproj` to finish downloading.\n", .{mmproj_path});
+                return error.IncompleteMmproj;
+            } else |_| {}
+        } else |_| {}
+
         var model = gguf.GgufModel.init(allocator);
         errdefer model.deinit(io);
         try model.addFile(io, mmproj_path);
@@ -233,6 +242,25 @@ pub const VisionEncoder = struct {
         const p_attn_full = c.mtl_pipe_create(ctx, "k_vit_attn_full") orelse return error.MetalPipelineFailed;
         errdefer c.mtl_pipe_free(p_attn_full);
 
+        const off_mm2_w = try tensorOff(&model, data_base, "mm.2.weight");
+        const off_pos_emb = data_base + pos_info.rel_offset;
+        // Sanity-check that weights are not zero-filled (e.g., interrupted pre-allocated download without .aria2 marker)
+        for ([_]u64{ off_pos_emb, off_mm2_w }) |chk_off| {
+            if (chk_off + 128 <= shard.bytes.len) {
+                var any_nz = false;
+                for (shard.bytes[@intCast(chk_off) .. @intCast(chk_off + 128)]) |b| {
+                    if (b != 0) {
+                        any_nz = true;
+                        break;
+                    }
+                }
+                if (!any_nz) {
+                    std.debug.print("[airmind-vision] Corrupted/incomplete mmproj ({s}: zero-filled weights). Re-run `airmind setup --mmproj`.\n", .{mmproj_path});
+                    return error.IncompleteMmproj;
+                }
+            }
+        }
+
         const ws_bytes = c.mtl_recommended_working_set(ctx);
         const low_ram_mode = ws_bytes < (@as(u64, 16) * 1024 * 1024 * 1024);
 
@@ -257,12 +285,12 @@ pub const VisionEncoder = struct {
             .off_patch_w0 = try tensorOff(&model, data_base, "v.patch_embd.weight"),
             .off_patch_w1 = try tensorOff(&model, data_base, "v.patch_embd.weight.1"),
             .off_patch_b = try tensorOff(&model, data_base, "v.patch_embd.bias"),
-            .off_pos_emb = data_base + pos_info.rel_offset,
+            .off_pos_emb = off_pos_emb,
             .off_post_ln_w = try tensorOff(&model, data_base, "v.post_ln.weight"),
             .off_post_ln_b = try tensorOff(&model, data_base, "v.post_ln.bias"),
             .off_mm0_w = try tensorOff(&model, data_base, "mm.0.weight"),
             .off_mm0_b = try tensorOff(&model, data_base, "mm.0.bias"),
-            .off_mm2_w = try tensorOff(&model, data_base, "mm.2.weight"),
+            .off_mm2_w = off_mm2_w,
             .off_mm2_b = try tensorOff(&model, data_base, "mm.2.bias"),
             .layers = layers,
             .p_patch_pos = p_patch_pos,
@@ -469,6 +497,18 @@ pub const VisionEncoder = struct {
     }
 };
 
+fn isCompleteMmprojFile(allocator: Allocator, io: Io, path: []const u8) bool {
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    if (std.fmt.allocPrint(allocator, "{s}.aria2", .{path})) |aria| {
+        defer allocator.free(aria);
+        if (Io.Dir.cwd().access(io, aria, .{})) |_| {
+            std.debug.print("[airmind-vision] Skipping incomplete {s} (.aria2 present; run `airmind setup --mmproj` to resume)\n", .{path});
+            return false;
+        } else |_| {}
+    } else |_| {}
+    return true;
+}
+
 /// Discover `mmproj-F16.gguf` (or `mmproj-BF16.gguf`) in `./models/`, `$AIRMIND_HOME/models/`, or `~/.airmind/models/`.
 pub fn discoverMmprojPath(allocator: Allocator, io: Io) ?[]u8 {
     const subpaths = [_][]const u8{
@@ -479,7 +519,7 @@ pub fn discoverMmprojPath(allocator: Allocator, io: Io) ?[]u8 {
     };
     for (subpaths) |sub| {
         const local = std.fmt.allocPrint(allocator, "models/{s}", .{sub}) catch continue;
-        if (Io.Dir.cwd().access(io, local, .{})) |_| return local else |_| allocator.free(local);
+        if (isCompleteMmprojFile(allocator, io, local)) return local else allocator.free(local);
     }
     const global_root: ?[]u8 = blk: {
         if (std.c.getenv("AIRMIND_HOME")) |ah| {
@@ -496,7 +536,7 @@ pub fn discoverMmprojPath(allocator: Allocator, io: Io) ?[]u8 {
         defer allocator.free(gr);
         for (subpaths) |sub| {
             const full = std.fmt.allocPrint(allocator, "{s}/{s}", .{ gr, sub }) catch continue;
-            if (Io.Dir.cwd().access(io, full, .{})) |_| return full else |_| allocator.free(full);
+            if (isCompleteMmprojFile(allocator, io, full)) return full else allocator.free(full);
         }
     }
     return null;

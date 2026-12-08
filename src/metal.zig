@@ -2892,7 +2892,17 @@ pub const MetalEngine = struct {
         // 0a. CPU lazy token_embd lookup (1 row = 1,152 bytes -> replicate across 4 HC streams in shared buf_res_hc!)
         {
             const res_ptr: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_res_hc)));
-            quant.dequantizeRow(self.tok_embd_cpu.ggml_type, self.tok_embd_cpu.rowBytes(token_id), res_ptr[0..n_embd]);
+            var used_ov = false;
+            if (self.embed_override) |ov| {
+                if (pos >= ov.start_pos and pos < ov.start_pos + ov.n_tokens) {
+                    const oi = pos - ov.start_pos;
+                    @memcpy(res_ptr[0..n_embd], ov.data[oi * n_embd ..][0..n_embd]);
+                    used_ov = true;
+                }
+            }
+            if (!used_ov) {
+                quant.dequantizeRow(self.tok_embd_cpu.ggml_type, self.tok_embd_cpu.rowBytes(token_id), res_ptr[0..n_embd]);
+            }
             for (1..hc_mult) |s| {
                 @memcpy(res_ptr[s * n_embd ..][0..n_embd], res_ptr[0..n_embd]);
             }
@@ -3753,7 +3763,18 @@ pub const MetalEngine = struct {
             for (0..M) |m| {
                 const tok_id = tokens[m];
                 const dst_m = res_ptr + m * hc_dim;
-                quant.dequantizeRow(self.tok_embd_cpu.ggml_type, self.tok_embd_cpu.rowBytes(tok_id), dst_m[0..n_embd]);
+                const abs_pos = base_pos + m;
+                var used_ov = false;
+                if (self.embed_override) |ov| {
+                    if (abs_pos >= ov.start_pos and abs_pos < ov.start_pos + ov.n_tokens) {
+                        const oi = abs_pos - ov.start_pos;
+                        @memcpy(dst_m[0..n_embd], ov.data[oi * n_embd ..][0..n_embd]);
+                        used_ov = true;
+                    }
+                }
+                if (!used_ov) {
+                    quant.dequantizeRow(self.tok_embd_cpu.ggml_type, self.tok_embd_cpu.rowBytes(tok_id), dst_m[0..n_embd]);
+                }
                 for (1..hc_mult) |s| {
                     @memcpy(dst_m[s * n_embd ..][0..n_embd], dst_m[0..n_embd]);
                 }

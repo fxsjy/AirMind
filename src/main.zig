@@ -660,13 +660,23 @@ pub fn main(init: std.process.Init) !void {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
 
         if (builtin.os.tag == .macos and use_gpu) {
-            const enable_mtp = (use_spec and mtp_k > 0);
+            const dflash2_path = if (use_spec) airmind.dflash2.findDefaultModelPath(gpa) else null;
+            defer if (dflash2_path) |p| gpa.free(p);
+            // Skip loading blk.40 MTP (~305-550 MiB) when DFlash2 is present so 16 GiB Macs never double-pay!
+            const enable_mtp = (use_spec and mtp_k > 0 and dflash2_path == null);
             var eng = try airmind.metal.MetalEngine.init(gpa, &gguf_model, cfg, max_ctx, enable_mtp, prompt_ids.len, cache_mb);
             defer eng.deinit();
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
             try eng.initMtpShortlist(&tok);
+            if (dflash2_path) |df_path| {
+                if (eng.exp_cache == null) {
+                    eng.loadDFlash2(io, df_path) catch |err| {
+                        std.debug.print("[airmind-dflash2] Failed to load {s}: {s}\n", .{ df_path, @errorName(err) });
+                    };
+                }
+            }
             const load_ms = @as(f64, @floatFromInt(t_load_start.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
             std.debug.print(
                 "[airmind-metal] Ready in {d:.1}ms: {d} layers ({d} GDN + {d} QSA), ctx={d}, prompt_tokens={d}\n",
@@ -798,6 +808,7 @@ pub fn main(init: std.process.Init) !void {
 
             const t_dec_start = Io.Clock.awake.now(io);
             var cur_tok: u32 = if (greedy) first_next_id else try samp.sample(gpa, last_logits);
+            var dflash_al_ema: f32 = 4.5;
 
             while (gen_count < max_tokens) {
                 if (cur_tok == tok.eos_id or (tok.im_end_id != null and cur_tok == tok.im_end_id.?)) break;
@@ -814,15 +825,27 @@ pub fn main(init: std.process.Init) !void {
                 const max_d: usize = @min(@as(usize, airmind.metal.MAX_BATCH - 1), max_tokens - gen_count);
                 var n_draft: usize = 0;
                 var used_ngram = false;
-                if (use_spec and max_d > 0 and (greedy or (mtp_k > 0 and eng.mtp != null))) {
+                var used_dflash = false;
+                if (use_spec and eng.hasDFlash2() and max_d >= 2) {
+                    // Sweet spot on Apple Silicon unified memory (Qwen4 256-expert MoE):
+                    // `w=3 (M=4)` keeps unique MoE experts ~22/layer (~28ms verify) + ~2.5ms causal B=4 DFlash2 draft -> 85-100+ tok/s!
+                    // Drops to `w=2 (M=3, 25ms)` on low-acceptance creative prose to prevent regression.
+                    const target_w: usize = if (dflash_al_ema >= 2.2) 3 else 2;
+                    n_draft = @min(max_d, target_w);
+                    const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
+                    gpu_draft_s += dt_df;
+                    gpu_dec_s += dt_df;
+                    used_dflash = true;
+                } else if (use_spec and max_d > 0 and (greedy or (mtp_k > 0 and eng.mtp != null))) {
                     // Hybrid strong N-gram (min 3-gram when MTP is active so noisy 2-grams don't preempt blk.40!) + Confidence-gated Adaptive blk.40 MTP (k=1..3)!
                     const min_ng: usize = if (mtp_k > 0 and eng.mtp != null) 3 else 2;
-                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng);
+                    const max_mtp_d: usize = @min(max_d, 3);
+                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_mtp_d], min_ng);
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (mtp_k > 0 and eng.mtp != null) {
-                        const adaptive_max: usize = @min(max_d, if (mtp_k == 2) 3 else mtp_k);
+                        const adaptive_max: usize = @min(max_mtp_d, if (mtp_k == 2) 3 else mtp_k);
                         const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, mtp_k >= 2);
                         gpu_draft_s += mr.gpu_seconds;
                         gpu_dec_s += mr.gpu_seconds;
@@ -871,9 +894,12 @@ pub fn main(init: std.process.Init) !void {
                     }
                     spec_accepted += n_match;
 
-                    // Keep blk.40 MTP KV cache & trunk hidden state synced for next round!
+                    // Keep DFlash2 KV ring / blk.40 MTP KV cache & trunk hidden state synced for next round!
                     const n_consumed = 1 + n_match;
-                    if (used_ngram and eng.mtp != null) {
+                    if (used_dflash) {
+                        eng.commitDFlash2Taps(n_consumed, pre_pos);
+                        dflash_al_ema = dflash_al_ema * 0.75 + @as(f32, @floatFromInt(n_consumed)) * 0.25;
+                    } else if (used_ngram and eng.mtp != null) {
                         const dt_f = eng.mtpFeedKvBatch(draft_buf[0..n_consumed], pre_pos);
                         gpu_draft_s += dt_f;
                         gpu_dec_s += dt_f;
@@ -1253,10 +1279,26 @@ pub fn main(init: std.process.Init) !void {
         var tok = try airmind.tokenizer.Tokenizer.fromGguf(gpa, &gguf_model);
         defer tok.deinit();
 
-        const enable_mtp = (use_spec and mtp_k > 0);
+        const has_dflash2_file = if (use_spec and builtin.os.tag == .macos) blk: {
+            if (airmind.dflash2.findDefaultModelPath(gpa)) |p| {
+                gpa.free(p);
+                break :blk true;
+            }
+            break :blk false;
+        } else false;
+        // Skip loading blk.40 MTP (~305-550 MiB) when DFlash2 is present so 16 GiB Macs never double-pay!
+        const enable_mtp = (use_spec and mtp_k > 0 and !has_dflash2_file);
         boot_spin.setPhase(1);
         var session = try airmind.server.Session.init(gpa, &gguf_model, &tok, cfg, max_ctx, use_gpu, n_threads, enable_mtp, cache_mb, turbo_mode);
         defer session.deinit();
+        if (use_spec and has_dflash2_file) session.tryLoadDFlash2(io);
+
+        // When constrained memory forces NVMe streaming mode (15-18 tok/s), disable <think> in REPL by default
+        // unless the user explicitly passed `--think` / `--low-think` / `--deep` / `--think-budget`.
+        if (!is_serve and !effort_explicit and session.isStreamingMode()) {
+            effort = .off;
+            think_budget = 0;
+        }
 
         if (do_warmup) {
             boot_spin.setPhase(2);
@@ -1264,14 +1306,16 @@ pub fn main(init: std.process.Init) !void {
         }
         boot_spin.stop();
         const boot_ms = @as(f64, @floatFromInt(t_boot0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+        const spec_label: []const u8 = if (session.hasDFlash2()) "dflash2" else if (enable_mtp) "mtp" else "off";
         std.debug.print(
-            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}, shards={d}\n" ++
-                "[airmind] Resident engine ready in {d:.1}ms (warmed={any}, ctx={d}, mtp={any})\n",
+            "[airmind] Host: {d} GiB RAM, {d} P-cores | auto-config: ctx={d}, max_tokens={d}, spec={s}, think={s}{s}, shards={d}\n" ++
+                "[airmind] Resident engine ready in {d:.1}ms (warmed={any}, ctx={d}, mtp={any}, dflash2={any})\n",
             .{
                 host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
-                if (enable_mtp) "on" else "off", effort.label(),
+                spec_label, effort.label(),
+                if (!is_serve and !effort_explicit and session.isStreamingMode()) " (streaming)" else "",
                 model_paths.items.len,
-                boot_ms, do_warmup, max_ctx, enable_mtp,
+                boot_ms, do_warmup, max_ctx, enable_mtp, session.hasDFlash2(),
             },
         );
 

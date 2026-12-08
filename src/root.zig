@@ -10,6 +10,7 @@ pub const agent = @import("agent.zig");
 pub const server = @import("server.zig");
 pub const metal = if (builtin.os.tag == .macos) @import("metal.zig") else void;
 pub const vision = if (builtin.os.tag == .macos) @import("vision.zig") else void;
+pub const dflash2 = if (builtin.os.tag == .macos) @import("dflash2.zig") else void;
 
 test {
     _ = gguf;

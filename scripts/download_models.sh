@@ -104,17 +104,25 @@ download_mmproj() {
     850000000
 }
 
+download_dflash2() {
+  fetch \
+    "https://huggingface.co/ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF/resolve/main/Qwen4-35B-A3B-ik_llama-DFlash2-Q8_0.gguf" \
+    "models/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" \
+    420000000
+}
+
 case "$MODE" in
   auto)
     RAM_GIB="$(detect_ram_gib)"
     if (( RAM_GIB <= 18 )); then
-      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing IQ2_XXS (full-resident) + vision mmproj..."
+      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing IQ2_XXS (full-resident) + vision mmproj + DFlash2 drafter..."
       download_iq2
     else
-      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing 4-bit IQ4_XS + vision mmproj..."
+      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing 4-bit IQ4_XS + vision mmproj + DFlash2 drafter..."
       download_iq4
     fi
     download_mmproj
+    download_dflash2
     ;;
   iq2)
     download_iq2
@@ -125,13 +133,17 @@ case "$MODE" in
   mmproj|vision)
     download_mmproj
     ;;
+  dflash2)
+    download_dflash2
+    ;;
   all)
     download_iq2
     download_iq4
     download_mmproj
+    download_dflash2
     ;;
   *)
-    echo "Usage: $0 {auto|iq2|iq4|mmproj|all}"
+    echo "Usage: $0 {auto|iq2|iq4|mmproj|dflash2|all}"
     exit 1
     ;;
 esac

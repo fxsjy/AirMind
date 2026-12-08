@@ -5,6 +5,7 @@ const quant = @import("quant.zig");
 const tables = @import("quant_tables.zig");
 const qwen4 = @import("qwen4.zig");
 const expert_cache = @import("expert_cache.zig");
+const dflash2_mod = @import("dflash2.zig");
 const tokenizer = @import("tokenizer.zig");
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
@@ -269,7 +270,7 @@ const MoeReduceParams = extern struct { n_embd: u32, M: u32 };
 const SiluMulParams = extern struct { n_ff: u32, M: u32 };
 const HcMeanParams = extern struct { n_embd: u32, M: u32 };
 
-pub const MAX_BATCH: usize = 4; // Speculative verify max batch (M <= 4)
+pub const MAX_BATCH: usize = 8; // Speculative verify max batch (M <= 8 for DFlash2 / MTP)
 pub const PREFILL_CHUNK: usize = 1024; // Large chunk amortizes MoE 256-expert weight reads on 24GB/48GB+ Macs!
 
 const PipeKey = struct {
@@ -319,6 +320,11 @@ const PipeKind = struct {
     const moe_down_dedup_m4: u8 = 33;
     // Zero-extra-weight-RAM shortlist LM Head for fast blk.40 MTP drafting
     const matvec_shortlist: u8 = 34;
+    // Single-weight-pass M <= 8 kernels for DFlash2 M=8 verification
+    const matmul_kquant_m8: u8 = 35;
+    const matmul_hc_combine_m8: u8 = 36;
+    const moe_gate_up_dedup_m8: u8 = 37;
+    const moe_down_dedup_m8: u8 = 38;
 };
 
 const MoeDedupM4Params = extern struct { M: u32, k_used: u32 };
@@ -418,6 +424,7 @@ pub const MetalEngine = struct {
     buf_mtp_shortlist: ?*c.MtlBuf = null,
     mtp_shortlist_ids: []u32 = &.{},
     p_mtp_shortlist: ?*c.MtlPipe = null,
+    dflash2: ?dflash2_mod.DFlash2Drafter = null,
     buf_x_trans: *c.MtlBuf,
     p_mtp_prep_eh: *c.MtlPipe,
     p_mtp_prep_eh_b: *c.MtlPipe,
@@ -534,6 +541,10 @@ pub const MetalEngine = struct {
     p_argmax_b_s2: *c.MtlPipe,
     p_moe_group_experts: *c.MtlPipe,
     p_moe_dedup_m4: *c.MtlPipe,
+    p_moe_dedup_m8: *c.MtlPipe,
+    p_transpose_m8: *c.MtlPipe,
+    p_q8_matmul_m4: *c.MtlPipe,
+    p_q8_matmul_m8: *c.MtlPipe,
     p_moe_gather_x_f16: *c.MtlPipe,
     p_moe_reduce_hc_grp: *c.MtlPipe,
     p_silu_mul_b: *c.MtlPipe,
@@ -1176,6 +1187,10 @@ pub const MetalEngine = struct {
             .p_argmax_b_s2 = try makePipe(ctx, "k_argmax_batch_s2"),
             .p_moe_group_experts = try makePipe(ctx, "k_moe_group_experts"),
             .p_moe_dedup_m4 = try makePipe(ctx, "k_moe_dedup_m4"),
+            .p_moe_dedup_m8 = try makePipe(ctx, "k_moe_dedup_m8"),
+            .p_transpose_m8 = try makePipe(ctx, "k_transpose_m8"),
+            .p_q8_matmul_m4 = try makePipe(ctx, "k_dflash2_q8_m4"),
+            .p_q8_matmul_m8 = try makePipe(ctx, "k_dflash2_q8_m8"),
             .p_moe_gather_x_f16 = try makePipe(ctx, "k_moe_gather_x_f16"),
             .p_moe_reduce_hc_grp = try makePipe(ctx, "k_moe_reduce_hc_grouped"),
             .p_silu_mul_b = try makePipe(ctx, "k_silu_mul_batch"),
@@ -1378,6 +1393,10 @@ pub const MetalEngine = struct {
             PipeKind.moe_gate_up_dedup_m4 => "k_moe_gate_up_dedup_m4",
             PipeKind.moe_down_dedup_m4 => "k_moe_down_combine_dedup_m4",
             PipeKind.matvec_shortlist => "k_matvec_shortlist",
+            PipeKind.matmul_kquant_m8 => "k_matmul_kquant_m8",
+            PipeKind.matmul_hc_combine_m8 => "k_matmul_hc_combine_m8",
+            PipeKind.moe_gate_up_dedup_m8 => "k_moe_gate_up_dedup_m8",
+            PipeKind.moe_down_dedup_m8 => "k_moe_down_combine_dedup_m8",
             else => unreachable,
         };
         const pipe = c.mtl_pipe_create_spec(self.ctx, name, fc0, fc1) orelse @panic("Metal specialized pipeline failed");
@@ -1658,6 +1677,7 @@ pub const MetalEngine = struct {
 
         self.pos = pos;
         self.bank = 0;
+        if (self.dflash2) |*df| df.reset();
         @memcpy(self.tok_history[0..pos], snap.tok_history[0..pos]);
         @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_ple_conv_hist[0])))[0..snap.ple_conv_hist.len], snap.ple_conv_hist);
         @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_conv_hist[0])))[0..snap.gdn_conv_hist.len], snap.gdn_conv_hist);
@@ -1714,6 +1734,7 @@ pub const MetalEngine = struct {
     pub fn reset(self: *MetalEngine) void {
         self.pos = 0;
         self.bank = 0;
+        if (self.dflash2) |*df| df.reset();
         const hc_dim = self.cfg.hc_mult * self.cfg.n_embd;
         const key_dim = self.cfg.ssm_state_size * self.cfg.ssm_n_k_heads;
         const val_dim = self.cfg.ssm_state_size * self.cfg.ssm_n_v_heads;
@@ -1770,6 +1791,10 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_transpose_m4);
         c.mtl_pipe_free(self.p_moe_group_experts);
         c.mtl_pipe_free(self.p_moe_dedup_m4);
+        c.mtl_pipe_free(self.p_moe_dedup_m8);
+        c.mtl_pipe_free(self.p_transpose_m8);
+        c.mtl_pipe_free(self.p_q8_matmul_m4);
+        c.mtl_pipe_free(self.p_q8_matmul_m8);
         c.mtl_pipe_free(self.p_moe_gather_x_f16);
         c.mtl_pipe_free(self.p_moe_reduce_hc_grp);
         c.mtl_pipe_free(self.p_silu_mul_b);
@@ -1784,6 +1809,7 @@ pub const MetalEngine = struct {
         c.mtl_buf_free(self.buf_mtp_kv_v);
         if (self.buf_mtp_shortlist) |b| c.mtl_buf_free(b);
         if (self.mtp_shortlist_ids.len > 0) self.allocator.free(self.mtp_shortlist_ids);
+        if (self.dflash2) |*df| df.deinit();
         c.mtl_buf_free(self.buf_x_trans);
         c.mtl_buf_free(self.buf_moe_sh_up);
         c.mtl_buf_free(self.buf_moe_sh_down);
@@ -2587,6 +2613,11 @@ pub const MetalEngine = struct {
         }
 
         self.encodeHcMix(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, true);
+        if (self.dflash2) |*df| {
+            if (df.tapIndexForLayer(il)) |ti| {
+                df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), 1);
+            }
+        }
 
         if (lg.is_recr) {
             const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
@@ -2897,6 +2928,9 @@ pub const MetalEngine = struct {
             }
         }
 
+        if (self.dflash2) |*df| {
+            df.encodeIngestTaps(@ptrCast(enc), 1, pos);
+        }
         gpu_s += c.mtl_enc_commit_and_wait(enc);
         self.pos = pos + 1;
 
@@ -3197,6 +3231,11 @@ pub const MetalEngine = struct {
 
         // Attention HC mix via hardware simdgroup_matrix!
         self.encodeHcMixSgm(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, M_u);
+        if (self.dflash2) |*df| {
+            if (df.tapIndexForLayer(il)) |ti| {
+                df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), M_u);
+            }
+        }
 
         if (lg.is_recr) {
             const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
@@ -3491,6 +3530,9 @@ pub const MetalEngine = struct {
             c.mtl_enc_run(enc, self.p_argmax_s2, &a2b, &a2o, 3, null, 0, 1, 1, 1, 256, 1, 1);
         }
 
+        if (self.dflash2) |*df| {
+            df.encodeIngestTaps(@ptrCast(enc), M, base_pos);
+        }
         gpu_s += c.mtl_enc_commit_and_wait(enc);
         self.bank = dst_bank;
         self.pos = base_pos + M;
@@ -3739,6 +3781,11 @@ pub const MetalEngine = struct {
             }
 
             self.encodeHcMixBatch(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, true, M_u);
+            if (self.dflash2) |*df| {
+                if (df.tapIndexForLayer(il)) |ti| {
+                    df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), M_u);
+                }
+            }
 
             if (lg.is_recr) {
                 const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
@@ -3853,22 +3900,22 @@ pub const MetalEngine = struct {
 
                 if (self.exp_cache != null) {
                     self.encodeStreamedGroupedMoe(&enc, &gpu_s, il, M_u);
-                } else if (M_u <= 4 and @intFromEnum(lg.moe_gate_exps.ggml_type) == 23 and @intFromEnum(lg.moe_up_exps.ggml_type) == 23) {
-                    // Ultra-fast Deduplicated Small-M MoE (0 extra RAM, reuses buf_moe_exp_cnt/off/packed & buf_x_trans):
-                    // Pre-transposes cur[M][2048] -> cur_T[2048] float4 (2us), then reads each UNIQUE expert ONCE!
+                } else if (M_u <= 8 and @intFromEnum(lg.moe_gate_exps.ggml_type) == 23 and @intFromEnum(lg.moe_up_exps.ggml_type) == 23) {
+                    // Ultra-fast Deduplicated Small-M MoE (M <= 4 uses half4 X_T, M = 5..8 uses interleaved half4[2] X_T + uint2 masks):
+                    const is_m8 = (M_u > 4);
                     {
                         const tp = TransParams{ .cols = n_embd_u, .M = M_u };
                         const tbufs_tr = [_]*c.MtlBuf{ self.buf_cur, self.buf_x_trans };
                         const toffs_tr = [_]u64{ 0, 0 };
-                        c.mtl_enc_run(enc, self.p_transpose_m4, &tbufs_tr, &toffs_tr, 2, &tp, @sizeOf(TransParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+                        c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs_tr, &toffs_tr, 2, &tp, @sizeOf(TransParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
 
                         const dp = MoeDedupM4Params{ .M = M_u, .k_used = @intCast(cfg.n_expert_used) };
                         const dbufs = [_]*c.MtlBuf{ self.buf_moe_top_idx, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed };
                         const doffs = [_]u64{ 0, 0, 0, 0 };
-                        c.mtl_enc_run(enc, self.p_moe_dedup_m4, &dbufs, &doffs, 4, &dp, @sizeOf(MoeDedupM4Params), 1, 1, 1, 32, 1, 1);
+                        c.mtl_enc_run(enc, if (is_m8) self.p_moe_dedup_m8 else self.p_moe_dedup_m4, &dbufs, &doffs, 4, &dp, @sizeOf(MoeDedupM4Params), 1, 1, 1, 32, 1, 1);
                     }
                     {
-                        const pipe_gu = self.getSpecPipe(PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
+                        const pipe_gu = self.getSpecPipe(if (is_m8) PipeKind.moe_gate_up_dedup_m8 else PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
                         const gup = MoeGateUpDedupM4Params{
                             .n_embd = n_embd_u,
                             .n_ff = @intCast(cfg.n_ff_exp),
@@ -3880,7 +3927,8 @@ pub const MetalEngine = struct {
                         };
                         const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_x_trans, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
                         const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0 };
-                        c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 7, &gup, @sizeOf(MoeGateUpDedupM4Params), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
+                        const gu_grid_x: u32 = if (is_m8) (@as(u32, @intCast(cfg.n_ff_exp)) + 1) / 2 else (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4;
+                        c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 7, &gup, @sizeOf(MoeGateUpDedupM4Params), gu_grid_x, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
                     }
                     {
                         const sbp = BatchShExpParams{
@@ -3895,7 +3943,7 @@ pub const MetalEngine = struct {
                         c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
                     }
                     {
-                        const pipe_dn = self.getSpecPipe(PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
+                        const pipe_dn = self.getSpecPipe(if (is_m8) PipeKind.moe_down_dedup_m8 else PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
                         const dnp = MoeDownDedupM4Params{
                             .n_ff = @intCast(cfg.n_ff_exp),
                             .n_embd = n_embd_u,
@@ -3906,7 +3954,8 @@ pub const MetalEngine = struct {
                         };
                         const dbufs = [_]*c.MtlBuf{ lg.moe_down_exps.buf, lg.moe_down_shexp.buf, self.buf_moe_act, self.buf_moe_sh_act, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_top_w, self.buf_moe_sh_gate, self.buf_hc_inject, self.buf_res_hc, self.buf_tables };
                         const doffs = [_]u64{ lg.moe_down_exps.offset, lg.moe_down_shexp.offset, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                        c.mtl_enc_run(enc, pipe_dn, &dbufs, &doffs, 12, &dnp, @sizeOf(MoeDownDedupM4Params), (n_embd_u + 7) / 8, 1, 1, 64, 1, 1);
+                        const dn_grid_x: u32 = if (is_m8) (n_embd_u + 3) / 4 else (n_embd_u + 7) / 8;
+                        c.mtl_enc_run(enc, pipe_dn, &dbufs, &doffs, 12, &dnp, @sizeOf(MoeDownDedupM4Params), dn_grid_x, 1, 1, 64, 1, 1);
                     }
                 } else {
                     const mgup = MoeGateUpParams{
@@ -4198,8 +4247,9 @@ pub const MetalEngine = struct {
                     };
                     if (cp >= 0x4E00 and cp <= 0x9FFF) {
                         has_cjk = true;
-                    } else if ((cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFF00 and cp <= 0xFFEF) or cp == 0x2014 or cp == 0x2026) {
-                        // CJK punctuation
+                    } else if ((cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFF00 and cp <= 0xFFEF) or (cp >= 0x2000 and cp <= 0x27FF)) {
+                        // CJK punctuation, dashes, arrows, math, box-drawing (e.g. `───`), bullets
+                        if (cp >= 0x2500 and cp <= 0x27FF) has_cjk = true;
                     } else {
                         only_cjk_or_punct = false;
                     }
@@ -4231,6 +4281,42 @@ pub const MetalEngine = struct {
         self.buf_mtp_shortlist = mbuf;
         self.mtp_shortlist_ids = owned;
         self.p_mtp_shortlist = self.getSpecPipe(PipeKind.matvec_shortlist, @intFromEnum(self.output.ggml_type), 0);
+    }
+
+    pub fn loadDFlash2(self: *MetalEngine, io: std.Io, gguf_path: []const u8) !void {
+        if (self.dflash2) |*old| old.deinit();
+        self.dflash2 = try dflash2_mod.DFlash2Drafter.init(self.allocator, io, @ptrCast(self.ctx), gguf_path, self.cfg.n_vocab, self.maxPrefillChunk());
+    }
+
+    pub inline fn hasDFlash2(self: *const MetalEngine) bool {
+        return self.dflash2 != null;
+    }
+
+    pub fn commitDFlash2Taps(self: *MetalEngine, n_commit: usize, base_pos: usize) void {
+        if (self.dflash2) |*df| {
+            df.queueCommit(n_commit, base_pos);
+        }
+    }
+
+    /// Draft 7 speculative tokens in parallel using DFlash2 (block_size=8, anchor=id_last).
+    pub fn draftDFlash2(self: *MetalEngine, id_last: u32, out_tokens: []u32) !f64 {
+        const df = &(self.dflash2 orelse return error.NoDFlash2);
+        return df.draftBlock(
+            id_last,
+            self.pos,
+            self.tok_embd_cpu.ggml_type,
+            self.tok_embd_cpu.bytes,
+            self.tok_embd_cpu.rowBytes(0).len,
+            @ptrCast(self.output.buf),
+            self.output.offset,
+            @intFromEnum(self.output.ggml_type),
+            self.output.row_bytes,
+            @intCast(self.cfg.n_vocab),
+            if (self.buf_mtp_shortlist) |b| @ptrCast(b) else null,
+            @intCast(self.mtp_shortlist_ids.len),
+            @ptrCast(self.buf_tables),
+            out_tokens,
+        );
     }
 
     /// Copies trunk residual `buf_res_hc[slot]` (right after layer 39) into `buf_mtp_h` for MTP drafting!
@@ -4532,13 +4618,32 @@ pub const MetalEngine = struct {
             .ggml_type = gt,
             .M = M,
         };
-        if (is_kq and M <= 4) {
+        if (gt == 8 and M <= 8 and w.cols <= 8192) {
+            const is_m8 = (M > 4);
             const tp = TransParams{ .cols = w.cols, .M = M };
             const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
             const toffs = [_]u64{ x_off, 0 };
-            c.mtl_enc_run(enc, self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
 
-            const pipe = self.getSpecPipe(PipeKind.matmul_kquant_m4, gt, 0);
+            const q8p = extern struct { cols: u32, rows: u32, row_bytes: u32, M: u32 }{
+                .cols = w.cols,
+                .rows = w.rows,
+                .row_bytes = w.row_bytes,
+                .M = M,
+            };
+            const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, y_buf };
+            const offs = [_]u64{ w.offset, 0, y_off };
+            c.mtl_enc_run(enc, if (is_m8) self.p_q8_matmul_m8 else self.p_q8_matmul_m4, &bufs, &offs, 3, &q8p, @sizeOf(@TypeOf(q8p)), (w.rows + 3) / 4, 1, 1, 64, 1, 1);
+            return;
+        }
+        if (is_kq and M <= 8 and w.cols <= 8192) {
+            const is_m8 = (M > 4);
+            const tp = TransParams{ .cols = w.cols, .M = M };
+            const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
+            const toffs = [_]u64{ x_off, 0 };
+            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+
+            const pipe = self.getSpecPipe(if (is_m8) PipeKind.matmul_kquant_m8 else PipeKind.matmul_kquant_m4, gt, 0);
             const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, y_buf, self.buf_tables };
             const offs = [_]u64{ w.offset, 0, y_off, 0 };
             c.mtl_enc_run(enc, pipe, &bufs, &offs, 4, &p, @sizeOf(BatchMatParams), (w.rows + 3) / 4, 1, 1, 64, 1, 1);
@@ -4564,13 +4669,14 @@ pub const MetalEngine = struct {
             .ggml_type = gt,
             .M = M,
         };
-        if ((gt == 14 or gt == 8) and M <= 4) {
+        if ((gt == 14 or gt == 8) and M <= 8 and w.cols <= 8192) {
+            const is_m8 = (M > 4);
             const tp = TransParams{ .cols = w.cols, .M = M };
             const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
             const toffs = [_]u64{ x_off, 0 };
-            c.mtl_enc_run(enc, self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
 
-            const pipe = self.getSpecPipe(PipeKind.matmul_hc_combine_m4, gt, 0);
+            const pipe = self.getSpecPipe(if (is_m8) PipeKind.matmul_hc_combine_m8 else PipeKind.matmul_hc_combine_m4, gt, 0);
             const bufs = [_]*c.MtlBuf{ w.buf, self.buf_x_trans, self.buf_res_hc, self.buf_hc_inject, self.buf_tables };
             const offs = [_]u64{ w.offset, 0, 0, 0, 0 };
             c.mtl_enc_run(enc, pipe, &bufs, &offs, 5, &p, @sizeOf(BatchMatParams), (w.rows + 3) / 4, 1, 1, 64, 1, 1);

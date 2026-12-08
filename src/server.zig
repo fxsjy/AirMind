@@ -11,6 +11,7 @@ const qwen4 = @import("qwen4.zig");
 const agent = @import("agent.zig");
 const metal = if (builtin.os.tag == .macos) @import("metal.zig") else struct {};
 const vision = if (builtin.os.tag == .macos) @import("vision.zig") else struct {};
+const dflash2 = if (builtin.os.tag == .macos) @import("dflash2.zig") else struct {};
 
 pub const GenParams = struct {
     max_tokens: usize = 256,
@@ -655,6 +656,34 @@ pub const Session = struct {
         return s;
     }
 
+    pub fn isStreamingMode(self: *const Session) bool {
+        if (builtin.os.tag == .macos) {
+            if (self.gpu_eng) |*eng| return eng.exp_cache != null;
+        }
+        return false;
+    }
+
+    pub fn hasDFlash2(self: *const Session) bool {
+        if (builtin.os.tag == .macos) {
+            if (self.gpu_eng) |*eng| return eng.hasDFlash2();
+        }
+        return false;
+    }
+
+    pub fn tryLoadDFlash2(self: *Session, io: Io) void {
+        if (builtin.os.tag == .macos) {
+            if (self.gpu_eng) |*eng| {
+                if (eng.exp_cache != null) return;
+                if (dflash2.findDefaultModelPath(self.allocator)) |df_path| {
+                    defer self.allocator.free(df_path);
+                    eng.loadDFlash2(io, df_path) catch |err| {
+                        std.debug.print("[airmind-dflash2] Failed to load {s}: {s}; falling back to blk.40 MTP\n", .{ df_path, @errorName(err) });
+                    };
+                }
+            }
+        }
+    }
+
     pub fn deinit(self: *Session) void {
         self.fed_tokens.deinit(self.allocator);
         self.saved_tokens.deinit(self.allocator);
@@ -1178,6 +1207,8 @@ pub const Session = struct {
 
             // Native blk.40 MTP works for BOTH greedy (temp=0) AND sampling (temp>0 via exact Leviathan verification)!
             const use_mtp = params.use_spec and params.mtp_k > 0 and eng.mtp != null;
+            const use_dflash = params.use_spec and eng.hasDFlash2();
+            var dflash_al_ema: f32 = 4.5;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
             const max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
@@ -1314,18 +1345,27 @@ pub const Session = struct {
                 const max_d: usize = @min(@as(usize, metal.MAX_BATCH - 1), max_gen - gen_count);
                 var n_draft: usize = 0;
                 var used_ngram = false;
+                var used_dflash = false;
                 // Zero-RAM N-gram Speculative Decoding: auto-enabled on fast IQ2-sized resident models (<14 GiB)
                 // where forwardBatch(M=3..4) beats M=1; on 19 GiB 4-bit models, require explicit `--spec` to avoid batch regression!
                 const is_iq2_resident = (eng.exp_cache == null) and (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024);
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
-                if (can_zero_ram_ngram) {
+                const dflash_ok_now = use_dflash and max_d >= 2 and (!in_think_budget or (gen_count + 4 < params.think_budget));
+                if (dflash_ok_now) {
+                    const target_w: usize = if (dflash_al_ema >= 2.2) 3 else 2;
+                    n_draft = @min(max_d, target_w);
+                    const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
+                    gpu_dec_s += dt_df;
+                    used_dflash = true;
+                } else if (can_zero_ram_ngram) {
+                    const max_mtp_d: usize = @min(max_d, 3);
                     const min_ng: usize = if (use_mtp and params.use_spec) 3 else 2;
-                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng);
+                    const n_ng = eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_mtp_d], min_ng);
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (use_mtp and params.use_spec) {
-                        const adaptive_max: usize = @min(max_d, if (params.mtp_k == 2) 3 else params.mtp_k);
+                        const adaptive_max: usize = @min(max_mtp_d, if (params.mtp_k == 2) 3 else params.mtp_k);
                         const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
                         gpu_dec_s += mr.gpu_seconds;
                         n_draft = mr.n_draft;
@@ -1334,13 +1374,14 @@ pub const Session = struct {
                         used_ngram = true;
                     }
                 } else if (params.use_spec and max_d > 0 and (greedy or use_mtp)) {
+                    const max_mtp_d: usize = @min(max_d, 3);
                     const min_ng: usize = if (use_mtp) 3 else 2;
-                    const n_ng = if (max_stop_len == 0) eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_d], min_ng) else 0;
+                    const n_ng = if (max_stop_len == 0) eng.draftNgramMin(cur_tok, draft_buf[1 .. 1 + max_mtp_d], min_ng) else 0;
                     if (n_ng >= 2) {
                         n_draft = n_ng;
                         used_ngram = true;
                     } else if (use_mtp) {
-                        const adaptive_max: usize = @min(max_d, if (params.mtp_k == 2) 3 else params.mtp_k);
+                        const adaptive_max: usize = @min(max_mtp_d, if (params.mtp_k == 2) 3 else params.mtp_k);
                         const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
                         gpu_dec_s += mr.gpu_seconds;
                         n_draft = mr.n_draft;
@@ -1389,7 +1430,12 @@ pub const Session = struct {
                         gen_tokens.shrinkRetainingCapacity(orig_gen_len);
                     }
 
-                    if (used_ngram and use_mtp) {
+                    if (use_dflash) {
+                        eng.commitDFlash2Taps(1 + n_match, pre_pos);
+                    }
+                    if (used_dflash) {
+                        dflash_al_ema = dflash_al_ema * 0.75 + @as(f32, @floatFromInt(1 + n_match)) * 0.25;
+                    } else if (used_ngram and use_mtp) {
                         gpu_dec_s += eng.mtpFeedKvBatch(draft_buf[0 .. 1 + n_match], pre_pos);
                     } else {
                         eng.saveTrunkH(n_match);

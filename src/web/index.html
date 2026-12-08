@@ -74,9 +74,7 @@
   header {
     height: 48px; padding: 0 20px;
     display: flex; align-items: center; justify-content: space-between;
-    background: var(--sheet-glass);
-    backdrop-filter: blur(18px) saturate(160%);
-    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    background: var(--sheet);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0; z-index: 20;
   }
@@ -1009,10 +1007,10 @@ function renderTurnEl(turn, idx) {
     const collapsed = turn.traceOpen === undefined ? !turn.live : !turn.traceOpen;
     tw.innerHTML =
       `<div class="trace-row">` +
-      `<button class="trace-btn" onclick="toggleTrace(${idx})"><span class="idx">${collapsed ? '▸' : '▾'}</span><span>${esc(summaryParts.join(' · '))}</span></button>` +
+      `<button class="trace-btn" onclick="toggleTrace(${idx})"><span class="idx">${collapsed ? '▸' : '▾'}</span><span data-role="trace-summary">${esc(summaryParts.join(' · '))}</span></button>` +
       `<span style="font-family:var(--mono);font-size:11px;color:var(--ink-3);">⌃O details</span></div>` +
       `<div class="trace-steps${collapsed ? ' collapsed' : ''}" id="trace-${idx}">` +
-      (turn.thinking ? `<div class="trace-think">${esc(turn.thinking)}</div>` : '') +
+      (turn.thinking ? `<div class="trace-think" data-role="think-body">${esc(turn.thinking)}</div>` : '') +
       (turn.tools || []).map(tl =>
         `<div class="trace-tool"><div class="tl-head"><span><span class="${tl.pending ? '' : (tl.ok ? 'tl-ok' : 'tl-err')}">${tl.pending ? '⋯' : (tl.ok ? '✓' : '✕')}</span> <b>${esc(tl.name)}</b> ${esc(tl.preview || '')}</span>` +
         `<span style="color:var(--ink-3)">${tl.pending ? 'running' : (tl.summary || (tl.ms + 'ms'))}</span></div>` +
@@ -1031,17 +1029,20 @@ function renderTurnEl(turn, idx) {
 
   const prose = document.createElement('div');
   prose.className = 'prose';
+  const proseBody = document.createElement('div');
+  proseBody.setAttribute('data-role', 'prose-body');
   if (turn.text) {
-    prose.innerHTML = renderMarkdown(turn.text);
+    proseBody.innerHTML = renderMarkdown(turn.text);
+  } else if (!turn.live && turn.error) {
+    proseBody.innerHTML = `<p style="color:var(--danger)">${esc(turn.error)}</p>`;
   }
+  prose.appendChild(proseBody);
   if (turn.live) {
     const pulse = document.createElement('div');
     pulse.className = 'pulse-line';
     pulse.style.marginTop = turn.text ? '10px' : '0';
-    pulse.innerHTML = `<span class="pulse-dot"></span><span>${esc(turn.statusText || 'Running on Metal...')}</span>`;
+    pulse.innerHTML = `<span class="pulse-dot"></span><span data-role="status-text">${esc(turn.statusText || 'Running on Metal...')}</span>`;
     prose.appendChild(pulse);
-  } else if (!turn.text && turn.error) {
-    prose.innerHTML = `<p style="color:var(--danger)">${esc(turn.error)}</p>`;
   }
   sheet.appendChild(prose);
 
@@ -1166,20 +1167,53 @@ async function submitFrom(which) {
   let tokenEvents = 0;
   let decStart = 0;
   let lastRender = 0;
+  let lastTpsPush = 0;
+  let lastTextLen = 0;
 
   const scheduleRender = (force = false) => {
     const now = performance.now();
-    if (force || now - lastRender > 40) {
-      lastRender = now;
-      const col = $('docCol');
-      const idx = sess.turns.length - 1;
-      const newNode = renderTurnEl(turn, idx);
-      if (col.children[idx]) col.replaceChild(newNode, col.children[idx]);
-      else col.appendChild(newNode);
-      const sc = $('docScroll');
-      if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180) {
-        sc.scrollTop = sc.scrollHeight;
+    if (!force && now - lastRender < 110) return;
+    lastRender = now;
+    const col = $('docCol');
+    const idx = sess.turns.length - 1;
+    const existing = col.children[idx];
+    const hasTrace = Boolean(turn.thinking || (turn.tools && turn.tools.length));
+    const canPatch = !force && existing && turn.live &&
+      (Boolean(existing.querySelector('.trace-wrap')) === hasTrace) &&
+      (!turn.thinking || Boolean(existing.querySelector('[data-role="think-body"]')));
+
+    if (canPatch) {
+      if (turn.thinking) {
+        const tb = existing.querySelector('[data-role="think-body"]');
+        if (tb) tb.textContent = turn.thinking;
+        const ts = existing.querySelector('[data-role="trace-summary"]');
+        if (ts) {
+          const nTools = (turn.tools || []).length;
+          const sp = [];
+          if (turn.thinking) sp.push(turn.thinkSec ? `thought ${turn.thinkSec.toFixed(1)}s` : 'thinking');
+          if (nTools) sp.push(`${nTools} tool ${nTools === 1 ? 'call' : 'calls'}`);
+          ts.textContent = sp.join(' · ');
+        }
       }
+      if (turn.text.length !== lastTextLen) {
+        lastTextLen = turn.text.length;
+        const pb = existing.querySelector('[data-role="prose-body"]');
+        if (pb) pb.innerHTML = renderMarkdown(turn.text);
+        const pl = existing.querySelector('.pulse-line');
+        if (pl) pl.style.marginTop = turn.text ? '10px' : '0';
+      }
+      const st = existing.querySelector('[data-role="status-text"]');
+      if (st) st.textContent = turn.statusText || 'Running on Metal...';
+    } else {
+      lastTextLen = turn.text.length;
+      const newNode = renderTurnEl(turn, idx);
+      if (existing) col.replaceChild(newNode, existing);
+      else col.appendChild(newNode);
+    }
+
+    const sc = $('docScroll');
+    if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180) {
+      sc.scrollTop = sc.scrollHeight;
     }
   };
 
@@ -1228,25 +1262,27 @@ async function submitFrom(which) {
             turn.statusText = `Reading context (${fmtK(d.prefill_tokens)} new, ${fmtK(d.cached)} cached)...`;
             scheduleRender(true);
           } else if (curEvent === 'think') {
-            if (!thinkStart) thinkStart = performance.now();
-            if (!decStart) decStart = performance.now();
+            const now = performance.now();
+            if (!thinkStart) thinkStart = now;
+            if (!decStart) decStart = now;
             turn.thinking += d.delta || '';
-            turn.thinkSec = (performance.now() - thinkStart) / 1000;
+            turn.thinkSec = (now - thinkStart) / 1000;
             turn.statusText = `Thinking (${turn.thinkSec.toFixed(1)}s)...`;
             tokenEvents++;
-            if (tokenEvents % 6 === 0) {
-              const dt = (performance.now() - decStart) / 1000;
-              if (dt > 0.15) pushTps(tokenEvents / dt);
+            if (now - lastTpsPush > 250) {
+              const dt = (now - decStart) / 1000;
+              if (dt > 0.25) { lastTpsPush = now; pushTps(tokenEvents / dt); }
             }
             scheduleRender(false);
           } else if (curEvent === 'text') {
-            if (!decStart) decStart = performance.now();
+            const now = performance.now();
+            if (!decStart) decStart = now;
             turn.text += d.delta || '';
             turn.statusText = 'Generating...';
             tokenEvents++;
-            if (tokenEvents % 5 === 0) {
-              const dt = (performance.now() - decStart) / 1000;
-              if (dt > 0.15) pushTps(tokenEvents / dt);
+            if (now - lastTpsPush > 250) {
+              const dt = (now - decStart) / 1000;
+              if (dt > 0.25) { lastTpsPush = now; pushTps(tokenEvents / dt); }
             }
             scheduleRender(false);
           } else if (curEvent === 'tool_start') {

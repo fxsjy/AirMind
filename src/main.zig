@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
-const AIRMIND_VERSION = "0.2.1";
+const AIRMIND_VERSION = "0.2.2";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn usleep(usec: u32) c_int;
@@ -1055,7 +1055,12 @@ pub fn main(init: std.process.Init) !void {
         var port: u16 = 8080;
         var model_name: []const u8 = "qwen4-35b-a3b";
         var max_tokens: usize = host_prof.default_max_tokens_serve;
-        var max_ctx: usize = if (is_serve) host_prof.default_ctx else @max(host_prof.default_ctx, @as(usize, 12288));
+        var max_ctx: usize = if (is_ui and host_prof.mem_gib <= 18)
+            @min(host_prof.default_ctx, @as(usize, 16384))
+        else if (is_serve)
+            host_prof.default_ctx
+        else
+            @max(host_prof.default_ctx, @as(usize, 12288));
         var n_threads: usize = host_prof.p_cores;
         var temp: f32 = 0.0;
         var temp_explicit = false;
@@ -1080,8 +1085,8 @@ pub fn main(init: std.process.Init) !void {
         var do_warmup = true;
         var deep_mode = false;
         var cache_mb: usize = 0;
-        // Enable Zero-Amputation Soft-Threshold `--turbo` by default in `repl`/`agent` (only activates on 4-bit streaming)
-        var turbo_mode = !is_serve;
+        // Enable Zero-Amputation Soft-Threshold `--turbo` by default in interactive `repl`/`agent`/`ui` (only activates on 4-bit streaming)
+        var turbo_mode = !is_serve or is_ui;
         var agent_mode = !is_serve;
         var yolo_mode = false;
 
@@ -1251,7 +1256,7 @@ pub fn main(init: std.process.Init) !void {
                 "{s}│{s} {s}Model  :{s} {s} ({d} shard{s})\n",
             .{
                 th_err.cyan_b,
-                if (is_serve) "OpenAI Server" else if (agent_mode) "Local Coding Agent" else "Interactive REPL",
+                if (is_ui) "Web UI" else if (is_serve) "OpenAI Server" else if (agent_mode) "Local Coding Agent" else "Interactive REPL",
                 th_err.reset,
                 th_err.cyan, th_err.reset, th_err.dim, th_err.reset,
                 host_prof.chipName(),
@@ -1307,9 +1312,9 @@ pub fn main(init: std.process.Init) !void {
         defer session.deinit();
         if (use_spec and has_dflash2_file) session.tryLoadDFlash2(io);
 
-        // When constrained memory forces NVMe streaming mode (15-18 tok/s), disable <think> in REPL by default
+        // When constrained memory forces NVMe streaming mode (15-18 tok/s), disable <think> in interactive REPL/UI by default
         // unless the user explicitly passed `--think` / `--low-think` / `--deep` / `--think-budget`.
-        if (!is_serve and !effort_explicit and session.isStreamingMode()) {
+        if ((!is_serve or is_ui) and !effort_explicit and session.isStreamingMode()) {
             effort = .off;
             think_budget = 0;
         }
@@ -1327,7 +1332,7 @@ pub fn main(init: std.process.Init) !void {
             .{
                 host_prof.mem_gib, host_prof.p_cores, max_ctx, max_tokens,
                 spec_label, effort.label(),
-                if (!is_serve and !effort_explicit and session.isStreamingMode()) " (streaming)" else "",
+                if ((!is_serve or is_ui) and !effort_explicit and session.isStreamingMode()) " (streaming)" else "",
                 model_paths.items.len,
                 boot_ms, do_warmup, max_ctx, enable_mtp, session.hasDFlash2(),
             },
@@ -1357,7 +1362,12 @@ pub fn main(init: std.process.Init) !void {
         const model_fp = mfp_hasher.final();
 
         if (is_serve) {
-            session.enable_snapshots = true;
+            // `airmind ui` is a single-user notebook with a compact ~1.2K system prompt (restored from
+            // L1 disk cache in ~30ms), so skipping in-RAM `prompt_snap`/`saved_snap` saves 200-600 MiB
+            // and per-turn memcpy latency on ALL Macs (and prevents mmap weight eviction on 16 GiB Air).
+            // Keep in-RAM snapshots enabled for `airmind serve` where Claude Code sends interleaved
+            // background helper requests against 10K-100K+ conversations.
+            session.enable_snapshots = !is_ui;
             session.model_fp = model_fp;
             var serve_params = params;
             if (effort == .low and serve_params.think_budget == 0) {

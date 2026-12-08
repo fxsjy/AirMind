@@ -5927,11 +5927,12 @@ fn handleWebAgent(
         }
 
         fn onChunk(ctx: @This(), chunk: []const u8) !void {
+            try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
             if (!ctx.has_tools and !ctx.in_think.*) {
                 try ctx.emitEvent("text", chunk);
+                ctx.streamed_len.* = ctx.raw_reply.items.len;
                 return;
             }
-            try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
             if (ctx.in_think.*) {
                 const full_t = ctx.raw_reply.items;
                 if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
@@ -6083,13 +6084,16 @@ fn handleWebAgent(
             try wctx.emitEvent("text", raw_reply.items[streamed_len..]);
         }
 
+        // Preserve the EXACT generated `raw_reply.items` byte-for-byte in history (just like `runRepl`),
+        // so `Session.fed_tokens` matches the next step/turn 100% with ZERO prefix-cache invalidation
+        // and ZERO repeated disk `Restored` / full re-prefill even when `enable_snapshots == false`!
+        const exact_asst = if (!no_think and std.mem.indexOf(u8, raw_reply.items, "</think>") == null)
+            try std.fmt.allocPrint(allocator, "<think>{s}", .{raw_reply.items})
+        else
+            try allocator.dupe(u8, raw_reply.items);
+
         if (!use_tools) {
-            const split_nt = splitThinkReply(raw_reply.items, !no_think);
-            const asst_nt = if (split_nt.thinking.len > 0)
-                try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_nt.thinking, split_nt.visible })
-            else
-                try allocator.dupe(u8, split_nt.visible);
-            try msgs.append(allocator, .{ .role = "assistant", .content = asst_nt });
+            try msgs.append(allocator, .{ .role = "assistant", .content = exact_asst });
             break;
         }
 
@@ -6097,37 +6101,15 @@ fn handleWebAgent(
         var parsed_reply = try parseQwen4ToolCalls(allocator, split_a.visible);
         defer parsed_reply.deinit(allocator);
         if (parsed_reply.tool_calls.len == 0) {
-            const asst_final = if (split_a.thinking.len > 0)
-                try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_a.thinking, parsed_reply.visible_text })
-            else
-                try allocator.dupe(u8, parsed_reply.visible_text);
-            try msgs.append(allocator, .{ .role = "assistant", .content = asst_final });
+            try msgs.append(allocator, .{ .role = "assistant", .content = exact_asst });
             break;
         }
 
-        // Append assistant turn with tool calls to conversation history
-        var tc_msgs: std.ArrayList(ToolCallMsg) = .empty;
-        errdefer {
-            for (tc_msgs.items) |tc| {
-                allocator.free(tc.name);
-                allocator.free(tc.arguments_json);
-            }
-            tc_msgs.deinit(allocator);
-        }
-        for (parsed_reply.tool_calls) |tc| {
-            try tc_msgs.append(allocator, .{
-                .name = try allocator.dupe(u8, tc.name),
-                .arguments_json = try allocator.dupe(u8, tc.arguments_json),
-            });
-        }
-        const asst_content = if (split_a.thinking.len > 0)
-            try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_a.thinking, parsed_reply.visible_text })
-        else
-            try allocator.dupe(u8, parsed_reply.visible_text);
+        // Exact raw_reply already contains the verbatim `<tool_call>...</tool_call>` block,
+        // so keep `tool_calls = &.{}` in `msgs` to avoid re-serializing XML in different whitespace/key order.
         try msgs.append(allocator, .{
             .role = "assistant",
-            .content = asst_content,
-            .tool_calls = try tc_msgs.toOwnedSlice(allocator),
+            .content = exact_asst,
         });
 
         // Execute each tool call and stream `tool_start` / `tool_result` SSE events!

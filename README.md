@@ -40,7 +40,7 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 - **Single Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (`simdgroup_matrix` GEMM, FlashAttention-2, GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~1 second cold start with disk-persisted prefix cache.
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
 - **Native Vision (`Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the REPL, or send Anthropic `image` / OpenAI `image_url` base64 payloads directly to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast & Smart by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless adaptive `blk.40` MTP speculative decoding (`k=1..3` with zero-RAM shortlist LM Head + N-gram lookahead on all Macs), and balanced low-effort `<think>` reasoning (256-tok budget on 16 GiB, 384-tok on ≥24 GiB).
+- **Fast & Smart by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless native Metal **DFlash2** block-diffusion speculative decoding (auto-replaces `blk.40` MTP to save RAM; seamlessly falls back to adaptive `blk.40` MTP `k=1..3` + shortlist LM Head when absent), and balanced low-effort `<think>` reasoning (256-tok budget on 16 GiB, 384-tok on ≥24 GiB; auto-off in low-RAM streaming mode).
 - **Modern Terminal UX**: Multi-line paste, CJK/UTF-8 cursor editing, `Ctrl-O` in-place collapse/expand of thinking & tool logs, `Ctrl-C` live interrupt that keeps 100% of your KV cache intact, and zero on-disk chat history for full local privacy.
 
 ---
@@ -49,9 +49,10 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
-| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, MTP on) | 650–790 tok/s | 61–78 tok/s | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, DFlash2) | 650–790 tok/s | 73–103 tok/s | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (46.5K NIAH) | `UD-IQ4_XS` (GPU QSA Indexer) | 646–652 tok/s | 46–55 tok/s | — |
-| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP on) | 350–366 tok/s | 40–50 tok/s | **15–55 ms** restore |
+| **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (128K ctx, DFlash2) | 718–745 tok/s | 95–110 tok/s | **18–55 ms** restore |
+| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–50 tok/s | **15–55 ms** restore |
 | **Apple M4 16 GiB** (`--iq4` NVMe LRU) | `UD-IQ4_XS` (zero swap on 16 GiB) | 74–120 tok/s | 15–18 tok/s | — |
 
 ---
@@ -79,7 +80,7 @@ claude --model qwen4-35b-a3b
 ```zsh
 airmind                     # Interactive local coding agent (default)
 airmind --yolo              # Auto-approve write_file / edit_file / run_shell
-airmind --low-think         # Balanced 384-token <think> reasoning (default on >=36 GiB)
+airmind --low-think         # Balanced low-effort <think> reasoning (default in resident mode)
 airmind --think             # Full unbounded <think> reasoning
 airmind --no-think          # Instant non-thinking replies
 airmind --iq2 / --iq4       # Switch 2-bit vs 4-bit weights
@@ -148,6 +149,7 @@ src/
 ├── sampler.zig        # Zero-alloc SIMD sampler (min_p, top_p, repeat_penalty, Leviathan verify)
 ├── qwen4.zig          # Qwen4-35B-A3B CPU reference (GDN, QSA, Engram PLE, HC, MoE)
 ├── metal.zig          # Apple Metal GPU engine, FlashAttention-2, QSA Indexer, L1/L2 prefix cache
+├── dflash2.zig        # Native Metal DFlash2 5-layer block-diffusion speculative drafter + selector
 ├── vision.zig         # Native Qwen4 27-layer FP16 ViT encoder + macOS clipboard/drag image support
 ├── qwen4.metal        # Custom Metal shaders (simdgroup_matrix, Q8_0 KV, fused GDN/QSA/MoE, ViT)
 ├── metal_bridge.h/.m  # Minimal Objective-C ARC Metal/AppKit/ImageIO C-ABI bridge

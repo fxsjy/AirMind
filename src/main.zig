@@ -328,16 +328,20 @@ fn runBuiltinSetup(
         (std.mem.eql(u8, mode_arg, "auto") and host_prof.mem_gib > 18);
     const want_mmproj = std.mem.eql(u8, mode_arg, "mmproj") or std.mem.eql(u8, mode_arg, "all") or
         std.mem.eql(u8, mode_arg, "auto");
+    const want_dflash2 = std.mem.eql(u8, mode_arg, "dflash2") or std.mem.eql(u8, mode_arg, "all") or
+        std.mem.eql(u8, mode_arg, "auto");
 
     try out.print("[AirMind] Detected {d} GiB unified memory ({s}) | preset: {s} | target dir: {s}\n", .{
         host_prof.mem_gib,
         host_prof.chipName(),
         if (want_iq2 and want_iq4)
-            "iq2 + iq4 + vision mmproj"
+            "iq2 + iq4 + vision mmproj + DFlash2"
         else if (want_iq2)
-            (if (want_mmproj) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj (858 MiB)" else "UD-IQ2_XXS (2-bit, ~21 GiB)")
+            (if (want_mmproj and want_dflash2) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj (858 MiB) + DFlash2 (411 MiB)" else "UD-IQ2_XXS (2-bit, ~21 GiB)")
         else if (want_iq4)
-            (if (want_mmproj) "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj (858 MiB)" else "UD-IQ4_XS (4-bit, ~30 GiB)")
+            (if (want_mmproj and want_dflash2) "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj (858 MiB) + DFlash2 (411 MiB)" else "UD-IQ4_XS (4-bit, ~30 GiB)")
+        else if (want_dflash2)
+            "DFlash2 drafter Qwen4-35B-A3B-DFlash2-Q8_0.gguf (411 MiB)"
         else
             "vision mmproj-F16.gguf (858 MiB)",
         models_dir,
@@ -349,12 +353,14 @@ fn runBuiltinSetup(
     const iq4_s1_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{models_dir});
     const iq4_s2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", .{models_dir});
     const mmproj_dst = try std.fmt.allocPrint(arena, "{s}/mmproj-F16.gguf", .{models_dir});
+    const dflash2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-DFlash2-Q8_0.gguf", .{models_dir});
 
     const iq2_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", .{hf_base});
     const iq2_s2_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", .{hf_base});
     const iq4_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{hf_base});
     const iq4_s2_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", .{hf_base});
     const mmproj_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf", .{hf_base});
+    const dflash2_url = try std.fmt.allocPrint(arena, "{s}/ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF/resolve/main/Qwen4-35B-A3B-ik_llama-DFlash2-Q8_0.gguf", .{hf_base});
 
     if (want_iq2) {
         try fetchShardWithTool(arena, io, out, iq2_s1_url, iq2_s1_dst, 10_000_000_000, dry_run);
@@ -366,6 +372,9 @@ fn runBuiltinSetup(
     }
     if (want_mmproj) {
         try fetchShardWithTool(arena, io, out, mmproj_url, mmproj_dst, 850_000_000, dry_run);
+    }
+    if (want_dflash2) {
+        try fetchShardWithTool(arena, io, out, dflash2_url, dflash2_dst, 420_000_000, dry_run);
     }
 
     if (!dry_run) {
@@ -420,6 +429,8 @@ pub fn main(init: std.process.Init) !void {
                 mode_arg = "iq4";
             } else if (std.mem.eql(u8, a, "--mmproj") or std.mem.eql(u8, a, "mmproj") or std.mem.eql(u8, a, "vision")) {
                 mode_arg = "mmproj";
+            } else if (std.mem.eql(u8, a, "--dflash2") or std.mem.eql(u8, a, "dflash2")) {
+                mode_arg = "dflash2";
             } else if (std.mem.eql(u8, a, "--all") or std.mem.eql(u8, a, "all")) {
                 mode_arg = "all";
             } else if (std.mem.eql(u8, a, "auto")) {
@@ -430,7 +441,7 @@ pub fn main(init: std.process.Init) !void {
                 si += 1;
                 dir_override = args[si];
             } else {
-                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
                 return;
             }
         }

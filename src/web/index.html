@@ -796,7 +796,7 @@ function renderChartCard(ch) {
   if (vals.length < 2) return '';
   const labels = (ch.labels || []).slice(0, vals.length).map(fmtLabel);
   const unit = ch.unit || '';
-  const W = 680, H = 220, padL = 62, padR = 16, padT = 14, padB = 28;
+  const W = 680, H = 200, padL = 76, padR = 16, padT = 14, padB = 26;
   const pw = W - padL - padR, ph = H - padT - padB;
   const minV = Math.min(...vals), maxV = Math.max(...vals);
   const span = (maxV - minV) || 1;

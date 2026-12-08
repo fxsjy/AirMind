@@ -2,18 +2,19 @@
 
 # AirMind
 
-**Zero-dependency Zig + Apple Metal inference engine and local coding agent for Qwen4-35B-A3B.**
+**Zero-dependency Zig + Apple Metal inference engine, local coding agent, and embedded Web UI for Qwen4-35B-A3B.**
 
-Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single 2 MB binary with no Python, no llama.cpp, and no HTTP hop.
+Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single 2.5 MB binary with no Python, no llama.cpp, and no external runtime.
 
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%2014%2B-000000?logo=apple)](https://github.com/fxsjy/AirMind/releases)
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/)
 [![Release](https://img.shields.io/github/v/release/fxsjy/AirMind?color=2ea44f)](https://github.com/fxsjy/AirMind/releases)
+[![Wiki](https://img.shields.io/badge/Wiki-Performance%20Journey-1d5bff)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <br />
 
-<img src="assets/demo.gif" alt="AirMind Local Coding Agent Demo on Apple M4" width="860" />
+<img src="assets/ui-demo.gif" alt="AirMind Local Web UI on Apple M4 Pro" width="860" />
 
 </div>
 
@@ -23,25 +24,26 @@ Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ Ma
 
 ```zsh
 brew install fxsjy/tap/airmind
-airmind
+airmind ui      # Launch the local Web UI in your browser (zero-dep embedded HTML)
+airmind         # Or drop straight into the terminal coding agent
 ```
 
 On first launch, `airmind` detects your Mac's unified memory and downloads only the optimal Qwen4-35B-A3B shards into `~/.airmind/models`:
 
-- **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, full RAM resident) + vision `mmproj`
-- **≥ 24 GiB RAM** → `UD-IQ4_XS` (4-bit, full RAM resident) + vision `mmproj`
+- **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, full RAM resident) + vision `mmproj` + `DFlash2`
+- **≥ 24 GiB RAM** → `UD-IQ4_XS` (4-bit, full RAM resident) + vision `mmproj` + `DFlash2`
 
-> Need a mirror or manual selection? Run `HF_ENDPOINT=https://hf-mirror.com airmind setup` or `airmind setup --iq2 | --iq4 | --mmproj`.
+> Need a mirror or manual selection? Run `HF_ENDPOINT=https://hf-mirror.com airmind setup` or `airmind setup --iq2 | --iq4 | --mmproj | --dflash2`.
 
 ---
 
 ## Why AirMind
 
-- **Single Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (`simdgroup_matrix` GEMM, FlashAttention-2, GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~1 second cold start with disk-persisted prefix cache.
+- **Single 2.5 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (`simdgroup_matrix` GEMM, FlashAttention-2, GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~0.7 second cold start with disk-persisted prefix cache.
+- **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML chart rendering, and safe read-only default with one-click `Write · On`).
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
-- **Native Vision (`Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the REPL, or send Anthropic `image` / OpenAI `image_url` base64 payloads directly to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast & Smart by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless native Metal **DFlash2** block-diffusion speculative decoding (auto-replaces `blk.40` MTP to save RAM; seamlessly falls back to adaptive `blk.40` MTP `k=1..3` + shortlist LM Head when absent), and balanced low-effort `<think>` reasoning (256-tok budget on 16 GiB, 384-tok on ≥24 GiB; auto-off in low-RAM streaming mode).
-- **Modern Terminal UX**: Multi-line paste, CJK/UTF-8 cursor editing, `Ctrl-O` in-place collapse/expand of thinking & tool logs, `Ctrl-C` live interrupt that keeps 100% of your KV cache intact, and zero on-disk chat history for full local privacy.
+- **Native Vision (`⌘V` / `Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the Web UI or terminal REPL, or send Anthropic `image` / OpenAI `image_url` payloads to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
+- **Fast & Lossless by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless native Metal **DFlash2** block-diffusion speculative decoding (auto-replaces `blk.40` MTP to save RAM; seamlessly falls back to adaptive `blk.40` MTP `k=1..3` + shortlist LM Head when absent), reaching **88%–91% of practical M4 Pro hardware roofline**.
 
 ---
 
@@ -49,11 +51,20 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
-| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, DFlash2) | 650–790 tok/s | 73–103 tok/s | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, DFlash2) | 680–787 tok/s | **85–113 tok/s** (`116 GPU`) | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (Agent REPL ~4K ctx) | `UD-IQ4_XS` (`think=low`, DFlash2) | 680–787 tok/s | **94.6 tok/s** | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (46.5K NIAH) | `UD-IQ4_XS` (GPU QSA Indexer) | 646–652 tok/s | 46–55 tok/s | — |
-| **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (128K ctx, DFlash2) | 718–745 tok/s | 95–110 tok/s | **18–55 ms** restore |
-| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–50 tok/s | **15–55 ms** restore |
+| **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (24K–128K ctx, DFlash2) | 718–745 tok/s | **94–106 tok/s** (`109 GPU`) | **18–55 ms** restore |
+| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–55 tok/s | **15–55 ms** restore |
 | **Apple M4 16 GiB** (`--iq4` NVMe LRU) | `UD-IQ4_XS` (zero swap on 16 GiB) | 74–120 tok/s | 15–18 tok/s | — |
+
+<br />
+
+<div align="center">
+  <img src="assets/decode_progression.png" alt="AirMind Decode Throughput Progression from 46.8 to 112.9 tok/s on Apple M4 Pro" width="820" />
+</div>
+
+> Full kernel breakdown, 16 GiB `UD-IQ2_XXS` A/B results, reverted experiments, and hardware roofline accounting → **[Performance Optimization Journey (Wiki)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)**
 
 ---
 
@@ -78,7 +89,9 @@ claude --model qwen4-35b-a3b
 ## Common Usage
 
 ```zsh
-airmind                     # Interactive local coding agent (default)
+airmind                     # Interactive terminal coding agent (default)
+airmind ui                  # Local Web UI in browser (embedded single-file HTML)
+airmind serve --port 8080   # OpenAI & Anthropic (/v1/messages) server + Web UI on /
 airmind --yolo              # Auto-approve write_file / edit_file / run_shell
 airmind --low-think         # Balanced low-effort <think> reasoning (default in resident mode)
 airmind --think             # Full unbounded <think> reasoning
@@ -88,6 +101,17 @@ airmind --no-agent          # Plain chat REPL without tools
 airmind chat -p "Hello"     # Single-turn CLI chat
 airmind --help              # All flags
 ```
+
+<details>
+<summary><strong>Terminal CLI Agent Demo (GIF)</strong></summary>
+
+<br />
+
+<div align="center">
+  <img src="assets/demo.gif" alt="AirMind Terminal Coding Agent Demo on Apple M4" width="840" />
+</div>
+
+</details>
 
 <details>
 <summary><strong>Interactive Shortcuts & Slash Commands</strong></summary>
@@ -155,7 +179,8 @@ src/
 ├── metal_bridge.h/.m  # Minimal Objective-C ARC Metal/AppKit/ImageIO C-ABI bridge
 ├── expert_cache.zig   # O(1) 2-slab GPU Hot-Expert LRU Cache + 8-thread F_NOCACHE NVMe streamer
 ├── agent.zig          # Built-in 10-tool local coding, outline, web search/fetch & chart agent
-└── server.zig         # In-process Agent REPL + OpenAI & Anthropic (/v1/messages) HTTP server
+├── server.zig         # In-process Agent REPL + OpenAI/Anthropic HTTP server + /api/agent SSE
+└── web/index.html     # Zero-dependency embedded Web UI (`airmind ui` / `GET /`)
 ```
 
 </details>

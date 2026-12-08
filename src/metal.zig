@@ -4398,6 +4398,10 @@ pub const MetalEngine = struct {
         return self.dflash2 != null;
     }
 
+    pub fn deviceName(self: *const MetalEngine) []const u8 {
+        return std.mem.span(c.mtl_device_name(self.ctx));
+    }
+
     pub fn commitDFlash2Taps(self: *MetalEngine, n_commit: usize, base_pos: usize) void {
         if (self.dflash2) |*df| {
             df.queueCommit(n_commit, base_pos);

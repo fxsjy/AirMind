@@ -1044,8 +1044,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, cmd, "repl") or std.mem.eql(u8, cmd, "agent") or std.mem.eql(u8, cmd, "serve")) {
-        const is_serve = std.mem.eql(u8, cmd, "serve");
+    if (std.mem.eql(u8, cmd, "repl") or std.mem.eql(u8, cmd, "agent") or std.mem.eql(u8, cmd, "serve") or std.mem.eql(u8, cmd, "ui")) {
+        const is_ui = std.mem.eql(u8, cmd, "ui");
+        const is_serve = std.mem.eql(u8, cmd, "serve") or is_ui;
         const host_prof = HostProfile.detect();
         var model_paths: std.ArrayList([]const u8) = .empty;
         defer model_paths.deinit(arena);
@@ -1362,7 +1363,7 @@ pub fn main(init: std.process.Init) !void {
             if (effort == .low and serve_params.think_budget == 0) {
                 serve_params.think_budget = 384;
             }
-            try airmind.server.runServe(gpa, io, &session, host, port, serve_params, effort == .off, model_name);
+            try airmind.server.runServeWithOptions(gpa, io, &session, host, port, serve_params, effort == .off, model_name, is_ui);
         } else {
             try airmind.server.runRepl(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp);
         }
@@ -1405,7 +1406,8 @@ fn printUsage(out: *Io.Writer) !void {
         \\  airmind [options]                     Launch built-in local coding agent directly (default!)
         \\  airmind setup [--iq2|--iq4|--dry-run] Download optimal Qwen4-35B-A3B shards for this Mac into ~/.airmind/models
         \\  airmind agent / repl [options]        Same as bare `airmind` (interactive agent REPL)
-        \\  airmind serve [--port 8080] [options] OpenAI & Anthropic (/v1/messages) HTTP server
+        \\  airmind ui    [--port 8080] [options] Launch local Web UI in browser (zero-dep embedded HTML + Agent)
+        \\  airmind serve [--port 8080] [options] OpenAI & Anthropic (/v1/messages) HTTP server + Web UI on /
         \\  airmind chat  -p "<message>" [options] Single-turn chat
         \\  airmind run   -p "<prompt>"  [options] Raw text completion
         \\  airmind inspect <shard1.gguf> [shard2.gguf ...]

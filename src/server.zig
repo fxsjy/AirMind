@@ -4302,6 +4302,22 @@ fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
     };
 }
 
+const WEB_UI_HTML = @embedFile("web/index.html");
+
+extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+extern "c" fn system(cmd: [*:0]const u8) c_int;
+
+fn detectHostRamGib() u64 {
+    if (builtin.os.tag == .macos) {
+        var mem: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (sysctlbyname("hw.memsize", &mem, &len, null, 0) == 0 and mem > 0) {
+            return mem / (1024 * 1024 * 1024);
+        }
+    }
+    return 0;
+}
+
 pub fn runServe(
     allocator: Allocator,
     io: Io,
@@ -4312,13 +4328,27 @@ pub fn runServe(
     default_no_think: bool,
     model_name: []const u8,
 ) !void {
+    return runServeWithOptions(allocator, io, session, host, port, base_params, default_no_think, model_name, false);
+}
+
+pub fn runServeWithOptions(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    host: []const u8,
+    port: u16,
+    base_params: GenParams,
+    default_no_think: bool,
+    model_name: []const u8,
+    open_browser: bool,
+) !void {
     const addr = try Io.net.IpAddress.parseIp4(host, port);
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
 
     std.debug.print(
         "[airmind-serve] Listening on http://{s}:{d} (model={s}, backend={s}, ctx={d}, think={s})\n" ++
-            "[airmind-serve] Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages (Anthropic/Claude Code)\n",
+            "[airmind-serve] Web UI: http://{s}:{d}/  |  API: /v1/messages (Anthropic/Claude Code) · /v1/chat/completions (OpenAI)\n",
         .{
             host,
             port,
@@ -4326,8 +4356,18 @@ pub fn runServe(
             if (session.use_gpu) "metal" else "cpu",
             session.max_ctx,
             if (default_no_think) "off" else "on",
+            host,
+            port,
         },
     );
+
+    if (open_browser and builtin.os.tag == .macos) {
+        var url_cmd: [160]u8 = @splat(0);
+        if (std.fmt.bufPrint(url_cmd[0 .. url_cmd.len - 1], "open 'http://{s}:{d}/' >/dev/null 2>&1 &", .{ host, port })) |s| {
+            url_cmd[s.len] = 0;
+            _ = system(@ptrCast(&url_cmd));
+        } else |_| {}
+    }
 
     var req_counter: u64 = 0;
     var serve_vis: ServeVision = .{};
@@ -4442,6 +4482,70 @@ fn handleConnection(
                 "Connection: close\r\n\r\n",
         );
         try w.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html"))) {
+        try w.print(
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/html; charset=utf-8\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{WEB_UI_HTML.len},
+        );
+        try w.writeAll(WEB_UI_HTML);
+        try w.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/status")) {
+        var cwd_buf: [512]u8 = undefined;
+        const cwd_str = agent.getCwdBuf(&cwd_buf);
+        const ram_gib = detectHostRamGib();
+        var dev_name: []const u8 = if (session.use_gpu) "Apple Metal" else "CPU";
+        var spec_str: []const u8 = "off";
+        var mapped_gib: f64 = 0.0;
+        if (builtin.os.tag == .macos and session.use_gpu) {
+            if (session.gpu_eng) |*eng| {
+                dev_name = eng.deviceName();
+                mapped_gib = @as(f64, @floatFromInt(eng.total_gpu_bytes)) / (1024.0 * 1024.0 * 1024.0);
+                if (eng.hasDFlash2()) {
+                    spec_str = "DFlash2 Q8_0";
+                } else if (eng.mtp != null) {
+                    spec_str = "blk.40 MTP";
+                }
+            }
+        }
+        const def_think = if (default_no_think) "off" else if (base_params.think_budget > 0) "low" else "high";
+        var aw: Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        const jw = &aw.writer;
+        try jw.writeAll("{\"status\":\"ok\",\"model\":");
+        try writeJsonString(jw, model_name);
+        try jw.writeAll(",\"backend\":");
+        try writeJsonString(jw, if (session.use_gpu) "metal" else "cpu");
+        try jw.writeAll(",\"device\":");
+        try writeJsonString(jw, dev_name);
+        try jw.print(",\"ram_gib\":{d},\"mapped_gib\":{d:.1},\"spec\":", .{ ram_gib, mapped_gib });
+        try writeJsonString(jw, spec_str);
+        try jw.print(",\"max_ctx\":{d},\"used_ctx\":{d},\"cwd\":", .{ session.max_ctx, session.currentPos() });
+        try writeJsonString(jw, cwd_str);
+        try jw.writeAll(",\"default_think\":");
+        try writeJsonString(jw, def_think);
+        try jw.print(",\"streaming\":{s}}}", .{if (session.isStreamingMode()) "true" else "false"});
+        try sendJsonResponse(w, "200 OK", aw.written());
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/reset")) {
+        session.reset();
+        try sendJsonResponse(w, "200 OK", "{\"ok\":true}");
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/agent")) {
+        try handleWebAgent(allocator, io, session, serve_vis, w, req.body, base_params, default_no_think, req_id);
         return;
     }
 
@@ -5647,6 +5751,512 @@ fn handleAnthropicMessages(
             .{ req_id, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps },
         );
     }
+}
+
+/// Built-in Web UI Agent SSE endpoint (`POST /api/agent`):
+/// Runs AirMind's native multi-step coding agent (or pure chat when `tools: false`),
+/// with optional native 27-layer Metal ViT image encoding (`image_base64`),
+/// live `<think>` / Markdown / tool execution SSE streaming, and instant disconnect abort.
+fn handleWebAgent(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    serve_vis: *ServeVision,
+    w: *Io.Writer,
+    req_body: []const u8,
+    base_params: GenParams,
+    default_no_think: bool,
+    req_id: u64,
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, req_body, .{}) catch {
+        try sendJsonResponse(w, "400 Bad Request", "{\"error\":\"Invalid JSON body\"}");
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try sendJsonResponse(w, "400 Bad Request", "{\"error\":\"JSON root must be an object\"}");
+        return;
+    }
+    const obj = parsed.value.object;
+    const msgs_val = obj.get("messages") orelse {
+        try sendJsonResponse(w, "400 Bad Request", "{\"error\":\"Missing messages\"}");
+        return;
+    };
+    if (msgs_val != .array) {
+        try sendJsonResponse(w, "400 Bad Request", "{\"error\":\"messages must be an array\"}");
+        return;
+    }
+
+    const use_tools = jsonBool(obj, "tools", true);
+    const allow_write = jsonBool(obj, "allow_write", false);
+    const max_steps: usize = @min(jsonUsize(obj, "max_steps", 10), 16);
+
+    var params = base_params;
+    var effort: ReasoningEffort = if (default_no_think) .off else if (base_params.think_budget > 0) .low else .high;
+    if (obj.get("think")) |tv| {
+        if (tv == .string) {
+            if (std.mem.eql(u8, tv.string, "off")) {
+                effort = .off;
+                params.think_budget = 0;
+            } else if (std.mem.eql(u8, tv.string, "low")) {
+                effort = .low;
+                params.think_budget = if (base_params.think_budget > 0) base_params.think_budget else 384;
+            } else if (std.mem.eql(u8, tv.string, "high")) {
+                effort = .high;
+                params.think_budget = 1024;
+            }
+        }
+    }
+    if (effort == .off) params.think_budget = 0;
+    const no_think = (effort == .off);
+
+    var msgs: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        for (msgs.items) |m| {
+            allocator.free(m.content);
+            for (m.tool_calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments_json);
+            }
+            if (m.tool_calls.len > 0) allocator.free(m.tool_calls);
+        }
+        msgs.deinit(allocator);
+    }
+
+    if (use_tools) {
+        const web_hint = "Web UI note: You are running inside the AirMind Web UI. Tool `plot_chart` and fenced ```svg or ```html code blocks render directly as live visual charts/widgets inside the page—use `plot_chart` or fenced ```svg/```html instead of creating files unless the user explicitly asks to save a file.";
+        const asp = try agent.buildAgentSystemPrompt(allocator, web_hint);
+        try msgs.append(allocator, .{ .role = "system", .content = asp });
+    }
+
+    var latest_img_bytes: ?[]u8 = null;
+    defer if (latest_img_bytes) |ib| allocator.free(ib);
+
+    for (msgs_val.array.items) |item| {
+        if (item != .object) continue;
+        const rval = item.object.get("role") orelse continue;
+        if (rval != .string) continue;
+        const role: []const u8 = if (std.mem.eql(u8, rval.string, "assistant"))
+            "assistant"
+        else if (std.mem.eql(u8, rval.string, "tool"))
+            "tool"
+        else if (std.mem.eql(u8, rval.string, "system"))
+            "system"
+        else
+            "user";
+        const ctext = if (item.object.get("content")) |cv| (if (cv == .string) cv.string else "") else "";
+        var content_buf: std.ArrayList(u8) = .empty;
+        errdefer content_buf.deinit(allocator);
+        if (item.object.get("image_base64")) |iv| {
+            if (iv == .string and iv.string.len > 0) {
+                if (try decodeBase64Image(allocator, iv.string)) |raw_bytes| {
+                    if (latest_img_bytes) |old| allocator.free(old);
+                    latest_img_bytes = raw_bytes;
+                    try content_buf.appendSlice(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n");
+                }
+            }
+        }
+        try content_buf.appendSlice(allocator, ctext);
+
+        var tcs_in: std.ArrayList(ToolCallMsg) = .empty;
+        errdefer {
+            for (tcs_in.items) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments_json);
+            }
+            tcs_in.deinit(allocator);
+        }
+        if (item.object.get("tool_calls")) |tcv| {
+            if (tcv == .array) {
+                for (tcv.array.items) |tci| {
+                    if (tci != .object) continue;
+                    const tn = if (tci.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                    const ta = if (tci.object.get("arguments_json")) |av| (if (av == .string) av.string else "{}") else "{}";
+                    if (tn.len == 0) continue;
+                    try tcs_in.append(allocator, .{
+                        .name = try allocator.dupe(u8, tn),
+                        .arguments_json = try allocator.dupe(u8, ta),
+                    });
+                }
+            }
+        }
+        try msgs.append(allocator, .{
+            .role = role,
+            .content = try content_buf.toOwnedSlice(allocator),
+            .tool_calls = try tcs_in.toOwnedSlice(allocator),
+        });
+    }
+
+    // When Write/Shell is OFF, expose ONLY the 7 read-only tools (omit write_file/edit_file/run_shell)
+    // so the model never wastes time generating blocked mutating calls!
+    const tools_slice: []const []const u8 = if (!use_tools)
+        &.{}
+    else if (allow_write)
+        &agent.AGENT_TOOLS_JSON
+    else
+        agent.AGENT_TOOLS_JSON[0..7];
+
+    try sendSseHeaders(w);
+
+    var total_cached: usize = 0;
+    var total_prefill: usize = 0;
+    var total_prefill_ms: f64 = 0.0;
+    var total_completion: usize = 0;
+    var total_decode_ms: f64 = 0.0;
+    var total_spec: usize = 0;
+    var total_tools: usize = 0;
+    var last_finish: []const u8 = "stop";
+
+    const WebSseCtx = struct {
+        w: *Io.Writer,
+        allocator: Allocator,
+        has_tools: bool,
+        raw_reply: *std.ArrayList(u8),
+        streamed_len: *usize,
+        think_streamed: *usize,
+        in_think: *bool,
+        in_tool_call: *bool,
+        tool_bytes_ping: *usize,
+
+        fn emitEvent(ctx: @This(), ev_name: []const u8, delta: []const u8) !void {
+            if (delta.len == 0) return;
+            try ctx.w.print("event: {s}\ndata: {{\"delta\":", .{ev_name});
+            try writeJsonString(ctx.w, delta);
+            try ctx.w.writeAll("}\n\n");
+            try ctx.w.flush();
+        }
+
+        fn onChunk(ctx: @This(), chunk: []const u8) !void {
+            if (!ctx.has_tools and !ctx.in_think.*) {
+                try ctx.emitEvent("text", chunk);
+                return;
+            }
+            try ctx.raw_reply.appendSlice(ctx.allocator, chunk);
+            if (ctx.in_think.*) {
+                const full_t = ctx.raw_reply.items;
+                if (std.mem.indexOf(u8, full_t, "</think>")) |end_idx| {
+                    if (end_idx > ctx.think_streamed.*) {
+                        try ctx.emitEvent("think", full_t[ctx.think_streamed.*..end_idx]);
+                        ctx.think_streamed.* = end_idx;
+                    }
+                    ctx.in_think.* = false;
+                    var after = end_idx + "</think>".len;
+                    while (after < full_t.len and (full_t[after] == '\r' or full_t[after] == '\n')) : (after += 1) {}
+                    ctx.streamed_len.* = after;
+                    if (!ctx.has_tools) {
+                        if (after < full_t.len) {
+                            try ctx.emitEvent("text", full_t[after..]);
+                            ctx.streamed_len.* = full_t.len;
+                        }
+                        return;
+                    }
+                } else {
+                    const hold_t: usize = "</think>".len + 2;
+                    if (full_t.len > ctx.think_streamed.* + hold_t) {
+                        const avail = full_t[ctx.think_streamed.* .. full_t.len - hold_t];
+                        const safe = validUtf8PrefixLen(avail);
+                        if (safe > 0) {
+                            try ctx.emitEvent("think", avail[0..safe]);
+                            ctx.think_streamed.* += safe;
+                        }
+                    }
+                    return;
+                }
+            }
+            if (!ctx.has_tools) {
+                const rem = ctx.raw_reply.items[ctx.streamed_len.*..];
+                if (rem.len > 0) {
+                    try ctx.emitEvent("text", rem);
+                    ctx.streamed_len.* = ctx.raw_reply.items.len;
+                }
+                return;
+            }
+            if (ctx.in_tool_call.*) {
+                // Keep UI visibly alive while model drafts long tool arguments!
+                if (ctx.raw_reply.items.len >= ctx.tool_bytes_ping.* + 48) {
+                    ctx.tool_bytes_ping.* = ctx.raw_reply.items.len;
+                    const tc_chars = ctx.raw_reply.items.len -| ctx.streamed_len.*;
+                    try ctx.w.print("event: status\ndata: {{\"text\":\"Preparing tool call ({d} chars)...\"}}\n\n", .{tc_chars});
+                    try ctx.w.flush();
+                }
+                return;
+            }
+
+            const full = ctx.raw_reply.items;
+            const tail = full[ctx.streamed_len.*..];
+            if (findRealToolCallTag(full, ctx.streamed_len.*)) |tc_abs| {
+                const tc_rel = tc_abs - ctx.streamed_len.*;
+                if (tc_rel > 0) {
+                    try ctx.emitEvent("text", tail[0..tc_rel]);
+                    ctx.streamed_len.* += tc_rel;
+                }
+                ctx.in_tool_call.* = true;
+                return;
+            }
+            const hold: usize = "<tool_call>".len + 2;
+            if (tail.len > hold) {
+                const safe = validUtf8PrefixLen(tail[0 .. tail.len - hold]);
+                if (safe > 0) {
+                    try ctx.emitEvent("text", tail[0..safe]);
+                    ctx.streamed_len.* += safe;
+                }
+            }
+        }
+    };
+
+    var step_i: usize = 0;
+    while (step_i < max_steps) : (step_i += 1) {
+        const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_slice, no_think, session.max_ctx);
+        const prompt_str = fitted.prompt_str;
+        var prompt_ids = fitted.prompt_ids;
+        defer allocator.free(prompt_str);
+        defer allocator.free(prompt_ids);
+
+        var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+        defer if (builtin.os.tag == .macos) {
+            if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+            if (active_img_emb) |*im| im.deinit(allocator);
+        };
+        if (step_i == 0) {
+            if (latest_img_bytes) |ib| {
+                const tv0 = Io.Clock.awake.now(io);
+                active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
+                const tv1 = Io.Clock.awake.now(io);
+                const vis_ms = @as(f64, @floatFromInt(tv0.durationTo(tv1).nanoseconds)) / 1e6;
+                try w.print("event: vision\ndata: {{\"ms\":{d:.1}}}\n\n", .{vis_ms});
+                try w.flush();
+            }
+        }
+        if (prompt_ids.len >= session.max_ctx) {
+            try w.writeAll("event: error\ndata: {\"message\":\"Prompt exceeds context window\"}\n\n");
+            try w.flush();
+            return;
+        }
+
+        _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
+
+        var raw_reply: std.ArrayList(u8) = .empty;
+        defer raw_reply.deinit(allocator);
+        var streamed_len: usize = 0;
+        var think_streamed: usize = 0;
+        var in_think: bool = !no_think;
+        var in_tool_call: bool = false;
+        var tool_bytes_ping: usize = 0;
+
+        const wctx = WebSseCtx{
+            .w = w,
+            .allocator = allocator,
+            .has_tools = use_tools,
+            .raw_reply = &raw_reply,
+            .streamed_len = &streamed_len,
+            .think_streamed = &think_streamed,
+            .in_think = &in_think,
+            .in_tool_call = &in_tool_call,
+            .tool_bytes_ping = &tool_bytes_ping,
+        };
+
+        var step_params = params;
+        step_params.prefill_ping_writer = w;
+        step_params.prefill_ping_payload = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+
+        const st = session.generate(io, prompt_ids, step_params, wctx, WebSseCtx.onChunk) catch |err| {
+            // Client disconnected (BrokenPipe / ConnectionResetByPeer) -> stop cleanly!
+            std.debug.print("[airmind-ui] #{d} stream aborted ({s})\n", .{ req_id, @errorName(err) });
+            return;
+        };
+        if (std.mem.eql(u8, st.finish_reason, "disconnected")) return;
+
+        if (step_i == 0) total_cached = st.cached_tokens;
+        total_prefill += st.prefill_tokens;
+        total_prefill_ms += st.prefill_ms;
+        total_completion += st.completion_tokens;
+        total_decode_ms += st.decode_ms;
+        total_spec += st.spec_accepted;
+        last_finish = st.finish_reason;
+
+        // Flush any remaining held-back thinking or visible text
+        if (in_think) {
+            if (think_streamed < raw_reply.items.len) {
+                try wctx.emitEvent("think", raw_reply.items[think_streamed..]);
+            }
+        } else if (use_tools and !in_tool_call and streamed_len < raw_reply.items.len) {
+            try wctx.emitEvent("text", raw_reply.items[streamed_len..]);
+        }
+
+        if (!use_tools) {
+            const split_nt = splitThinkReply(raw_reply.items, !no_think);
+            const asst_nt = if (split_nt.thinking.len > 0)
+                try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_nt.thinking, split_nt.visible })
+            else
+                try allocator.dupe(u8, split_nt.visible);
+            try msgs.append(allocator, .{ .role = "assistant", .content = asst_nt });
+            break;
+        }
+
+        const split_a = splitThinkReply(raw_reply.items, !no_think);
+        var parsed_reply = try parseQwen4ToolCalls(allocator, split_a.visible);
+        defer parsed_reply.deinit(allocator);
+        if (parsed_reply.tool_calls.len == 0) {
+            const asst_final = if (split_a.thinking.len > 0)
+                try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_a.thinking, parsed_reply.visible_text })
+            else
+                try allocator.dupe(u8, parsed_reply.visible_text);
+            try msgs.append(allocator, .{ .role = "assistant", .content = asst_final });
+            break;
+        }
+
+        // Append assistant turn with tool calls to conversation history
+        var tc_msgs: std.ArrayList(ToolCallMsg) = .empty;
+        errdefer {
+            for (tc_msgs.items) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments_json);
+            }
+            tc_msgs.deinit(allocator);
+        }
+        for (parsed_reply.tool_calls) |tc| {
+            try tc_msgs.append(allocator, .{
+                .name = try allocator.dupe(u8, tc.name),
+                .arguments_json = try allocator.dupe(u8, tc.arguments_json),
+            });
+        }
+        const asst_content = if (split_a.thinking.len > 0)
+            try std.fmt.allocPrint(allocator, "<think>{s}</think>\n{s}", .{ split_a.thinking, parsed_reply.visible_text })
+        else
+            try allocator.dupe(u8, parsed_reply.visible_text);
+        try msgs.append(allocator, .{
+            .role = "assistant",
+            .content = asst_content,
+            .tool_calls = try tc_msgs.toOwnedSlice(allocator),
+        });
+
+        // Execute each tool call and stream `tool_start` / `tool_result` SSE events!
+        for (parsed_reply.tool_calls) |tc| {
+            total_tools += 1;
+            const preview = try agent.formatToolPreview(allocator, tc.name, tc.arguments_json);
+            defer allocator.free(preview);
+
+            try w.writeAll("event: tool_start\ndata: {\"name\":");
+            try writeJsonString(w, tc.name);
+            try w.writeAll(",\"preview\":");
+            try writeJsonString(w, preview);
+            try w.writeAll("}\n\n");
+            try w.flush();
+
+            const tt0 = Io.Clock.awake.now(io);
+            var tool_ok = false;
+            var tool_summary: []u8 = undefined;
+            var tool_output: []u8 = undefined;
+
+            if (agent.isMutatingTool(tc.name) and !allow_write) {
+                tool_ok = false;
+                tool_summary = try allocator.dupe(u8, "blocked (Write: Off)");
+                tool_output = try std.fmt.allocPrint(
+                    allocator,
+                    "Tool `{s}` was blocked because Write/Shell mode is OFF in the Web UI. Explain what you intended to change, or ask the user to toggle `Write · On`.",
+                    .{tc.name},
+                );
+            } else {
+                const res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
+                tool_ok = res.ok;
+                tool_summary = res.summary;
+                tool_output = res.output;
+            }
+            defer allocator.free(tool_summary);
+            defer allocator.free(tool_output);
+
+            const tt1 = Io.Clock.awake.now(io);
+            const tool_ms: usize = @intFromFloat(@as(f64, @floatFromInt(tt0.durationTo(tt1).nanoseconds)) / 1e6);
+
+            const out_cap = validUtf8PrefixLen(tool_output[0..@min(tool_output.len, 1200)]);
+            try w.writeAll("event: tool_result\ndata: {\"name\":");
+            try writeJsonString(w, tc.name);
+            try w.print(",\"ok\":{s},\"ms\":{d},\"summary\":", .{ if (tool_ok) "true" else "false", tool_ms });
+            try writeJsonString(w, tool_summary);
+            try w.writeAll(",\"output\":");
+            try writeJsonString(w, tool_output[0..out_cap]);
+            try w.writeAll("}\n\n");
+            try w.flush();
+
+            // Emit structured chart data for inline interactive SVG rendering in Web UI!
+            if (tool_ok and std.mem.eql(u8, tc.name, "plot_chart")) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments_json, .{})) |pv| {
+                    defer pv.deinit();
+                    try w.writeAll("event: chart\ndata: ");
+                    try writeJsonValue(w, pv.value);
+                    try w.writeAll("\n\n");
+                    try w.flush();
+                } else |_| {}
+            }
+
+            // Keep tool outputs bounded in history (~8 KiB) so one huge JSON API doesn't flood 10K+ tokens
+            const store_cap = validUtf8PrefixLen(tool_output[0..@min(tool_output.len, 8192)]);
+            try msgs.append(allocator, .{
+                .role = "tool",
+                .content = try allocator.dupe(u8, tool_output[0..store_cap]),
+            });
+        }
+    }
+
+    // Emit full wire message history (excluding system prompt at index 0 when tools enabled)
+    // so the next turn preserves 100% KV/GDN prefix cache AND keeps all tool results in context!
+    {
+        const start_m: usize = if (use_tools and msgs.items.len > 0 and std.mem.eql(u8, msgs.items[0].role, "system")) 1 else 0;
+        var haw: Io.Writer.Allocating = .init(allocator);
+        defer haw.deinit();
+        const hw = &haw.writer;
+        try hw.writeAll("{\"messages\":[");
+        for (msgs.items[start_m..], 0..) |m, mi| {
+            if (mi > 0) try hw.writeByte(',');
+            try hw.writeAll("{\"role\":");
+            try writeJsonString(hw, m.role);
+            try hw.writeAll(",\"content\":");
+            try writeJsonString(hw, m.content);
+            if (m.tool_calls.len > 0) {
+                try hw.writeAll(",\"tool_calls\":[");
+                for (m.tool_calls, 0..) |tc, ti| {
+                    if (ti > 0) try hw.writeByte(',');
+                    try hw.writeAll("{\"name\":");
+                    try writeJsonString(hw, tc.name);
+                    try hw.writeAll(",\"arguments_json\":");
+                    try writeJsonString(hw, tc.arguments_json);
+                    try hw.writeByte('}');
+                }
+                try hw.writeByte(']');
+            }
+            try hw.writeByte('}');
+        }
+        try hw.writeAll("]}");
+        try w.writeAll("event: wire_msgs\ndata: ");
+        try w.writeAll(haw.written());
+        try w.writeAll("\n\n");
+        try w.flush();
+    }
+
+    const pre_tps = if (total_prefill_ms > 0) @as(f64, @floatFromInt(total_prefill)) / (total_prefill_ms / 1000.0) else 0.0;
+    const dec_tps = if (total_decode_ms > 0) @as(f64, @floatFromInt(total_completion)) / (total_decode_ms / 1000.0) else 0.0;
+    try w.print(
+        "event: stats\ndata: {{\"cached\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"completion_tokens\":{d},\"decode_tps\":{d:.1},\"spec_accepted\":{d},\"ctx_used\":{d},\"max_ctx\":{d},\"tools_run\":{d}}}\n\n" ++
+            "event: done\ndata: {{\"finish_reason\":\"{s}\"}}\n\n",
+        .{
+            total_cached,
+            total_prefill,
+            pre_tps,
+            total_completion,
+            dec_tps,
+            total_spec,
+            session.currentPos(),
+            session.max_ctx,
+            total_tools,
+            last_finish,
+        },
+    );
+    try w.flush();
+
+    std.debug.print(
+        "[airmind-ui] #{d} POST /api/agent | cached={d} prefill={d} ({d:.1} tok/s) | decode={d} ({d:.1} tok/s) | tools={d}\n",
+        .{ req_id, total_cached, total_prefill, pre_tps, total_completion, dec_tps, total_tools },
+    );
 }
 
 // ============================================================================

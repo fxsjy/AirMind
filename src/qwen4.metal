@@ -4300,9 +4300,14 @@ kernel void k_qsa_attn_sparse_splitk(
     float4 acc1 = float4(0.0f);
 
     for (uint si = si_start; si < si_end; ++si) {
-        uint pos = (si < n_blk_toks)
-            ? (sel_blocks[si / p.kpool] * p.kpool + (si % p.kpool))
-            : (tail_start + (si - n_blk_toks));
+        uint pos;
+        if (si < n_blk_toks) {
+            uint blk_start = sel_blocks[si / p.kpool] * p.kpool;
+            if (blk_start >= tail_start) continue; // Strict causality & no double-counting of tail tokens
+            pos = blk_start + (si % p.kpool);
+        } else {
+            pos = tail_start + (si - n_blk_toks);
+        }
         uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
         device const uchar *kp = kv_k + h_off;
         float ks = float(((device const half *)kp)[sb]);

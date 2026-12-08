@@ -29,6 +29,11 @@ pub const GenParams = struct {
     show_progress: bool = false,
     check_interrupt: bool = false,
     stop_seqs: []const []const u8 = &.{},
+    /// Optional SSE stream writer + keepalive payload (e.g. `event: ping\ndata: {"type":"ping"}\n\n`)
+    /// flushed after each 1024-tok prefill chunk to prevent client idle timeouts AND abort GPU work
+    /// immediately if the client socket disconnects!
+    prefill_ping_writer: ?*Io.Writer = null,
+    prefill_ping_payload: []const u8 = "",
 };
 
 // Async-signal-safe Ctrl-C (SIGINT) flag for interrupting active REPL generation without exiting!
@@ -349,6 +354,19 @@ fn findRealToolCallTag(buf: []const u8, from: usize) ?usize {
     return null;
 }
 
+/// Reject malformed tool names caused by missing `>` (e.g. `B grep`, `B/src/build.zig\n</parameter`).
+fn isValidToolName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '_' or ch == '-' or ch == '.' or ch == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /// Parses Qwen4 `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
 /// (and fallback JSON `<tool_call>{"name":...,"arguments":...}</tool_call>`) into OpenAI tool calls!
 /// Safely rejects truncated `<tool_call>` blocks missing closing `</tool_call>` / `</parameter>`
@@ -389,7 +407,7 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
             const name_start = fn_s + "<function=".len;
             const name_end_rel = std.mem.indexOfScalar(u8, block[name_start..], '>') orelse continue;
             const fn_name = std.mem.trim(u8, block[name_start .. name_start + name_end_rel], " \t\r\n");
-            if (fn_name.len == 0) continue;
+            if (!isValidToolName(fn_name)) continue;
 
             const params_region_start = name_start + name_end_rel + 1;
             const fn_end_rel = std.mem.indexOf(u8, block[params_region_start..], "</function>") orelse (block.len - params_region_start);
@@ -547,23 +565,42 @@ fn fitHttpChatPromptToCtx(
     errdefer allocator.free(prompt_ids);
     const orig_tokens = prompt_ids.len;
 
-    const safe_limit: usize = if (max_ctx > 512) max_ctx - 384 else max_ctx;
+    const safe_limit: usize = if (max_ctx > 8192) max_ctx - 4096 else if (max_ctx > 512) max_ctx - 384 else max_ctx;
     if (prompt_ids.len <= safe_limit) {
         return .{ .prompt_str = prompt_str, .prompt_ids = prompt_ids, .orig_tokens = orig_tokens };
     }
 
     var pass: usize = 0;
-    while (prompt_ids.len > safe_limit and pass < 6) : (pass += 1) {
-        // Find the largest trimmable message (prefer `role == "tool"` first, then non-system `user`)
+    while (prompt_ids.len > safe_limit and pass < 8) : (pass += 1) {
+        // CRITICAL FOR KV/GDN PREFIX CACHE:
+        // Trim the NEWEST (tail-most) oversized `tool` message FIRST so the existing 50K-110K
+        // conversation prefix stays 100% cache-valid instead of mutating Turn 1 and triggering
+        // a 3-4 minute full re-prefill from token 0!
         var best_idx: ?usize = null;
-        var best_len: usize = 1024;
-        for (msgs, 0..) |m, idx| {
-            const is_tool = std.mem.eql(u8, m.role, "tool");
-            const is_user = std.mem.eql(u8, m.role, "user");
-            if ((pass < 4 and is_tool) or (pass >= 4 and (is_tool or is_user))) {
-                if (m.content.len > best_len) {
-                    best_len = m.content.len;
-                    best_idx = idx;
+        var best_len: usize = 0;
+        if (pass < 2) {
+            // Pass 0-1: find the newest oversized tool message (>= 4 KiB) from the tail
+            var rev: usize = msgs.len;
+            while (rev > 0) {
+                rev -= 1;
+                if (std.mem.eql(u8, msgs[rev].role, "tool") and msgs[rev].content.len > 4096) {
+                    best_idx = rev;
+                    best_len = msgs[rev].content.len;
+                    break;
+                }
+            }
+        }
+        if (best_idx == null) {
+            // Pass 2+: fall back to largest trimmable message (prefer newest on ties!)
+            best_len = 1024;
+            for (msgs, 0..) |m, idx| {
+                const is_tool = std.mem.eql(u8, m.role, "tool");
+                const is_user = std.mem.eql(u8, m.role, "user");
+                if ((pass < 5 and is_tool) or (pass >= 5 and (is_tool or is_user))) {
+                    if (m.content.len >= best_len) {
+                        best_len = m.content.len;
+                        best_idx = idx;
+                    }
                 }
             }
         }
@@ -571,7 +608,7 @@ fn fitHttpChatPromptToCtx(
         const excess_tok = prompt_ids.len - safe_limit;
         // Estimate this message's byte-to-token ratio proportionally so we keep as much recent tail as fits!
         const est_msg_tok = @max(@as(usize, 1), (best_len * prompt_ids.len) / @max(@as(usize, 1), prompt_str.len));
-        const target_bytes = if (est_msg_tok > excess_tok + 128)
+        const target_bytes = if (est_msg_tok > excess_tok + 256)
             @max(@as(usize, 1024), (best_len * (est_msg_tok - excess_tok)) / est_msg_tok)
         else
             @max(@as(usize, 1024), best_len / 4);
@@ -822,8 +859,10 @@ pub const Session = struct {
                 _ = try eng.forwardBatch(tail[p_off .. p_off + chunk], .none);
                 if (mtp_active) _ = eng.mtpFeedKvBatch(tail[p_off .. p_off + chunk], abs_off);
                 eng.commitBatch(chunk);
+                if (eng.hasDFlash2()) eng.commitDFlash2Taps(chunk, abs_off);
             } else {
-                _ = try eng.forwardPrefillChunk(tail[p_off .. p_off + chunk], false);
+                const rem_after = tail.len - (p_off + chunk);
+                _ = try eng.forwardPrefillChunkOpt(tail[p_off .. p_off + chunk], false, rem_after < 2048);
                 if (mtp_active) _ = eng.mtpFeedKvBatch(tail[p_off .. p_off + chunk], abs_off);
             }
             try self.fed_tokens.appendSlice(self.allocator, tail[p_off .. p_off + chunk]);
@@ -989,8 +1028,10 @@ pub const Session = struct {
                     _ = try eng.forwardBatch(prefix_ids[p_off .. p_off + chunk], .none);
                     if (mtp_active) _ = eng.mtpFeedKvBatch(prefix_ids[p_off .. p_off + chunk], p_off);
                     eng.commitBatch(chunk);
+                    if (eng.hasDFlash2()) eng.commitDFlash2Taps(chunk, p_off);
                 } else {
-                    _ = try eng.forwardPrefillChunk(prefix_ids[p_off .. p_off + chunk], false);
+                    const rem_after = prefix_ids.len - (p_off + chunk);
+                    _ = try eng.forwardPrefillChunkOpt(prefix_ids[p_off .. p_off + chunk], false, rem_after < 2048);
                     if (mtp_active) _ = eng.mtpFeedKvBatch(prefix_ids[p_off .. p_off + chunk], p_off);
                 }
                 try self.fed_tokens.appendSlice(self.allocator, prefix_ids[p_off .. p_off + chunk]);
@@ -1210,6 +1251,9 @@ pub const Session = struct {
             const use_dflash = params.use_spec and eng.hasDFlash2();
             var dflash_al_ema: f32 = 4.5;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
+            if (self.enable_snapshots and new_prompt.len >= 4096) {
+                std.debug.print("[airmind-serve] Prefilling {d} new tok (cached={d}, total={d}/{d})...\n", .{ new_prompt.len, start_idx, full_prompt_ids.len, self.max_ctx });
+            }
             const max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < new_prompt.len) {
@@ -1249,8 +1293,10 @@ pub const Session = struct {
                         last_logits = lp[0..self.cfg.n_vocab];
                     }
                     eng.commitBatch(chunk);
+                    if (use_dflash) eng.commitDFlash2Taps(chunk, abs_off);
                 } else {
-                    const pr = try eng.forwardPrefillChunk(new_prompt[p_off .. p_off + chunk], is_last);
+                    const rem_after = new_prompt.len - (p_off + chunk);
+                    const pr = try eng.forwardPrefillChunkOpt(new_prompt[p_off .. p_off + chunk], is_last, rem_after < 2048);
                     gpu_prefill_s += pr.gpu_seconds;
                     if (use_mtp) {
                         gpu_prefill_s += eng.mtpFeedKvBatch(new_prompt[p_off .. p_off + chunk], abs_off);
@@ -1265,6 +1311,23 @@ pub const Session = struct {
                 }
                 try self.fed_tokens.appendSlice(self.allocator, new_prompt[p_off .. p_off + chunk]);
                 p_off += chunk;
+                // Emit SSE keepalive ping after each chunk during multi-chunk prefill & abort immediately if client disconnected!
+                if (!is_last) {
+                    if (params.prefill_ping_writer) |pw| {
+                        if (params.prefill_ping_payload.len > 0) {
+                            pw.writeAll(params.prefill_ping_payload) catch {
+                                std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
+                                stats.finish_reason = "disconnected";
+                                return stats;
+                            };
+                            pw.flush() catch {
+                                std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
+                                stats.finish_reason = "disconnected";
+                                return stats;
+                            };
+                        }
+                    }
+                }
             }
 
             const t1 = Io.Clock.awake.now(io);
@@ -4759,7 +4822,10 @@ fn handleConnection(
                 .in_tool_call = &in_tool_call,
             };
 
+            params.prefill_ping_writer = w;
+            params.prefill_ping_payload = ": keepalive\n\n";
             const st = try session.generate(io, prompt_ids, params, sse_ctx, SseCtx.onChunk);
+            if (std.mem.eql(u8, st.finish_reason, "disconnected")) return;
 
             var finish_reason = if (std.mem.eql(u8, st.finish_reason, "repeat_loop")) "length" else st.finish_reason;
             var n_tool_calls: usize = 0;
@@ -4945,7 +5011,10 @@ fn handleAnthropicMessages(
                         no_think = false;
                         const req_b = jsonUsize(thv.object, "budget_tokens", 0);
                         if (req_b > 0) {
-                            params.think_budget = @min(req_b, 2048);
+                            // Keep sustained GPU heat/fan reasonable when running in default low-think mode;
+                            // explicit unbounded `--think` (base_params.think_budget == 0) still allows up to 2048.
+                            const max_cap: usize = if (base_params.think_budget > 0) 1024 else 2048;
+                            params.think_budget = @min(req_b, max_cap);
                         } else if (params.think_budget == 0) {
                             params.think_budget = 384;
                         }
@@ -4972,6 +5041,8 @@ fn handleAnthropicMessages(
         for (tools_list.items) |tj| allocator.free(tj);
         tools_list.deinit(allocator);
     }
+    var allowed_tool_names: std.ArrayList([]const u8) = .empty;
+    defer allowed_tool_names.deinit(allocator);
     const tool_choice = parseToolChoice(obj);
     if (tool_choice != .none) {
         if (obj.get("tools")) |tv| {
@@ -4981,6 +5052,7 @@ fn handleAnthropicMessages(
                     const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
                     if (tname.len == 0) continue;
                     if (tool_choice == .only_name and !std.mem.eql(u8, tname, tool_choice.only_name)) continue;
+                    try allowed_tool_names.append(allocator, tname);
                     var taw: Io.Writer.Allocating = .init(allocator);
                     defer taw.deinit();
                     try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
@@ -5402,7 +5474,10 @@ fn handleAnthropicMessages(
             .next_block_idx = &next_block_idx,
         };
 
+        params.prefill_ping_writer = w;
+        params.prefill_ping_payload = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
         const st = try session.generate(io, prompt_ids, params, actx, AnthSseCtx.onChunk);
+        if (std.mem.eql(u8, st.finish_reason, "disconnected")) return;
 
         var stop_reason: []const u8 = if (std.mem.eql(u8, st.finish_reason, "length") or std.mem.eql(u8, st.finish_reason, "repeat_loop"))
             "max_tokens"
@@ -5428,9 +5503,19 @@ fn handleAnthropicMessages(
                 next_block_idx += 1;
             }
             if (parsed_reply.tool_calls.len > 0) {
-                n_tool_calls = parsed_reply.tool_calls.len;
-                stop_reason = "tool_use";
                 for (parsed_reply.tool_calls, 0..) |tc, tci| {
+                    if (allowed_tool_names.items.len > 0) {
+                        var declared = false;
+                        for (allowed_tool_names.items) |an| {
+                            if (std.mem.eql(u8, an, tc.name)) {
+                                declared = true;
+                                break;
+                            }
+                        }
+                        if (!declared) continue;
+                    }
+                    n_tool_calls += 1;
+                    stop_reason = "tool_use";
                     const bidx = next_block_idx;
                     next_block_idx += 1;
                     try w.print(
@@ -5487,7 +5572,19 @@ fn handleAnthropicMessages(
         defer if (parsed_opt) |*p| p.deinit(allocator);
         if (has_tools) {
             parsed_opt = try parseQwen4ToolCalls(allocator, split_ns.visible);
-            if (parsed_opt.?.tool_calls.len > 0) stop_reason = "tool_use";
+            for (parsed_opt.?.tool_calls) |tc| {
+                var declared = (allowed_tool_names.items.len == 0);
+                for (allowed_tool_names.items) |an| {
+                    if (std.mem.eql(u8, an, tc.name)) {
+                        declared = true;
+                        break;
+                    }
+                }
+                if (declared) {
+                    stop_reason = "tool_use";
+                    break;
+                }
+            }
         }
         const vis_text = if (parsed_opt) |p| p.visible_text else split_ns.visible;
 
@@ -5513,6 +5610,16 @@ fn handleAnthropicMessages(
         }
         if (parsed_opt) |p| {
             for (p.tool_calls, 0..) |tc, tci| {
+                if (allowed_tool_names.items.len > 0) {
+                    var declared = false;
+                    for (allowed_tool_names.items) |an| {
+                        if (std.mem.eql(u8, an, tc.name)) {
+                            declared = true;
+                            break;
+                        }
+                    }
+                    if (!declared) continue;
+                }
                 if (wrote_block) try jw.writeAll(",");
                 try jw.print("{{\"type\":\"tool_use\",\"id\":\"toolu_airmind_{d}_{d}\",\"name\":", .{ req_id, tci });
                 try writeJsonString(jw, tc.name);
@@ -5594,6 +5701,17 @@ test "parseQwen4ToolCalls parses XML function calls and typed parameters" {
     try std.testing.expectEqualStrings("glob_files", res.tool_calls[0].name);
     try std.testing.expectEqualStrings("{\"pattern\":\"**/*.zig\",\"limit\":20,\"recursive\":true}", res.tool_calls[0].arguments_json);
     try std.testing.expect(!res.truncated_tool_call);
+
+    // Malformed `<function=...` missing `>` must NOT emit garbage tool names like `B grep` or `B/src/build.zig\n</parameter`
+    const bad1 = "<tool_call>\n<function=B/src/metal_bridge.h\n</parameter>\n</function>\n</tool_call>";
+    var bres1 = try parseQwen4ToolCalls(std.testing.allocator, bad1);
+    defer bres1.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), bres1.tool_calls.len);
+
+    const bad2 = "<tool_call>\n<function=B grep>\n</function>\n</tool_call>";
+    var bres2 = try parseQwen4ToolCalls(std.testing.allocator, bad2);
+    defer bres2.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), bres2.tool_calls.len);
 
     // Truncated write_file missing </tool_call> must NOT execute a partial call missing content!
     const trunc = "<tool_call>\n<function=write_file>\n<parameter=path>\na.html\n</parameter>\n<parameter=content>\n<html>...";

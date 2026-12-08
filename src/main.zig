@@ -737,8 +737,10 @@ pub fn main(init: std.process.Init) !void {
                             last_logits = lp[0..cfg.n_vocab];
                         }
                         eng.commitBatch(chunk);
+                        if (use_spec and eng.hasDFlash2()) eng.commitDFlash2Taps(chunk, p_off);
                     } else {
-                        const pr = try eng.forwardPrefillChunk(prompt_ids[p_off .. p_off + chunk], is_last_chunk);
+                        const rem_after = prompt_ids.len - (p_off + chunk);
+                        const pr = try eng.forwardPrefillChunkOpt(prompt_ids[p_off .. p_off + chunk], is_last_chunk, rem_after < 2048);
                         gpu_prefill_s += pr.gpu_seconds;
                         if (use_spec and mtp_k > 0 and eng.mtp != null) {
                             gpu_prefill_s += eng.mtpFeedKvBatch(prompt_ids[p_off .. p_off + chunk], p_off);

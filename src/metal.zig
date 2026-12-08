@@ -3402,6 +3402,10 @@ pub const MetalEngine = struct {
     }
 
     pub fn forwardPrefillChunk(self: *MetalEngine, tokens: []const u32, compute_last_logits: bool) !struct { argmax_id: u32, gpu_seconds: f64 } {
+        return self.forwardPrefillChunkOpt(tokens, compute_last_logits, true);
+    }
+
+    pub fn forwardPrefillChunkOpt(self: *MetalEngine, tokens: []const u32, compute_last_logits: bool, ingest_dflash: bool) !struct { argmax_id: u32, gpu_seconds: f64 } {
         const M = tokens.len;
         std.debug.assert(M >= 1 and M <= self.maxPrefillChunk());
         const cfg = &self.cfg;
@@ -3547,8 +3551,10 @@ pub const MetalEngine = struct {
             c.mtl_enc_run(enc, self.p_argmax_s2, &a2b, &a2o, 3, null, 0, 1, 1, 1, 256, 1, 1);
         }
 
-        if (self.dflash2) |*df| {
-            df.encodeIngestTaps(@ptrCast(enc), M, base_pos);
+        if (ingest_dflash) {
+            if (self.dflash2) |*df| {
+                df.encodeIngestTaps(@ptrCast(enc), M, base_pos);
+            }
         }
         gpu_s += c.mtl_enc_commit_and_wait(enc);
         self.bank = dst_bank;
@@ -3872,7 +3878,9 @@ pub const MetalEngine = struct {
                 const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
                 self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, false, false);
-                const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, false, false);
+                // group_size=1 so each speculative token m=0..M-1 selects its OWN strictly causal Top-512 blocks
+                // (never leaking future draft tokens into earlier tokens' block selection!)
+                const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 1, false, false);
 
                 self.encodeMatMulBatch(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
                 const qsa_t_ok = (M_u <= 8 and @intFromEnum(lg.qsa_wq.ggml_type) == 8);
@@ -3897,7 +3905,7 @@ pub const MetalEngine = struct {
                     const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (cfg.idx_top_k + 255) / 256));
                     for (0..M) |m| {
                         const q_off = @as(u64, @intCast(m)) * q_stride;
-                        const grp: u64 = @intCast(m / 4);
+                        const grp: u64 = @intCast(m);
                         const sel_off = grp * @as(u64, @intCast(self.idx_max_sel_blks)) * 4;
                         const cnt_off = grp * 4;
                         const seq_len_m: u32 = @intCast(base_pos + m + 1);

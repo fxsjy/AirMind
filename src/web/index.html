@@ -894,18 +894,28 @@ function renderMarkdown(md) {
     return `\n\u0000CODE${idx}\u0000\n`;
   });
 
+  const isTableSep = s => /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(s);
+  const isCodeSlot = s => /^\u0000CODE(\d+)\u0000$/.test(s.trim());
+  const isSpecialStart = s => /^(#{1,6}\s|>|\s*[-*]\s+|\s*\d+\.\s+)/.test(s) || isCodeSlot(s);
+
   const lines = text.split('\n');
   let i = 0;
   while (i < lines.length) {
+    const startI = i;
     const ln = lines[i];
     if (!ln.trim()) { i++; continue; }
     const cm = ln.trim().match(/^\u0000CODE(\d+)\u0000$/);
     if (cm) { blocks.push(codeSlots[Number(cm[1])]); i++; continue; }
-    // Heading
-    const hm = ln.match(/^(#{1,3})\s+(.+)$/);
-    if (hm) { blocks.push(`<h${hm[1].length}>${inlineMd(hm[2])}</h${hm[1].length}>`); i++; continue; }
+    // Heading (supports # through ######, including mid-stream empty "### "!)
+    const hm = ln.match(/^(#{1,6})\s+(.*)$/);
+    if (hm) {
+      const lvl = Math.min(3, hm[1].length);
+      blocks.push(`<h${lvl}>${inlineMd(hm[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
     // Table
-    if (ln.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+    if (ln.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
       const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
       const headers = parseRow(ln);
       i += 2;
@@ -939,14 +949,19 @@ function renderMarkdown(md) {
       blocks.push(`<ol>${items.join('')}</ol>`);
       continue;
     }
-    // Paragraph
+    // Paragraph (guaranteed to consume at least 1 line!)
     const pl = [];
-    while (i < lines.length && lines[i].trim() && !/^(#{1,3}\s|>|\s*[-*]\s+|\s*\d+\.\s+|\u0000CODE)/.test(lines[i])) {
-      if (lines[i].includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) break;
+    while (i < lines.length && lines[i].trim() && !isSpecialStart(lines[i])) {
+      if (pl.length > 0 && lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) break;
+      pl.push(inlineMd(lines[i]));
+      i++;
+    }
+    if (pl.length === 0) {
       pl.push(inlineMd(lines[i]));
       i++;
     }
     blocks.push(`<p>${pl.join('<br>')}</p>`);
+    if (i === startI) i++; // Hard progress invariant: infinite loop impossible
   }
   return blocks.join('');
 }
@@ -1227,6 +1242,7 @@ async function submitFrom(which) {
           } else if (curEvent === 'text') {
             if (!decStart) decStart = performance.now();
             turn.text += d.delta || '';
+            turn.statusText = 'Generating...';
             tokenEvents++;
             if (tokenEvents % 5 === 0) {
               const dt = (performance.now() - decStart) / 1000;

@@ -71,6 +71,7 @@ pub const GenParams = struct {
     seed: u64 = 0, // 0 = auto fresh entropy seed per generation; non-zero = deterministic reproducible seed
     mtp_k: usize = 2,
     use_spec: bool = true,
+    save_snapshot: bool = true,
     thermal_mode: ThermalMode = .auto,
     show_progress: bool = false,
     check_interrupt: bool = false,
@@ -267,11 +268,25 @@ pub fn formatChatPromptWithEffort(
     tools_json: []const []const u8,
     effort: ReasoningEffort,
 ) ![]u8 {
+    return formatChatPromptWithHeaderAndSuffix(allocator, messages, tools_json, effort, effort == .off);
+}
+
+/// Format ChatML prompt where `header_effort` controls the leading `Reasoning effort is set to ...` line
+/// while `suffix_no_think` controls the trailing `<think></think>\n` vs `<think>` cue.
+/// Keeping `header_effort` constant across per-request `thinking: disabled` helper calls preserves 100%
+/// of the 50K+ KV/GDN prefix cache instead of busting token #8!
+pub fn formatChatPromptWithHeaderAndSuffix(
+    allocator: Allocator,
+    messages: []const ChatMessage,
+    tools_json: []const []const u8,
+    header_effort: ReasoningEffort,
+    suffix_no_think: bool,
+) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
-    try buf.appendSlice(allocator, effort.label());
+    try buf.appendSlice(allocator, header_effort.label());
     try buf.appendSlice(allocator, ".");
     if (tools_json.len > 0) {
         try buf.appendSlice(allocator,
@@ -344,7 +359,7 @@ pub fn formatChatPromptWithEffort(
         }
     }
     try buf.appendSlice(allocator, "<|im_start|>assistant\n<think>");
-    if (effort == .off) {
+    if (suffix_no_think) {
         try buf.appendSlice(allocator, "</think>\n");
     }
     return buf.toOwnedSlice(allocator);
@@ -637,15 +652,16 @@ fn fitHttpChatPromptToCtx(
     return fitHttpChatPromptToCtxWithEffort(allocator, tok, msgs, tools_json, ReasoningEffort.fromNoThink(no_think), max_ctx);
 }
 
-fn fitHttpChatPromptToCtxWithEffort(
+fn fitHttpChatPromptToCtxWithHeader(
     allocator: Allocator,
     tok: *const tokenizer.Tokenizer,
     msgs: []ChatMessage,
     tools_json: []const []const u8,
-    effort: ReasoningEffort,
+    header_effort: ReasoningEffort,
+    suffix_no_think: bool,
     max_ctx: usize,
 ) !FittedHttpPrompt {
-    var prompt_str = try formatChatPromptWithEffort(allocator, msgs, tools_json, effort);
+    var prompt_str = try formatChatPromptWithHeaderAndSuffix(allocator, msgs, tools_json, header_effort, suffix_no_think);
     errdefer allocator.free(prompt_str);
     var prompt_ids = try tok.encode(allocator, prompt_str);
     errdefer allocator.free(prompt_ids);
@@ -715,11 +731,22 @@ fn fitHttpChatPromptToCtxWithEffort(
 
         allocator.free(prompt_str);
         allocator.free(prompt_ids);
-        prompt_str = try formatChatPromptWithEffort(allocator, msgs, tools_json, effort);
+        prompt_str = try formatChatPromptWithHeaderAndSuffix(allocator, msgs, tools_json, header_effort, suffix_no_think);
         prompt_ids = try tok.encode(allocator, prompt_str);
     }
 
     return .{ .prompt_str = prompt_str, .prompt_ids = prompt_ids, .orig_tokens = orig_tokens };
+}
+
+fn fitHttpChatPromptToCtxWithEffort(
+    allocator: Allocator,
+    tok: *const tokenizer.Tokenizer,
+    msgs: []ChatMessage,
+    tools_json: []const []const u8,
+    effort: ReasoningEffort,
+    max_ctx: usize,
+) !FittedHttpPrompt {
+    return fitHttpChatPromptToCtxWithHeader(allocator, tok, msgs, tools_json, effort, effort == .off, max_ctx);
 }
 
 /// Expand any historical `<|image_pad|>` tokens in `prompt_ids_ptr` using each message's recorded
@@ -806,7 +833,7 @@ fn hasPriorPlotChart(prior_msgs: []const ChatMessage, title_opt: ?[]const u8, ar
 
 /// Unified resident inference session with exact token-prefix KV/GDN state caching.
 pub const Session = struct {
-    const MAX_SNAP_SLOTS: usize = 6;
+    const MAX_SNAP_SLOTS: usize = 8;
 
     const SnapSlot = struct {
         tokens: std.ArrayList(u32) = .empty,
@@ -922,7 +949,7 @@ pub const Session = struct {
 
     fn snapPoolBudgetBytes() usize {
         const ram_gib = detectHostRamGib();
-        if (ram_gib >= 36) return @as(usize, 4) * 1024 * 1024 * 1024; // 4 GiB -> 4-6 concurrent 50K+ agents on 48G+ Macs
+        if (ram_gib >= 36) return @as(usize, 6) * 1024 * 1024 * 1024; // 6 GiB -> 4-6 concurrent 75K+ agents on 48G+ Macs without eviction
         if (ram_gib >= 24) return @as(usize, 1280) * 1024 * 1024; // 1.25 GiB -> 3-4 concurrent agents on 24-32G Macs
         return @as(usize, 256) * 1024 * 1024; // 256 MiB safe cap on 16G Macs
     }
@@ -940,6 +967,21 @@ pub const Session = struct {
             snap.mtp_h.len +
             snap.idx_k_raw.len +
             snap.idx_k_pooled.len;
+    }
+
+    /// Returns the longest in-RAM prefix match length (active `fed_tokens` or any `snap_slots` entry).
+    fn bestInRamPrefixLen(self: *const Session, full_prompt_ids: []const u32) usize {
+        var best: usize = 0;
+        if (self.fed_tokens.items.len > 0 and
+            self.fed_tokens.items.len < full_prompt_ids.len and
+            std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]))
+        {
+            best = self.fed_tokens.items.len;
+        }
+        if (self.findBestSnapSlot(full_prompt_ids)) |si| {
+            best = @max(best, self.snap_slots[si].tokens.items.len);
+        }
+        return best;
     }
 
     /// Find the snapshot slot whose token sequence is the LONGEST strict prefix of `full_prompt_ids`.
@@ -1214,7 +1256,10 @@ pub const Session = struct {
 
         const l1_ids = try self.tok.encode(self.allocator, prompt_str[0..cut_l1]);
         defer self.allocator.free(l1_ids);
-        if (l1_ids.len < 512 or l1_ids.len + 16 >= self.max_ctx) return false;
+        // Normal static system+tools prefixes are 1K-12K tok. Never run un-pinged blocking disk prefill
+        // on abnormal dynamic >16K system blocks (e.g. 31K auto-mode classifier payloads) which would
+        // block 50s without SSE heartbeats and cause client WriteFailed timeouts!
+        if (l1_ids.len < 512 or l1_ids.len > 16384 or l1_ids.len + 16 >= self.max_ctx) return false;
         if (full_prompt_ids.len <= l1_ids.len or !std.mem.eql(u32, full_prompt_ids[0..l1_ids.len], l1_ids)) return false;
 
         // Optional L2 extended prefix (covers `<env>` + leading `<system-reminder>` blocks when >= 64 extra tokens)
@@ -1224,6 +1269,7 @@ pub const Session = struct {
             if (cut_l2 > cut_l1 + 128) {
                 const cand = try self.tok.encode(self.allocator, prompt_str[0..cut_l2]);
                 if (cand.len >= l1_ids.len + 64 and
+                    cand.len <= 16384 and
                     cand.len + 16 < self.max_ctx and
                     full_prompt_ids.len > cand.len and
                     std.mem.eql(u32, full_prompt_ids[0..cand.len], cand))
@@ -1530,6 +1576,11 @@ pub const Session = struct {
             var dflash_al_ema: f32 = 4.5;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
             const log_serve_pre = self.enable_snapshots and new_prompt.len >= 4096;
+            // For ANY multi-turn growth >= 1024 tok (no gap between 1024 and 4096!), save a shared
+            // penultimate checkpoint strictly 512 tokens before the end (ahead of any 140-450 tok
+            // trailing spinner/reminder/fork suffix). Smaller <1024 tok turns never clobber >=4K slots!
+            const save_penultimate_snap = self.enable_snapshots and new_prompt.len >= 1024;
+            var saved_penultimate = false;
             if (log_serve_pre) {
                 std.debug.print("[airmind-serve] Prefilling {d} new tok (cached={d}, total={d}/{d})...\n", .{ new_prompt.len, start_idx, full_prompt_ids.len, self.max_ctx });
             }
@@ -1551,7 +1602,13 @@ pub const Session = struct {
                 const pre_pace = metal.computeThermalPacing(mtl_tmode, ts_now, metal.isLowPowerMode());
                 const max_chunk = if (base_max_chunk <= metal.MAX_BATCH) base_max_chunk else @min(base_max_chunk, pre_pace.prefill_chunk_cap);
                 if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);
-                const chunk = @min(max_chunk, new_prompt.len - p_off);
+                const rem_all = new_prompt.len - p_off;
+                // On large prefills (>= 4096 new tok), split cleanly so a shared penultimate checkpoint lands
+                // ~512 tokens before the end (strictly ahead of any trailing 140-400 tok spinner/fork suffix!).
+                var chunk = @min(max_chunk, rem_all);
+                if (save_penultimate_snap and !saved_penultimate and rem_all > 512 and rem_all - chunk < 512) {
+                    chunk = rem_all - 512;
+                }
                 const is_last = (p_off + chunk == new_prompt.len);
                 const abs_off = start_idx + p_off;
                 const pre_gpu_before = gpu_prefill_s;
@@ -1600,6 +1657,14 @@ pub const Session = struct {
                 }
                 try self.fed_tokens.appendSlice(self.allocator, new_prompt[p_off .. p_off + chunk]);
                 p_off += chunk;
+                // On any large multi-chunk prefill (>= 4096 new tok), checkpoint right BEFORE the final
+                // <= 1024-tok tail chunk (strictly before any divergent 140-tok spinner/summary suffix!).
+                // That way even if a forked helper/spinner arrives first and prefills 32K of shared files,
+                // the real agent arriving next hits ~99% of the shared KV/GDN cache in 40ms!
+                if (save_penultimate_snap and !saved_penultimate and !is_last and (new_prompt.len - p_off) == 512) {
+                    self.saveCurrentToSnapPool();
+                    saved_penultimate = true;
+                }
                 if (log_serve_pre and !is_last and p_off >= next_pre_log) {
                     const el_s = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
                     const cur_tps = if (el_s > 0.0) @as(f64, @floatFromInt(p_off)) / el_s else 0.0;
@@ -1611,13 +1676,13 @@ pub const Session = struct {
                     if (params.prefill_ping_writer) |pw| {
                         if (params.prefill_ping_payload.len > 0) {
                             pw.writeAll(params.prefill_ping_payload) catch {
-                                if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
+                                if (self.enable_snapshots and params.save_snapshot and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
                                 std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
                                 stats.finish_reason = "disconnected";
                                 return stats;
                             };
                             pw.flush() catch {
-                                if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
+                                if (self.enable_snapshots and params.save_snapshot and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
                                 std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
                                 stats.finish_reason = "disconnected";
                                 return stats;
@@ -1643,7 +1708,12 @@ pub const Session = struct {
 
             // Checkpoint the pre-decode state into the multi-slot LRU snapshot pool so each
             // concurrent agent (Main + Explore subagents) keeps its own warm KV/GDN checkpoint!
-            if (self.enable_snapshots and self.fed_tokens.items.len >= 512) {
+            // Skip overwriting slots for one-off background/summary requests (`params.save_snapshot == false`),
+            // keep the penultimate shared checkpoint when a large prefill already saved it above,
+            // and never overwrite a huge (>= 4K) slot just to advance by < 1024 tok (protects 68K-76K slots
+            // from being clobbered by ~675-tok progress-spinner suffixes!).
+            const worth_updating_slot = (start_idx < 4096) or (new_prompt.len >= 1024);
+            if (self.enable_snapshots and params.save_snapshot and !saved_penultimate and worth_updating_slot and self.fed_tokens.items.len >= 512) {
                 self.saveCurrentToSnapPool();
             }
 
@@ -5623,6 +5693,16 @@ fn handleAnthropicMessages(
         }
     }
     if (no_think) params.think_budget = 0;
+    // Heat-smart thinking cap under `Auto` power mode: keeps visible output streaming at 100% speed
+    // while trimming hidden `<think>` token burn when the Mac warms up!
+    if (params.thermal_mode == .auto and params.think_budget > 0) {
+        const ts_b = currentThermalState();
+        if (ts_b >= 2) {
+            params.think_budget = @min(params.think_budget, @as(usize, 192));
+        } else if (ts_b == 1) {
+            params.think_budget = @min(params.think_budget, @as(usize, 384));
+        }
+    }
 
     var stop_seqs: []const []const u8 = &.{};
     defer {
@@ -5643,50 +5723,55 @@ fn handleAnthropicMessages(
     var allowed_tool_names: std.ArrayList([]const u8) = .empty;
     defer allowed_tool_names.deinit(allocator);
     const tool_choice = parseToolChoice(obj);
-    if (tool_choice != .none) {
-        if (obj.get("tools")) |tv| {
-            if (tv == .array) {
-                for (tv.array.items) |t_item| {
-                    if (t_item != .object) continue;
-                    const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-                    if (tname.len == 0) continue;
-                    if (tool_choice == .only_name and !std.mem.eql(u8, tname, tool_choice.only_name)) continue;
-                    try allowed_tool_names.append(allocator, tname);
-                    var taw: Io.Writer.Allocating = .init(allocator);
-                    defer taw.deinit();
-                    try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                    try writeJsonString(&taw.writer, tname);
-                    if (t_item.object.get("description")) |dv| {
-                        if (dv == .string and dv.string.len > 0) {
-                            try taw.writer.writeAll(",\"description\":");
-                            // Preserve full descriptions for discovery/web tools (e.g. ToolSearch lists deferred WebSearch/WebFetch);
-                            // relax cap for other tools now that 24K/32K/128K ctx + L1/L2 prefix caching are active.
-                            const is_key_tool = std.mem.eql(u8, tname, "ToolSearch") or
-                                std.mem.eql(u8, tname, "WebSearch") or
-                                std.mem.eql(u8, tname, "WebFetch");
-                            const max_desc_bytes: usize = if (is_key_tool)
-                                4096
-                            else if (session.max_ctx >= 32768)
-                                1000
-                            else
-                                600;
-                            const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, max_desc_bytes)])];
-                            try writeJsonString(&taw.writer, d_slice);
-                        }
+    // Always preserve the request's `tools` declarations in the system prompt even when `tool_choice == .none`
+    // so Claude Code background summary/progress calls (`tool_choice: none` on a 50K+ active conversation)
+    // hit 100% of the conversation's KV/GDN cache instead of re-prefilling 50K tokens!
+    if (obj.get("tools")) |tv| {
+        if (tv == .array) {
+            for (tv.array.items) |t_item| {
+                if (t_item != .object) continue;
+                const tname = if (t_item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                if (tname.len == 0) continue;
+                if (tool_choice == .only_name and !std.mem.eql(u8, tname, tool_choice.only_name)) continue;
+                try allowed_tool_names.append(allocator, tname);
+                var taw: Io.Writer.Allocating = .init(allocator);
+                defer taw.deinit();
+                try taw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+                try writeJsonString(&taw.writer, tname);
+                if (t_item.object.get("description")) |dv| {
+                    if (dv == .string and dv.string.len > 0) {
+                        try taw.writer.writeAll(",\"description\":");
+                        // Preserve full descriptions for discovery/web tools (e.g. ToolSearch lists deferred WebSearch/WebFetch);
+                        // relax cap for other tools now that 24K/32K/128K ctx + L1/L2 prefix caching are active.
+                        const is_key_tool = std.mem.eql(u8, tname, "ToolSearch") or
+                            std.mem.eql(u8, tname, "WebSearch") or
+                            std.mem.eql(u8, tname, "WebFetch");
+                        const max_desc_bytes: usize = if (is_key_tool)
+                            4096
+                        else if (session.max_ctx >= 32768)
+                            1000
+                        else
+                            600;
+                        const d_slice = dv.string[0..validUtf8PrefixLen(dv.string[0..@min(dv.string.len, max_desc_bytes)])];
+                        try writeJsonString(&taw.writer, d_slice);
                     }
-                    try taw.writer.writeAll(",\"parameters\":");
-                    if (t_item.object.get("input_schema")) |sv| {
-                        try writeJsonValue(&taw.writer, sv);
-                    } else {
-                        try taw.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
-                    }
-                    try taw.writer.writeAll("}}");
-                    try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
                 }
+                try taw.writer.writeAll(",\"parameters\":");
+                if (t_item.object.get("input_schema")) |sv| {
+                    try writeJsonValue(&taw.writer, sv);
+                } else {
+                    try taw.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
+                }
+                try taw.writer.writeAll("}}");
+                try tools_list.append(allocator, try allocator.dupe(u8, taw.written()));
             }
         }
     }
     const has_tools = (tool_choice != .none) and (tools_list.items.len > 0);
+    // One-off background helper/spinner requests (no tools, `tool_choice: none`, small `max_tokens < 1024`,
+    // or `thinking: disabled` on a thinking-enabled server) READ from `snap_slots` for instant 40ms cache hits,
+    // get fast-compacted if uncached by >=8K tok, and MUST NOT overwrite a real agent's snapshot slot!
+    params.save_snapshot = has_tools and (default_no_think or !no_think) and (params.max_tokens >= 1024);
 
     // 2. Build ChatMessage list from Anthropic `system` + `messages`
     var msgs: std.ArrayList(ChatMessage) = .empty;
@@ -5767,16 +5852,13 @@ fn handleAnthropicMessages(
                 }
                 tcs.deinit(allocator);
             }
-            var think_buf: std.ArrayList(u8) = .empty;
-            defer think_buf.deinit(allocator);
             for (content_val.array.items) |blk| {
                 if (blk != .object) continue;
                 const btype = if (blk.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-                if (std.mem.eql(u8, btype, "thinking")) {
-                    if (blk.object.get("thinking")) |tx| {
-                        if (tx == .string and tx.string.len > 0) try think_buf.appendSlice(allocator, tx.string);
-                    }
-                } else if (std.mem.eql(u8, btype, "text")) {
+                // Omit historical `thinking` blocks from earlier assistant turns (matching Qwen4's official
+                // multi-turn template) so both `thinking: enabled` turns and `thinking: disabled` background
+                // progress/summary calls produce 100% identical token prefixes and never bust 50K+ KV cache!
+                if (std.mem.eql(u8, btype, "text")) {
                     if (blk.object.get("text")) |tx| {
                         if (tx == .string) try text_buf.appendSlice(allocator, tx.string);
                     }
@@ -5796,17 +5878,9 @@ fn handleAnthropicMessages(
                     });
                 }
             }
-            const final_content = if (think_buf.items.len > 0) blk_c: {
-                const cstr = if (text_buf.items.len > 0)
-                    try std.fmt.allocPrint(allocator, "<think>{s}</think>\n\n{s}", .{ think_buf.items, text_buf.items })
-                else
-                    try std.fmt.allocPrint(allocator, "<think>{s}</think>", .{think_buf.items});
-                text_buf.deinit(allocator);
-                break :blk_c cstr;
-            } else try text_buf.toOwnedSlice(allocator);
             try msgs.append(allocator, .{
                 .role = "assistant",
-                .content = final_content,
+                .content = try text_buf.toOwnedSlice(allocator),
                 .tool_calls = try tcs.toOwnedSlice(allocator),
             });
         } else {
@@ -5865,7 +5939,7 @@ fn handleAnthropicMessages(
     }
 
     if (count_only) {
-        const ps = try formatChatPromptWithTools(allocator, msgs.items, tools_list.items, no_think);
+        const ps = try formatChatPromptWithHeaderAndSuffix(allocator, msgs.items, tools_list.items, ReasoningEffort.fromNoThink(default_no_think), no_think);
         defer allocator.free(ps);
         const pids = try session.tok.encode(allocator, ps);
         defer allocator.free(pids);
@@ -5875,8 +5949,12 @@ fn handleAnthropicMessages(
         return;
     }
 
-    const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_list.items, no_think, session.max_ctx);
-    const prompt_str = fitted.prompt_str;
+    // Keep token #8 (`Reasoning effort is set to ...`) consistent with the server default so a
+    // `thinking: disabled` + `tool_choice: none` helper turn on top of a 50K+ thinking conversation
+    // still hits 100% KV cache while cleanly disabling thinking via the trailing `<think></think>\n` suffix!
+    const header_effort = ReasoningEffort.fromNoThink(default_no_think);
+    const fitted = try fitHttpChatPromptToCtxWithHeader(allocator, session.tok, msgs.items, tools_list.items, header_effort, no_think, session.max_ctx);
+    var prompt_str = fitted.prompt_str;
     var prompt_ids = fitted.prompt_ids;
     defer allocator.free(prompt_str);
     defer allocator.free(prompt_ids);
@@ -5904,6 +5982,60 @@ fn handleAnthropicMessages(
         gpu_lock.lock();
     }
     defer gpu_lock.unlock();
+
+    // Fast-compact uncached one-off background helper/spinner requests (`!params.save_snapshot`, e.g.
+    // Claude Code's 5-word activity description with `tool_choice: none` or `thinking: disabled`) when
+    // they miss all warm in-RAM snapshot slots by >= 8,192 tokens: keep leading system/L2 prefix +
+    // the most recent 4 messages so a 5-word spinner runs in ~2s instead of re-prefilling 73K tokens!
+    if (!params.save_snapshot and latest_img_bytes == null and msgs.items.len > 4) {
+        const best_ram = session.bestInRamPrefixLen(prompt_ids);
+        if (prompt_ids.len > best_ram + 8192) {
+            var sys_end: usize = 0;
+            while (sys_end < msgs.items.len and std.mem.eql(u8, msgs.items[sys_end].role, "system")) : (sys_end += 1) {}
+            const tail_start = @max(sys_end, msgs.items.len -| 4);
+            if (tail_start > sys_end) {
+                var cmsgs: std.ArrayList(ChatMessage) = .empty;
+                var tmp_allocs: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (tmp_allocs.items) |buf| allocator.free(buf);
+                    tmp_allocs.deinit(allocator);
+                    cmsgs.deinit(allocator);
+                }
+                for (msgs.items[0..sys_end]) |m| try cmsgs.append(allocator, m);
+                for (msgs.items[tail_start..]) |m| {
+                    if (m.content.len > 2048) {
+                        const sh = try headTailTruncateUtf8(allocator, m.content, 2048);
+                        try tmp_allocs.append(allocator, sh);
+                        var m2 = m;
+                        m2.content = sh;
+                        try cmsgs.append(allocator, m2);
+                    } else {
+                        try cmsgs.append(allocator, m);
+                    }
+                }
+                const new_ps = try formatChatPromptWithHeaderAndSuffix(allocator, cmsgs.items, tools_list.items, header_effort, no_think);
+                const new_ids = session.tok.encode(allocator, new_ps) catch blk_e: {
+                    allocator.free(new_ps);
+                    break :blk_e null;
+                };
+                if (new_ids) |nids| {
+                    if (nids.len + 2048 < prompt_ids.len) {
+                        std.debug.print(
+                            "[airmind-serve] Compacted uncached background helper: {d} -> {d} tok (saved {d} tok prefill)\n",
+                            .{ prompt_ids.len, nids.len, prompt_ids.len - nids.len },
+                        );
+                        allocator.free(prompt_str);
+                        allocator.free(prompt_ids);
+                        prompt_str = new_ps;
+                        prompt_ids = nids;
+                    } else {
+                        allocator.free(new_ps);
+                        allocator.free(nids);
+                    }
+                }
+            }
+        }
+    }
 
     _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
 

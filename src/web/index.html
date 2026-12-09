@@ -762,11 +762,15 @@ function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 function highlightCode(code) {
-  let s = esc(code);
-  s = s.replace(/(\/\/[^\n]*|#[^\n]*)/g, '<span class="cm">$1</span>');
-  s = s.replace(/\b(const|var|fn|pub|return|if|else|for|while|struct|enum|try|catch|defer|def|class|import|from|async|await|let|function|export|true|false|null|void)\b/g, '<span class="kw">$1</span>');
-  s = s.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="num">$1</span>');
-  return s;
+  const s = esc(code);
+  return s.replace(
+    /(\/\/[^\n]*|#[^\n]*)|\b(const|var|fn|pub|return|if|else|for|while|struct|enum|try|catch|defer|def|class|import|from|async|await|let|function|export|true|false|null|void)\b|\b(\d+(?:\.\d+)?)\b/g,
+    (m, cm, kw, num) => {
+      if (cm !== undefined) return `<span class="cm">${cm}</span>`;
+      if (kw !== undefined) return `<span class="kw">${kw}</span>`;
+      return `<span class="num">${num}</span>`;
+    }
+  );
 }
 function inlineMd(s) {
   let out = esc(s);
@@ -792,25 +796,96 @@ function fmtNum(v, unit) {
   const n = Number(v);
   if (!isFinite(n)) return String(v);
   const abs = Math.abs(n);
-  const str = abs >= 1000 ? n.toLocaleString('en-US', { maximumFractionDigits: 2 }) : n.toFixed(abs >= 10 ? 2 : 4);
+  const str = abs === 0 ? '0' : (abs >= 1000 ? n.toLocaleString('en-US', { maximumFractionDigits: 2 }) : n.toFixed(abs >= 10 ? 2 : 4));
   if (unit === 'USD' || unit === '$') return '$' + str;
   return unit ? `${str} ${unit}` : str;
 }
+function isDateLikeLabel(raw) {
+  const s = String(raw).trim();
+  return /^\d{10}$/.test(s) || /^\d{13}$/.test(s) ||
+    /^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?/.test(s) ||
+    /^\d{1,2}[-/]\d{1,2}$/.test(s) ||
+    /^\d{1,2}:\d{2}/.test(s);
+}
 function renderChartCard(ch) {
-  const vals = (ch.values || []).map(Number).filter(isFinite);
-  if (vals.length < 2) return '';
-  const labels = (ch.labels || []).slice(0, vals.length).map(fmtLabel);
+  const rawVals = Array.isArray(ch.values) ? ch.values : [];
+  const vals = rawVals.map(Number).filter(isFinite);
+  if (vals.length < 1) return '';
+  const rawLabels = Array.isArray(ch.labels) ? ch.labels.slice(0, vals.length) : [];
+  const labels = rawLabels.map(fmtLabel);
   const unit = ch.unit || '';
-  const W = 680, H = 200, padL = 76, padR = 16, padT = 14, padB = 26;
+  const explicitType = String(ch.chart_type || ch.type || '').trim().toLowerCase();
+  const titleStr = String(ch.title || '');
+  const isBar = explicitType === 'bar' || explicitType === 'column' ||
+    (explicitType !== 'line' && explicitType !== 'area' && (
+      vals.length === 1 ||
+      /柱状|条形|柱形|\bbar\b|\bcolumn\b/i.test(titleStr) ||
+      (vals.length <= 12 && rawLabels.length === vals.length && !rawLabels.every(isDateLikeLabel))
+    ));
+
+  const W = 680, H = 212, padL = 76, padR = 16, padT = 22, padB = 28;
   const pw = W - padL - padR, ph = H - padT - padB;
   const minV = Math.min(...vals), maxV = Math.max(...vals);
+  const gid = 'cg_' + Math.random().toString(36).slice(2, 8);
+
+  if (isBar) {
+    const baseMin = Math.min(0, minV);
+    const baseMax = maxV > 0 ? maxV * 1.12 : (maxV === baseMin ? baseMin + 1 : maxV);
+    const span = (baseMax - baseMin) || 1;
+    const yOf = v => padT + ph - ((v - baseMin) / span) * ph;
+    const zeroY = yOf(0);
+    let grid = '';
+    for (let g = 0; g <= 3; g++) {
+      const gv = baseMin + (span * g) / 3;
+      const gy = yOf(gv);
+      grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W-padR}" y2="${gy.toFixed(1)}" stroke="currentColor" stroke-opacity="0.09" stroke-width="1"/>`;
+      grid += `<text x="${padL-8}" y="${(gy+3.5).toFixed(1)}" text-anchor="end" font-family="SF Mono,Menlo,monospace" font-size="10" fill="currentColor" opacity="0.55">${esc(fmtNum(gv, unit))}</text>`;
+    }
+    const slotW = pw / vals.length;
+    const barW = Math.max(8, Math.min(54, slotW * 0.58));
+    let bars = '', xTicks = '';
+    const showValLabels = vals.length <= 14;
+    const showEvery = vals.length <= 10 ? 1 : Math.ceil(vals.length / 8);
+    vals.forEach((v, i) => {
+      const cx = padL + (i + 0.5) * slotW;
+      const bx = cx - barW / 2;
+      const vy = yOf(v);
+      const topY = Math.min(vy, zeroY);
+      const bh = Math.max(2, Math.abs(zeroY - vy));
+      bars += `<rect x="${bx.toFixed(1)}" y="${topY.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="url(#${gid})"/>`;
+      if (showValLabels) {
+        const ly = v >= 0 ? topY - 5 : topY + bh + 12;
+        const shortV = Number.isInteger(v) ? String(v) : (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2));
+        bars += `<text x="${cx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-family="SF Mono,Menlo,monospace" font-size="10" fill="currentColor" opacity="0.72">${esc(shortV)}</text>`;
+      }
+      if (labels[i] && (i % showEvery === 0 || i === vals.length - 1)) {
+        xTicks += `<text x="${cx.toFixed(1)}" y="${H-8}" text-anchor="middle" font-family="SF Mono,Menlo,monospace" font-size="10" fill="currentColor" opacity="0.55">${esc(labels[i])}</text>`;
+      }
+    });
+    const sum = vals.reduce((a, b) => a + b, 0);
+    const avg = sum / vals.length;
+    return (
+      `<div class="chart-card">` +
+      `<div class="chart-head"><span class="chart-title">${esc(titleStr || 'Bar Chart')}</span>` +
+      `<span class="chart-meta"><span>Max ${esc(fmtNum(maxV, unit))}</span>` +
+      `<span>Avg ${esc(fmtNum(avg, unit))}</span>` +
+      `<span>${vals.length} items</span></span></div>` +
+      `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">` +
+      `<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">` +
+      `<stop offset="0%" stop-color="var(--cobalt)" stop-opacity="0.92"/>` +
+      `<stop offset="100%" stop-color="var(--cobalt)" stop-opacity="0.58"/></linearGradient></defs>` +
+      grid + bars + xTicks +
+      `</svg></div>`
+    );
+  }
+
+  if (vals.length < 2) return '';
   const span = (maxV - minV) || 1;
   const yOf = v => padT + ph - ((v - minV) / span) * ph;
   const xOf = i => padL + (i / (vals.length - 1)) * pw;
   const pts = vals.map((v, i) => [xOf(i), yOf(v)]);
   const lineD = 'M ' + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' L ');
   const areaD = `${lineD} L ${pts[pts.length-1][0].toFixed(1)} ${(padT+ph).toFixed(1)} L ${pts[0][0].toFixed(1)} ${(padT+ph).toFixed(1)} Z`;
-  const gid = 'cg_' + Math.random().toString(36).slice(2, 8);
   const first = vals[0], last = vals[vals.length - 1];
   const pct = first !== 0 ? ((last - first) / Math.abs(first)) * 100 : 0;
   const cls = pct >= 0 ? 'up' : 'dn';
@@ -833,7 +908,7 @@ function renderChartCard(ch) {
   const lastPt = pts[pts.length - 1];
   return (
     `<div class="chart-card">` +
-    `<div class="chart-head"><span class="chart-title">${esc(ch.title || 'Trend Chart')}</span>` +
+    `<div class="chart-head"><span class="chart-title">${esc(titleStr || 'Trend Chart')}</span>` +
     `<span class="chart-meta"><span>Last ${esc(fmtNum(last, unit))}</span>` +
     `<span class="${cls}">${sign}${pct.toFixed(2)}%</span>` +
     `<span>Range ${esc(fmtNum(minV, unit))} – ${esc(fmtNum(maxV, unit))}</span></span></div>` +

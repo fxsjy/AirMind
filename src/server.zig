@@ -684,6 +684,29 @@ fn expandHistoricalImagePads(
     prompt_ids_ptr.* = try out.toOwnedSlice(allocator);
 }
 
+fn promptRequestsBarChart(msgs: []const ChatMessage) bool {
+    var i: usize = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (!std.mem.eql(u8, msgs[i].role, "user")) continue;
+        const c = msgs[i].content;
+        if (std.mem.indexOf(u8, c, "柱状图") != null or
+            std.mem.indexOf(u8, c, "条形图") != null or
+            std.mem.indexOf(u8, c, "柱形图") != null) return true;
+        // Case-insensitive ASCII check for "bar chart" / "bar graph" / "column chart"
+        const needles = [_][]const u8{ "bar chart", "bar graph", "column chart" };
+        for (needles) |needle| {
+            if (c.len >= needle.len) {
+                for (0..c.len - needle.len + 1) |pos| {
+                    if (std.ascii.eqlIgnoreCase(c[pos .. pos + needle.len], needle)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 /// Returns true if an earlier turn in `prior_msgs` already called `plot_chart` with the same title
 /// or identical arguments JSON (prevents accidental replay of Turn 1's chart on Turn 2!).
 fn hasPriorPlotChart(prior_msgs: []const ChatMessage, title_opt: ?[]const u8, args_json: []const u8) bool {
@@ -6310,7 +6333,21 @@ fn handleWebAgent(
                         tool_output = try allocator.dupe(u8, "Note: This exact chart was already rendered in an earlier turn, so it was not duplicated. Proceed directly to answer the user's latest request.");
                     } else {
                         try w.writeAll("event: chart\ndata: ");
-                        try writeJsonValue(w, pv.value);
+                        const has_explicit_type = (pv.value == .object) and
+                            (pv.value.object.get("chart_type") != null or pv.value.object.get("type") != null);
+                        if (pv.value == .object and !has_explicit_type and promptRequestsBarChart(msgs.items[0..initial_msgs_len])) {
+                            try w.writeAll("{\"chart_type\":\"bar\"");
+                            var it_c = pv.value.object.iterator();
+                            while (it_c.next()) |kv| {
+                                try w.writeByte(',');
+                                try writeJsonString(w, kv.key_ptr.*);
+                                try w.writeByte(':');
+                                try writeJsonValue(w, kv.value_ptr.*);
+                            }
+                            try w.writeByte('}');
+                        } else {
+                            try writeJsonValue(w, pv.value);
+                        }
                         try w.writeAll("\n\n");
                         try w.flush();
                     }
@@ -6607,6 +6644,15 @@ test "decodeBase64Image handles raw base64 and data URIs with embedded whitespac
     const plain = (try decodeBase64Image(allocator, "aGVsbG8=")).?;
     defer allocator.free(plain);
     try std.testing.expectEqualStrings("hello", plain);
+}
+
+test "promptRequestsBarChart detects Chinese and English bar chart requests" {
+    const m_zh_bar = [_]ChatMessage{.{ .role = "user", .content = "把这三个季度销量画个柱状图" }};
+    const m_en_bar = [_]ChatMessage{.{ .role = "user", .content = "Plot a Bar Chart of language speeds" }};
+    const m_line = [_]ChatMessage{.{ .role = "user", .content = "画一下 BTC 近 7 天走势折线图" }};
+    try std.testing.expect(promptRequestsBarChart(&m_zh_bar));
+    try std.testing.expect(promptRequestsBarChart(&m_en_bar));
+    try std.testing.expect(!promptRequestsBarChart(&m_line));
 }
 
 test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {

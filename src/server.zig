@@ -390,7 +390,31 @@ pub const ParsedAssistantReply = struct {
     }
 };
 
-/// Find the next genuine `<tool_call>` tag starting at or after `from`, ignoring inline-code/quoted prose mentions like `` `<tool_call>` ``.
+/// Returns true if byte offset `target` lies inside a Markdown fenced code block (``` ... ```)
+/// or an inline backtick span (` ... `), so prose/documentation examples mentioning `<tool_call>`
+/// are never misinterpreted as live tool invocations.
+fn isInsideMarkdownCode(buf: []const u8, target: usize) bool {
+    var in_fence = false;
+    var in_inline = false;
+    var i: usize = 0;
+    while (i < target) {
+        if (!in_inline and i + 2 < target and buf[i] == '`' and buf[i + 1] == '`' and buf[i + 2] == '`') {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if (!in_fence and buf[i] == '`') {
+            in_inline = !in_inline;
+        } else if (in_inline and buf[i] == '\n') {
+            in_inline = false;
+        }
+        i += 1;
+    }
+    return in_fence or in_inline;
+}
+
+/// Find the next genuine `<tool_call>` tag starting at or after `from`, ignoring inline-code,
+/// fenced code blocks, and quoted prose mentions like `` `<tool_call>` ``.
 fn findRealToolCallTag(buf: []const u8, from: usize) ?usize {
     var cur = from;
     while (cur < buf.len) {
@@ -399,7 +423,7 @@ fn findRealToolCallTag(buf: []const u8, from: usize) ?usize {
         const prev_ok = (abs == 0) or (buf[abs - 1] != '`' and buf[abs - 1] != '"' and buf[abs - 1] != '\'' and buf[abs - 1] != '\\');
         const after = abs + "<tool_call>".len;
         const next_ok = (after >= buf.len) or (buf[after] != '`' and buf[after] != '"' and buf[after] != '\'');
-        if (prev_ok and next_ok) return abs;
+        if (prev_ok and next_ok and !isInsideMarkdownCode(buf, abs)) return abs;
         cur = after;
     }
     return null;
@@ -633,15 +657,15 @@ fn fitHttpChatPromptToCtxWithEffort(
     }
 
     var pass: usize = 0;
-    while (prompt_ids.len > safe_limit and pass < 8) : (pass += 1) {
+    while (prompt_ids.len > safe_limit and pass < 64) : (pass += 1) {
         // CRITICAL FOR KV/GDN PREFIX CACHE:
         // Trim the NEWEST (tail-most) oversized `tool` message FIRST so the existing 50K-110K
         // conversation prefix stays 100% cache-valid instead of mutating Turn 1 and triggering
         // a 3-4 minute full re-prefill from token 0!
         var best_idx: ?usize = null;
         var best_len: usize = 0;
-        if (pass < 2) {
-            // Pass 0-1: find the newest oversized tool message (>= 4 KiB) from the tail
+        if (pass < 4) {
+            // Pass 0-3: find the newest oversized tool message (>= 4 KiB) from the tail
             var rev: usize = msgs.len;
             while (rev > 0) {
                 rev -= 1;
@@ -653,27 +677,38 @@ fn fitHttpChatPromptToCtxWithEffort(
             }
         }
         if (best_idx == null) {
-            // Pass 2+: fall back to largest trimmable message (prefer newest on ties!)
-            best_len = 1024;
+            // Pass 4+: fall back to largest trimmable message (prefer newest on ties!).
+            // As pass deepens (when 20-40+ tool calls fill the entire 128K window), progressively
+            // widen scope to tool -> user -> older assistant turns and lower floor to 256B so
+            // `prompt_ids.len` ALWAYS lands <= safe_limit and preserves full output headroom!
+            const min_floor: usize = if (pass < 16) 1024 else 256;
+            best_len = min_floor;
             for (msgs, 0..) |m, idx| {
                 const is_tool = std.mem.eql(u8, m.role, "tool");
                 const is_user = std.mem.eql(u8, m.role, "user");
-                if ((pass < 5 and is_tool) or (pass >= 5 and (is_tool or is_user))) {
-                    if (m.content.len >= best_len) {
-                        best_len = m.content.len;
-                        best_idx = idx;
-                    }
+                const is_asst = std.mem.eql(u8, m.role, "assistant");
+                const eligible = if (pass < 12)
+                    is_tool
+                else if (pass < 24)
+                    (is_tool or is_user)
+                else
+                    (is_tool or is_user or (is_asst and idx + 2 < msgs.len));
+                if (eligible and m.content.len >= best_len) {
+                    best_len = m.content.len;
+                    best_idx = idx;
                 }
             }
         }
         const bi = best_idx orelse break;
         const excess_tok = prompt_ids.len - safe_limit;
+        const floor_bytes: usize = if (pass < 16) 1024 else 256;
         // Estimate this message's byte-to-token ratio proportionally so we keep as much recent tail as fits!
         const est_msg_tok = @max(@as(usize, 1), (best_len * prompt_ids.len) / @max(@as(usize, 1), prompt_str.len));
         const target_bytes = if (est_msg_tok > excess_tok + 256)
-            @max(@as(usize, 1024), (best_len * (est_msg_tok - excess_tok)) / est_msg_tok)
+            @max(floor_bytes, (best_len * (est_msg_tok - excess_tok)) / est_msg_tok)
         else
-            @max(@as(usize, 1024), best_len / 4);
+            @max(floor_bytes, best_len / 4);
+        if (target_bytes >= msgs[bi].content.len) break;
         const shrunk = try headTailTruncateUtf8(allocator, msgs[bi].content, target_bytes);
         allocator.free(msgs[bi].content);
         msgs[bi].content = shrunk;
@@ -771,6 +806,30 @@ fn hasPriorPlotChart(prior_msgs: []const ChatMessage, title_opt: ?[]const u8, ar
 
 /// Unified resident inference session with exact token-prefix KV/GDN state caching.
 pub const Session = struct {
+    const MAX_SNAP_SLOTS: usize = 6;
+
+    const SnapSlot = struct {
+        tokens: std.ArrayList(u32) = .empty,
+        snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
+        bytes: usize = 0,
+        last_used: u64 = 0,
+
+        fn clear(self: *SnapSlot, allocator: Allocator) void {
+            self.tokens.clearRetainingCapacity();
+            if (builtin.os.tag == .macos) {
+                if (self.snap) |*sn| sn.deinit(allocator);
+                self.snap = null;
+            }
+            self.bytes = 0;
+            self.last_used = 0;
+        }
+
+        fn deinit(self: *SnapSlot, allocator: Allocator) void {
+            self.clear(allocator);
+            self.tokens.deinit(allocator);
+        }
+    };
+
     allocator: Allocator,
     tok: *const tokenizer.Tokenizer,
     cfg: qwen4.Config,
@@ -782,19 +841,15 @@ pub const Session = struct {
     gpu_eng: if (builtin.os.tag == .macos) ?metal.MetalEngine else ?void = null,
     /// Exact sequence of tokens already fed into the engine (`fed_tokens.items.len == engine.pos`).
     fed_tokens: std.ArrayList(u32) = .empty,
-    /// Saved background state snapshot (protects Main Agent's multi-thousand-token KV/GDN cache
-    /// when `fx` safety reviewer or title helper interleaves a different prompt in `serve` mode!).
+    /// Multi-slot LRU pre-decode snapshot pool (up to 6 concurrent agents, e.g. Claude Code
+    /// Main + 3-5 parallel Explore subagents) bounded by host RAM budget!
     enable_snapshots: bool = false,
     /// Model weight fingerprint for automatic disk-persisted HTTP system+tools prefix caching.
     model_fp: u64 = 0,
     /// Monotonic counter mixed with high-res clock nanoseconds to derive fresh per-turn random seeds when `params.seed == 0`.
     rng_nonce: u64 = 0,
-    saved_tokens: std.ArrayList(u32) = .empty,
-    saved_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
-    /// Pre-decode checkpoint saved right after any large (>=256 tok) prefill so even a 1-byte
-    /// formatting diff in the assistant's tool_calls reply never wipes a 4,500-token system prompt!
-    prompt_tokens_snap: std.ArrayList(u32) = .empty,
-    prompt_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
+    snap_slots: [MAX_SNAP_SLOTS]SnapSlot = @splat(.{}),
+    snap_tick: u64 = 0,
 
     pub fn init(
         allocator: Allocator,
@@ -865,13 +920,137 @@ pub const Session = struct {
         }
     }
 
+    fn snapPoolBudgetBytes() usize {
+        const ram_gib = detectHostRamGib();
+        if (ram_gib >= 36) return @as(usize, 4) * 1024 * 1024 * 1024; // 4 GiB -> 4-6 concurrent 50K+ agents on 48G+ Macs
+        if (ram_gib >= 24) return @as(usize, 1280) * 1024 * 1024; // 1.25 GiB -> 3-4 concurrent agents on 24-32G Macs
+        return @as(usize, 256) * 1024 * 1024; // 256 MiB safe cap on 16G Macs
+    }
+
+    fn snapByteSize(snap: anytype) usize {
+        if (builtin.os.tag != .macos) return 0;
+        return snap.tok_history.len * @sizeOf(u32) +
+            snap.ple_conv_hist.len +
+            snap.gdn_conv_hist.len +
+            snap.gdn_ssm_state.len +
+            snap.kv_k.len +
+            snap.kv_v.len +
+            snap.mtp_kv_k.len +
+            snap.mtp_kv_v.len +
+            snap.mtp_h.len +
+            snap.idx_k_raw.len +
+            snap.idx_k_pooled.len;
+    }
+
+    /// Find the snapshot slot whose token sequence is the LONGEST strict prefix of `full_prompt_ids`.
+    fn findBestSnapSlot(self: *const Session, full_prompt_ids: []const u32) ?usize {
+        if (builtin.os.tag != .macos or !self.use_gpu) return null;
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (&self.snap_slots, 0..) |*sl, idx| {
+            if (sl.snap == null) continue;
+            const n = sl.tokens.items.len;
+            if (n > best_len and n < full_prompt_ids.len and std.mem.eql(u32, sl.tokens.items, full_prompt_ids[0..n])) {
+                best_len = n;
+                best_idx = idx;
+            }
+        }
+        return best_idx;
+    }
+
+    /// Save current GPU state (`self.fed_tokens`) into the multi-slot LRU snapshot pool:
+    /// - If an existing slot is a prefix of `self.fed_tokens` (same agent advancing Turn N -> N+1),
+    ///   replaces that exact slot in-place so 1 agent never consumes >1 slot!
+    /// - Otherwise picks an empty slot or evicts the least-recently-used slot, enforcing RAM budget.
+    fn saveCurrentToSnapPool(self: *Session) void {
+        if (builtin.os.tag != .macos or !self.use_gpu or !self.enable_snapshots) return;
+        const cur_toks = self.fed_tokens.items;
+        if (cur_toks.len < 512) return;
+        const eng = &(self.gpu_eng orelse return);
+
+        // Skip if an identical or strictly longer snapshot for this exact branch already exists
+        for (&self.snap_slots) |*sl| {
+            if (sl.snap != null and sl.tokens.items.len >= cur_toks.len and
+                std.mem.eql(u32, sl.tokens.items[0..cur_toks.len], cur_toks))
+            {
+                self.snap_tick +%= 1;
+                sl.last_used = self.snap_tick;
+                return;
+            }
+        }
+
+        // 1. Prefer replacing the longest strict-prefix slot (same agent advancing!)
+        var target: ?usize = null;
+        var best_pref: usize = 0;
+        for (&self.snap_slots, 0..) |*sl, idx| {
+            if (sl.snap != null and sl.tokens.items.len > best_pref and sl.tokens.items.len < cur_toks.len and
+                std.mem.eql(u32, sl.tokens.items, cur_toks[0..sl.tokens.items.len]))
+            {
+                best_pref = sl.tokens.items.len;
+                target = idx;
+            }
+        }
+        // 2. Otherwise pick an empty slot
+        if (target == null) {
+            for (&self.snap_slots, 0..) |*sl, idx| {
+                if (sl.snap == null) {
+                    target = idx;
+                    break;
+                }
+            }
+        }
+        // 3. Otherwise evict the least-recently-used slot
+        if (target == null) {
+            var lru_idx: usize = 0;
+            var lru_tick: u64 = std.math.maxInt(u64);
+            for (&self.snap_slots, 0..) |*sl, idx| {
+                if (sl.last_used < lru_tick) {
+                    lru_tick = sl.last_used;
+                    lru_idx = idx;
+                }
+            }
+            target = lru_idx;
+        }
+
+        const ti = target.?;
+        const new_snap = eng.saveSnapshot(self.allocator) catch return;
+        const new_bytes = snapByteSize(&new_snap);
+        self.snap_slots[ti].clear(self.allocator);
+        self.snap_slots[ti].tokens.appendSlice(self.allocator, cur_toks) catch {
+            var tmp = new_snap;
+            tmp.deinit(self.allocator);
+            return;
+        };
+        self.snap_slots[ti].snap = new_snap;
+        self.snap_slots[ti].bytes = new_bytes;
+        self.snap_tick +%= 1;
+        self.snap_slots[ti].last_used = self.snap_tick;
+
+        // Enforce host RAM budget by evicting oldest other slots when total exceeds budget
+        const budget = snapPoolBudgetBytes();
+        while (true) {
+            var total_b: usize = 0;
+            var lru_other: ?usize = null;
+            var lru_t: u64 = std.math.maxInt(u64);
+            for (&self.snap_slots, 0..) |*sl, idx| {
+                if (sl.snap == null) continue;
+                total_b += sl.bytes;
+                if (idx != ti and sl.last_used < lru_t) {
+                    lru_t = sl.last_used;
+                    lru_other = idx;
+                }
+            }
+            if (total_b <= budget) break;
+            if (lru_other) |ev| {
+                self.snap_slots[ev].clear(self.allocator);
+            } else break;
+        }
+    }
+
     pub fn deinit(self: *Session) void {
         self.fed_tokens.deinit(self.allocator);
-        self.saved_tokens.deinit(self.allocator);
-        self.prompt_tokens_snap.deinit(self.allocator);
+        for (&self.snap_slots) |*sl| sl.deinit(self.allocator);
         if (builtin.os.tag == .macos) {
-            if (self.saved_snap) |*sn| sn.deinit(self.allocator);
-            if (self.prompt_snap) |*sn| sn.deinit(self.allocator);
             if (self.gpu_eng) |*g| g.deinit();
         }
         if (self.cpu_pool) |p| p.deinit();
@@ -1063,28 +1242,14 @@ pub const Session = struct {
             std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
         if (active_will_reuse) return false;
 
-        const saved_will_reuse = (self.saved_snap != null) and
-            (self.saved_tokens.items.len >= target_len) and
-            (self.saved_tokens.items.len < full_prompt_ids.len) and
-            std.mem.eql(u32, self.saved_tokens.items, full_prompt_ids[0..self.saved_tokens.items.len]);
-        if (saved_will_reuse) return false;
-
-        const prompt_will_reuse = (self.prompt_snap != null) and
-            (self.prompt_tokens_snap.items.len >= target_len) and
-            (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
-            std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
-        if (prompt_will_reuse) return false;
-
-        // Preserve the most recent active long conversation (>= 1024 tok) in `saved_snap` before loading prefix cache,
-        // so an obsolete longer previous session never prevents saving the current active conversation!
-        if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) {
-            if (self.gpu_eng.?.saveSnapshot(self.allocator)) |snap| {
-                if (self.saved_snap) |*old| old.deinit(self.allocator);
-                self.saved_snap = snap;
-                self.saved_tokens.clearRetainingCapacity();
-                try self.saved_tokens.appendSlice(self.allocator, self.fed_tokens.items);
-            } else |_| {}
+        if (self.findBestSnapSlot(full_prompt_ids)) |si| {
+            if (self.snap_slots[si].tokens.items.len >= target_len) return false;
         }
+
+        // NOTE: Do NOT call `saveCurrentToSnapPool()` here! The current conversation's guaranteed-exact
+        // pre-decode checkpoint was ALREADY saved right after prefill in `Session.generate`. Saving the
+        // post-decode `fed_tokens` here would overwrite that exact checkpoint with raw `<tool_call>` bytes
+        // that won't match after Claude Code re-serializes `tool_use` JSON on the next turn!
 
         const t0 = Io.Clock.awake.now(io);
         // Fast path 1: try restoring L2 (full repo+reminder prefix) directly from disk in ~60ms!
@@ -1264,52 +1429,21 @@ pub const Session = struct {
             std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
 
         if (!can_reuse) {
-            const can_restore_saved = (builtin.os.tag == .macos and self.use_gpu) and
-                (self.saved_snap != null) and
-                (self.saved_tokens.items.len > 0) and
-                (self.saved_tokens.items.len < full_prompt_ids.len) and
-                std.mem.eql(u32, self.saved_tokens.items, full_prompt_ids[0..self.saved_tokens.items.len]);
-            const can_restore_prompt = (builtin.os.tag == .macos and self.use_gpu) and
-                (self.prompt_snap != null) and
-                (self.prompt_tokens_snap.items.len > 0) and
-                (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
-                std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
-
             if (self.enable_snapshots and builtin.os.tag == .macos and self.use_gpu) {
                 const eng = &self.gpu_eng.?;
-                if (can_restore_saved) {
-                    const cur_has_state = self.fed_tokens.items.len > 0;
-                    const new_saved_snap = if (cur_has_state) try eng.saveSnapshot(self.allocator) else null;
-                    var old_snap = self.saved_snap.?;
-                    eng.restoreSnapshot(&old_snap);
-                    old_snap.deinit(self.allocator);
-                    self.saved_snap = new_saved_snap;
-
-                    const tmp_toks = self.fed_tokens;
-                    self.fed_tokens = self.saved_tokens;
-                    self.saved_tokens = tmp_toks;
-                    if (!cur_has_state) self.saved_tokens.clearRetainingCapacity();
-                } else if (can_restore_prompt) {
-                    // Restore pre-decode checkpoint (preserves the entire 4,500+ tok system+history prompt!)
-                    eng.restoreSnapshot(&self.prompt_snap.?);
-                    self.fed_tokens.clearRetainingCapacity();
-                    try self.fed_tokens.appendSlice(self.allocator, self.prompt_tokens_snap.items);
+                if (self.findBestSnapSlot(full_prompt_ids)) |si| {
+                    // Restore directly from the matching agent's pre-decode checkpoint slot without
+                    // overwriting any other agent's pre-decode checkpoint with fragile post-decode bytes!
+                    if (self.snap_slots[si].snap) |*sn| {
+                        eng.restoreSnapshot(sn);
+                        self.fed_tokens.clearRetainingCapacity();
+                        try self.fed_tokens.appendSlice(self.allocator, self.snap_slots[si].tokens.items);
+                        self.snap_tick +%= 1;
+                        self.snap_slots[si].last_used = self.snap_tick;
+                    } else {
+                        self.reset();
+                    }
                 } else {
-                    if (self.saved_tokens.items.len > 0) {
-                        var m_s: usize = 0;
-                        const lim_s = @min(self.saved_tokens.items.len, full_prompt_ids.len);
-                        while (m_s < lim_s and self.saved_tokens.items[m_s] == full_prompt_ids[m_s]) : (m_s += 1) {}
-                        std.debug.print("[airmind-serve] saved_snap diff at tok {d}/{d} (new={d})\n", .{ m_s, self.saved_tokens.items.len, full_prompt_ids.len });
-                    }
-                    // Always preserve the most recent active long conversation (>= 1024 tok) in `saved_snap`
-                    // when a short background request (e.g. Claude Code 200-tok helper) interrupts it,
-                    // even if `saved_snap` previously held an older, longer finished session!
-                    if (self.fed_tokens.items.len >= 1024 or (self.fed_tokens.items.len > 0 and self.fed_tokens.items.len >= self.saved_tokens.items.len)) {
-                        if (self.saved_snap) |*old| old.deinit(self.allocator);
-                        self.saved_snap = try eng.saveSnapshot(self.allocator);
-                        self.saved_tokens.clearRetainingCapacity();
-                        try self.saved_tokens.appendSlice(self.allocator, self.fed_tokens.items);
-                    }
                     self.reset();
                 }
             } else {
@@ -1395,9 +1529,11 @@ pub const Session = struct {
             const use_dflash = params.use_spec and eng.hasDFlash2();
             var dflash_al_ema: f32 = 4.5;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
-            if (self.enable_snapshots and new_prompt.len >= 4096) {
+            const log_serve_pre = self.enable_snapshots and new_prompt.len >= 4096;
+            if (log_serve_pre) {
                 std.debug.print("[airmind-serve] Prefilling {d} new tok (cached={d}, total={d}/{d})...\n", .{ new_prompt.len, start_idx, full_prompt_ids.len, self.max_ctx });
             }
+            var next_pre_log: usize = 8192;
             const base_max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             const mtl_tmode: metal.ThermalMode = switch (params.thermal_mode) {
                 .auto => .auto,
@@ -1464,16 +1600,24 @@ pub const Session = struct {
                 }
                 try self.fed_tokens.appendSlice(self.allocator, new_prompt[p_off .. p_off + chunk]);
                 p_off += chunk;
+                if (log_serve_pre and !is_last and p_off >= next_pre_log) {
+                    const el_s = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e9;
+                    const cur_tps = if (el_s > 0.0) @as(f64, @floatFromInt(p_off)) / el_s else 0.0;
+                    std.debug.print("[airmind-serve]   prefill {d}/{d} tok ({d:.1} tok/s)...\n", .{ p_off, new_prompt.len, cur_tps });
+                    next_pre_log = p_off + 8192;
+                }
                 // Emit SSE keepalive ping after each chunk during multi-chunk prefill & abort immediately if client disconnected!
                 if (!is_last) {
                     if (params.prefill_ping_writer) |pw| {
                         if (params.prefill_ping_payload.len > 0) {
                             pw.writeAll(params.prefill_ping_payload) catch {
+                                if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
                                 std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
                                 stats.finish_reason = "disconnected";
                                 return stats;
                             };
                             pw.flush() catch {
+                                if (self.enable_snapshots and self.fed_tokens.items.len >= 1024) self.saveCurrentToSnapPool();
                                 std.debug.print("[airmind-serve] Client disconnected during prefill ({d}/{d} new tok kept in cache); aborting GPU work.\n", .{ p_off, new_prompt.len });
                                 stats.finish_reason = "disconnected";
                                 return stats;
@@ -1497,12 +1641,10 @@ pub const Session = struct {
             stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
-            // Checkpoint the pre-decode state for the active long conversation (>= 1024 tok) in `serve` mode!
-            if (self.enable_snapshots and (self.fed_tokens.items.len >= 1024 or (self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len))) {
-                if (self.prompt_snap) |*old| old.deinit(self.allocator);
-                self.prompt_snap = try eng.saveSnapshot(self.allocator);
-                self.prompt_tokens_snap.clearRetainingCapacity();
-                try self.prompt_tokens_snap.appendSlice(self.allocator, self.fed_tokens.items);
+            // Checkpoint the pre-decode state into the multi-slot LRU snapshot pool so each
+            // concurrent agent (Main + Explore subagents) keeps its own warm KV/GDN checkpoint!
+            if (self.enable_snapshots and self.fed_tokens.items.len >= 512) {
+                self.saveCurrentToSnapPool();
             }
 
             const t_dec0 = Io.Clock.awake.now(io);
@@ -4524,6 +4666,58 @@ pub fn runServe(
     return runServeWithOptions(allocator, io, session, host, port, base_params, default_no_think, model_name, false);
 }
 
+const GpuLock = struct {
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn tryLock(self: *GpuLock) bool {
+        return self.locked.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
+    }
+
+    fn lock(self: *GpuLock) void {
+        while (!self.tryLock()) {
+            _ = usleep(5_000);
+        }
+    }
+
+    /// Acquire the GPU execution lock while sending periodic SSE keepalive comments (`: keepalive\n\n`)
+    /// every 2 seconds so concurrent queued subagents (e.g. Claude Code parallel Explore agents)
+    /// NEVER hit HTTP header/idle timeouts. Returns `false` immediately if the client disconnects while waiting.
+    fn lockWithKeepalive(self: *GpuLock, w: *Io.Writer) bool {
+        var wait_ms: u32 = 0;
+        while (!self.tryLock()) {
+            _ = usleep(20_000);
+            wait_ms += 20;
+            if (wait_ms >= 2000) {
+                wait_ms = 0;
+                w.writeAll(": keepalive\n\n") catch return false;
+                w.flush() catch return false;
+            }
+        }
+        return true;
+    }
+
+    fn unlock(self: *GpuLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+fn handleServeTerm(_: std.posix.SIG) callconv(.c) void {
+    std.c._exit(130);
+}
+
+fn configureClientSocket(stream: Io.net.Stream) void {
+    if (builtin.os.tag == .windows) return;
+    const fd = stream.socket.handle;
+    const rcv_tv = std.posix.timeval{ .sec = 30, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+    const snd_tv = std.posix.timeval{ .sec = 10, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+    if (builtin.os.tag == .macos) {
+        const one: c_int = 1;
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+    }
+}
+
 pub fn runServeWithOptions(
     allocator: Allocator,
     io: Io,
@@ -4538,6 +4732,24 @@ pub fn runServeWithOptions(
     const addr = try Io.net.IpAddress.parseIp4(host, port);
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
+
+    if (builtin.os.tag != .windows) {
+        // Never let a closed client socket kill the server with SIGPIPE, and ensure Ctrl-C / SIGTERM
+        // terminates immediately even if detached worker threads or GPU waits are active!
+        const ign = std.posix.Sigaction{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &ign, null);
+        const term_sa = std.posix.Sigaction{
+            .handler = .{ .handler = handleServeTerm },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &term_sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &term_sa, null);
+    }
 
     std.debug.print(
         "[airmind-serve] Listening on http://{s}:{d} (model={s}, backend={s}, ctx={d}, think={s})\n" ++
@@ -4562,20 +4774,88 @@ pub fn runServeWithOptions(
         } else |_| {}
     }
 
-    var req_counter: u64 = 0;
+    var req_counter = std.atomic.Value(u64).init(0);
+    var active_workers = std.atomic.Value(u32).init(0);
+    var gpu_lock: GpuLock = .{};
     var serve_vis: ServeVision = .{};
     defer serve_vis.deinit();
+
+    const ConnTask = struct {
+        allocator: Allocator,
+        io: Io,
+        session: *Session,
+        serve_vis: *ServeVision,
+        gpu_lock: *GpuLock,
+        active_workers: *std.atomic.Value(u32),
+        stream: Io.net.Stream,
+        base_params: GenParams,
+        default_no_think: bool,
+        model_name: []const u8,
+        req_id: u64,
+
+        fn run(task: *@This()) void {
+            defer {
+                task.stream.close(task.io);
+                _ = task.active_workers.fetchSub(1, .release);
+                task.allocator.destroy(task);
+            }
+            handleConnection(
+                task.allocator,
+                task.io,
+                task.session,
+                task.serve_vis,
+                task.gpu_lock,
+                task.stream,
+                task.base_params,
+                task.default_no_think,
+                task.model_name,
+                task.req_id,
+            ) catch |err| {
+                std.debug.print("[airmind-serve] req #{d} error: {any}\n", .{ task.req_id, err });
+            };
+        }
+    };
 
     while (true) {
         const stream = server.accept(io) catch |err| {
             std.debug.print("[airmind-serve] accept error: {any}\n", .{err});
             continue;
         };
-        defer stream.close(io);
 
-        req_counter += 1;
-        handleConnection(allocator, io, session, &serve_vis, stream, base_params, default_no_think, model_name, req_counter) catch |err| {
-            std.debug.print("[airmind-serve] req #{d} error: {any}\n", .{ req_counter, err });
+        const req_id = req_counter.fetchAdd(1, .monotonic) + 1;
+        // Spawn a lightweight worker per accepted connection so multiple concurrent subagents
+        // immediately receive HTTP 200 + SSE keepalive pings while queued for the GPU (and fast
+        // endpoints like /health, /, /api/status, /v1/messages/count_tokens return in <1ms!).
+        if (active_workers.load(.acquire) < 64) {
+            if (allocator.create(ConnTask)) |task| {
+                task.* = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .session = session,
+                    .serve_vis = &serve_vis,
+                    .gpu_lock = &gpu_lock,
+                    .active_workers = &active_workers,
+                    .stream = stream,
+                    .base_params = base_params,
+                    .default_no_think = default_no_think,
+                    .model_name = model_name,
+                    .req_id = req_id,
+                };
+                _ = active_workers.fetchAdd(1, .acquire);
+                if (std.Thread.spawn(.{}, ConnTask.run, .{task})) |th| {
+                    th.detach();
+                    continue;
+                } else |_| {
+                    _ = active_workers.fetchSub(1, .release);
+                    allocator.destroy(task);
+                }
+            } else |_| {}
+        }
+
+        // Inline fallback when thread cap reached or spawn failed
+        defer stream.close(io);
+        handleConnection(allocator, io, session, &serve_vis, &gpu_lock, stream, base_params, default_no_think, model_name, req_id) catch |err| {
+            std.debug.print("[airmind-serve] req #{d} error: {any}\n", .{ req_id, err });
         };
     }
 }
@@ -4649,12 +4929,14 @@ fn handleConnection(
     io: Io,
     session: *Session,
     serve_vis: *ServeVision,
+    gpu_lock: *GpuLock,
     stream: Io.net.Stream,
     base_params: GenParams,
     default_no_think: bool,
     model_name: []const u8,
     req_id: u64,
 ) !void {
+    configureClientSocket(stream);
     var rbuf: [8192]u8 = undefined;
     var wbuf: [8192]u8 = undefined;
     var reader_impl = Io.net.Stream.Reader.init(stream, io, &rbuf);
@@ -4739,13 +5021,15 @@ fn handleConnection(
     }
 
     if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/reset")) {
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
         session.reset();
         try sendJsonResponse(w, "200 OK", "{\"ok\":true}");
         return;
     }
 
     if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/agent")) {
-        try handleWebAgent(allocator, io, session, serve_vis, w, req.body, base_params, default_no_think, req_id);
+        try handleWebAgent(allocator, io, session, serve_vis, gpu_lock, w, req.body, base_params, default_no_think, req_id);
         return;
     }
 
@@ -4774,7 +5058,7 @@ fn handleConnection(
     const is_anthropic_msg = std.mem.eql(u8, req.path, "/v1/messages") or std.mem.eql(u8, req.path, "/messages");
     const is_anthropic_count = std.mem.eql(u8, req.path, "/v1/messages/count_tokens") or std.mem.eql(u8, req.path, "/messages/count_tokens");
     if (std.mem.eql(u8, req.method, "POST") and (is_anthropic_msg or is_anthropic_count)) {
-        try handleAnthropicMessages(allocator, io, session, serve_vis, w, req.body, base_params, default_no_think, model_name, req_id, is_anthropic_count);
+        try handleAnthropicMessages(allocator, io, session, serve_vis, gpu_lock, w, req.body, base_params, default_no_think, model_name, req_id, is_anthropic_count);
         return;
     }
 
@@ -4954,6 +5238,21 @@ fn handleConnection(
         defer allocator.free(prompt_str);
         defer allocator.free(prompt_ids);
 
+        if (prompt_ids.len >= session.max_ctx) {
+            try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+
+        if (stream_mode) {
+            sendSseHeaders(w) catch return;
+            w.writeAll(": connected\n\n") catch return;
+            w.flush() catch return;
+            if (!gpu_lock.lockWithKeepalive(w)) return;
+        } else {
+            gpu_lock.lock();
+        }
+        defer gpu_lock.unlock();
+
         // Auto-restore (or persist once) static system+tools prefix cache BEFORE binding any vision embedding
         // so static prefix restore never runs after image encoding or confuses turn logs!
         if (is_chat) {
@@ -4969,18 +5268,11 @@ fn handleConnection(
             active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
         }
 
-        if (prompt_ids.len >= session.max_ctx) {
-            try sendJsonResponse(w, "400 Bad Request", "{\"error\":{\"message\":\"Prompt exceeds context window\",\"type\":\"invalid_request_error\"}}");
-            return;
-        }
-
         const created: i64 = 1765000000 + @as(i64, @intCast(req_id));
         const cid = try std.fmt.allocPrint(allocator, "{s}-{d}", .{ if (is_chat) "chatcmpl-airmind" else "cmpl-airmind", req_id });
         defer allocator.free(cid);
 
         if (stream_mode) {
-            try sendSseHeaders(w);
-
             if (is_chat) {
                 try w.print(
                     "data: {{\"id\":\"{s}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
@@ -5154,7 +5446,9 @@ fn handleConnection(
                         try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
                         try w.flush();
                     }
-                } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
+                } else if (streamed_len < raw_reply.items.len) {
+                    // Safety net: if `in_tool_call` tripped on prose mentioning `<tool_call>` with 0 valid
+                    // tool calls parsed, NEVER silently drop the rest of the reply—flush it as normal text!
                     try sse_ctx.emitText(raw_reply.items[streamed_len..]);
                 }
             }
@@ -5275,6 +5569,7 @@ fn handleAnthropicMessages(
     io: Io,
     session: *Session,
     serve_vis: *ServeVision,
+    gpu_lock: *GpuLock,
     w: *Io.Writer,
     req_body: []const u8,
     base_params: GenParams,
@@ -5586,16 +5881,6 @@ fn handleAnthropicMessages(
     defer allocator.free(prompt_str);
     defer allocator.free(prompt_ids);
 
-    _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
-
-    var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
-    defer if (builtin.os.tag == .macos) {
-        if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
-        if (active_img_emb) |*im| im.deinit(allocator);
-    };
-    if (latest_img_bytes) |ib| {
-        active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
-    }
     if (prompt_ids.len < fitted.orig_tokens) {
         std.debug.print(
             "[airmind-serve] Auto-trimmed oversized Anthropic payload: {d} -> {d}/{d} tok (kept head+tail)\n",
@@ -5607,12 +5892,34 @@ fn handleAnthropicMessages(
         return;
     }
 
+    // For streaming requests, send SSE headers + liveness comment BEFORE acquiring GPU lock!
+    // Queued concurrent subagents receive `: keepalive\n\n` every 2s so they NEVER hit HTTP timeouts;
+    // if a client disconnects while waiting, we exit cleanly without ever touching GPU cache!
+    if (stream_mode) {
+        sendSseHeaders(w) catch return;
+        w.writeAll(": connected\n\n") catch return;
+        w.flush() catch return;
+        if (!gpu_lock.lockWithKeepalive(w)) return;
+    } else {
+        gpu_lock.lock();
+    }
+    defer gpu_lock.unlock();
+
+    _ = session.ensureServePrefixCached(io, prompt_str, prompt_ids) catch {};
+
+    var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
+    defer if (builtin.os.tag == .macos) {
+        if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+        if (active_img_emb) |*im| im.deinit(allocator);
+    };
+    if (latest_img_bytes) |ib| {
+        active_img_emb = serve_vis.encodeAndBind(allocator, io, session, ib, &prompt_ids);
+    }
+
     const msg_id = try std.fmt.allocPrint(allocator, "msg_airmind_{d}", .{req_id});
     defer allocator.free(msg_id);
 
     if (stream_mode) {
-        try sendSseHeaders(w);
-
         try w.print(
             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{s}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":",
             .{msg_id},
@@ -5798,7 +6105,23 @@ fn handleAnthropicMessages(
             const split_a = splitThinkReply(raw_reply.items, !no_think);
             var parsed_reply = try parseQwen4ToolCalls(allocator, split_a.visible);
             defer parsed_reply.deinit(allocator);
-            if (!in_tool_call and streamed_len < raw_reply.items.len) {
+            // Count declared valid tool calls FIRST so if `in_tool_call` was a false positive on prose
+            // mentioning `<tool_call>` (0 valid declared tools), we flush the held tail as normal text
+            // instead of silently truncating the reply!
+            var valid_tool_count: usize = 0;
+            for (parsed_reply.tool_calls) |tc| {
+                if (allowed_tool_names.items.len == 0) {
+                    valid_tool_count += 1;
+                    continue;
+                }
+                for (allowed_tool_names.items) |an| {
+                    if (std.mem.eql(u8, an, tc.name)) {
+                        valid_tool_count += 1;
+                        break;
+                    }
+                }
+            }
+            if ((!in_tool_call or valid_tool_count == 0) and streamed_len < raw_reply.items.len) {
                 try actx.emitText(raw_reply.items[streamed_len..]);
             }
             if (text_block_open) {
@@ -5806,7 +6129,7 @@ fn handleAnthropicMessages(
                 text_block_open = false;
                 next_block_idx += 1;
             }
-            if (parsed_reply.tool_calls.len > 0) {
+            if (valid_tool_count > 0) {
                 for (parsed_reply.tool_calls, 0..) |tc, tci| {
                     if (allowed_tool_names.items.len > 0) {
                         var declared = false;
@@ -5852,8 +6175,8 @@ fn handleAnthropicMessages(
         const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
         const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
         std.debug.print(
-            "[airmind-serve] #{d} POST /v1/messages (stream) | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s) | tool_calls={d}\n",
-            .{ req_id, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, n_tool_calls },
+            "[airmind-serve] #{d} POST /v1/messages (stream) | cached={d} prefill={d} tok ({d:.1} tok/s) | decode={d} tok ({d:.1} tok/s) | tool_calls={d} | stop={s} ({s})\n",
+            .{ req_id, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps, n_tool_calls, stop_reason, st.finish_reason },
         );
     } else {
         var full_text: std.ArrayList(u8) = .empty;
@@ -5962,6 +6285,7 @@ fn handleWebAgent(
     io: Io,
     session: *Session,
     serve_vis: *ServeVision,
+    gpu_lock: *GpuLock,
     w: *Io.Writer,
     req_body: []const u8,
     base_params: GenParams,
@@ -6142,6 +6466,10 @@ fn handleWebAgent(
         agent.AGENT_TOOLS_JSON[0..7];
 
     try sendSseHeaders(w);
+    w.writeAll(": connected\n\n") catch return;
+    w.flush() catch return;
+    if (!gpu_lock.lockWithKeepalive(w)) return;
+    defer gpu_lock.unlock();
 
     var total_cached: usize = 0;
     var total_prefill: usize = 0;
@@ -6371,6 +6699,11 @@ fn handleWebAgent(
         var parsed_reply = try parseQwen4ToolCalls(allocator, split_a.visible);
         defer parsed_reply.deinit(allocator);
         if (parsed_reply.tool_calls.len == 0) {
+            // Safety net: if `in_tool_call` tripped on prose mentioning `<tool_call>` with 0 valid tool calls,
+            // flush the held-back remainder to the browser so nothing is silently truncated!
+            if (!in_think and in_tool_call and streamed_len < raw_reply.items.len) {
+                try wctx.emitEvent("text", raw_reply.items[streamed_len..]);
+            }
             try msgs.append(allocator, .{ .role = "assistant", .content = exact_asst });
             break;
         }
@@ -6777,6 +7110,18 @@ test "promptRequestsBarChart detects Chinese and English bar chart requests" {
     try std.testing.expect(promptRequestsBarChart(&m_zh_bar));
     try std.testing.expect(promptRequestsBarChart(&m_en_bar));
     try std.testing.expect(!promptRequestsBarChart(&m_line));
+}
+
+test "findRealToolCallTag ignores <tool_call> inside inline backticks and fenced code blocks" {
+    const inline_span = "- 工具调用解析：parseQwen4ToolCalls 从 `XML <tool_call><function=NAME>...</tool_call>` 解析。";
+    try std.testing.expect(findRealToolCallTag(inline_span, 0) == null);
+
+    const fenced = "Example:\n```xml\n<tool_call>\n<function=Read>\n</tool_call>\n```\nDone reading.";
+    try std.testing.expect(findRealToolCallTag(fenced, 0) == null);
+
+    const fenced_then_real = "Example:\n```xml\n<tool_call>\n<function=Fake>\n</tool_call>\n```\nNow calling:\n<tool_call>\n<function=Read>\n<parameter=path>\na.zig\n</parameter>\n</function>\n</tool_call>";
+    const pos = findRealToolCallTag(fenced_then_real, 0).?;
+    try std.testing.expect(std.mem.startsWith(u8, fenced_then_real[pos..], "<tool_call>\n<function=Read>"));
 }
 
 test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {

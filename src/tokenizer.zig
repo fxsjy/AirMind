@@ -182,7 +182,38 @@ pub const Tokenizer = struct {
         return try out.toOwnedSlice(allocator);
     }
 
-    /// Encodes `text` (recognizing special tokens like `<|im_start|>`) into token IDs.
+    fn isGenuineSpecialAt(text: []const u8, pos: usize, sp_text: []const u8) bool {
+        const after = pos + sp_text.len;
+        // Exact standalone lookup (e.g. tok.encode("<|im_end|>") or tok.encode("<think>"))
+        if (pos == 0 and after == text.len) return true;
+
+        if (std.mem.eql(u8, sp_text, "<|im_start|>")) {
+            const line_start = (pos == 0) or (text[pos - 1] == '\n');
+            if (!line_start) return false;
+            const rem = text[after..];
+            return std.mem.startsWith(u8, rem, "system\n") or
+                std.mem.startsWith(u8, rem, "user\n") or
+                std.mem.startsWith(u8, rem, "assistant\n") or
+                std.mem.startsWith(u8, rem, "tool\n");
+        }
+        if (std.mem.eql(u8, sp_text, "<|im_end|>")) {
+            const prev_quoted = (pos > 0) and (text[pos - 1] == '"' or text[pos - 1] == '\'' or text[pos - 1] == '`' or text[pos - 1] == '\\');
+            if (prev_quoted) return false;
+            return (after == text.len) or (text[after] == '\n');
+        }
+        if (std.mem.eql(u8, sp_text, "<|endoftext|>")) {
+            return false; // never allow user/code text to inject EOS inside a prompt
+        }
+        // Reject any other special token (e.g. <tool_call>, <think>, <|image_pad|>, <|vision_start|>)
+        // when it appears inside quotes or inline backticks in source code or prose.
+        const prev_quoted = (pos > 0) and (text[pos - 1] == '"' or text[pos - 1] == '\'' or text[pos - 1] == '`' or text[pos - 1] == '\\');
+        const next_quoted = (after < text.len) and (text[after] == '"' or text[after] == '\'' or text[after] == '`');
+        if (prev_quoted or next_quoted) return false;
+        return true;
+    }
+
+    /// Encodes `text` (recognizing genuine ChatML/control special tokens while treating quoted or
+    /// inline source-code mentions like `vocab_map.get("<|im_end|>")` as plain BPE text).
     pub fn encode(self: *const Tokenizer, allocator: Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(allocator);
@@ -194,7 +225,7 @@ pub const Tokenizer = struct {
             // Fast path: special tokens in Qwen start with '<'
             if (text[pos] == '<') {
                 for (self.specials) |sp| {
-                    if (std.mem.startsWith(u8, text[pos..], sp.text)) {
+                    if (std.mem.startsWith(u8, text[pos..], sp.text) and isGenuineSpecialAt(text, pos, sp.text)) {
                         matched = sp;
                         break;
                     }
@@ -475,4 +506,35 @@ test "byte-unicode table roundtrip" {
         const cp = BYTE_TABLES.byte_to_cp[b];
         try std.testing.expectEqual(@as(u16, @intCast(b)), BYTE_TABLES.cp_to_byte[cp]);
     }
+}
+
+test "isGenuineSpecialAt distinguishes ChatML control boundaries from source-code literals" {
+    // Standalone lookups stay genuine
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt("<|im_end|>", 0, "<|im_end|>"));
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt("<think>", 0, "<think>"));
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt("<|image_pad|>", 0, "<|image_pad|>"));
+
+    // Genuine ChatML framing stays genuine
+    const chatml = "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>";
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(chatml, 0, "<|im_start|>"));
+    const end_pos = std.mem.indexOf(u8, chatml, "<|im_end|>").?;
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(chatml, end_pos, "<|im_end|>"));
+    const asst_pos = std.mem.lastIndexOf(u8, chatml, "<|im_start|>").?;
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(chatml, asst_pos, "<|im_start|>"));
+    const th_pos = std.mem.indexOf(u8, chatml, "<think>").?;
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(chatml, th_pos, "<think>"));
+
+    // Genuine vision markers stay genuine
+    const vis = "<|vision_start|><|image_pad|><|vision_end|>\nDescribe";
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(vis, 0, "<|vision_start|>"));
+    try std.testing.expect(Tokenizer.isGenuineSpecialAt(vis, "<|vision_start|>".len, "<|image_pad|>"));
+
+    // Source-code literals & inline comments MUST NOT inject control tokens!
+    const src_line = "vocab_map.get(\"<|im_end|>\") // like <|im_start|>, <|im_end|>, `<tool_call>`, \"<|image_pad|>\", <|endoftext|>";
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.indexOf(u8, src_line, "<|im_end|>").?, "<|im_end|>"));
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.indexOf(u8, src_line, "<|im_start|>").?, "<|im_start|>"));
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.lastIndexOf(u8, src_line, "<|im_end|>").?, "<|im_end|>"));
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.indexOf(u8, src_line, "<tool_call>").?, "<tool_call>"));
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.indexOf(u8, src_line, "<|image_pad|>").?, "<|image_pad|>"));
+    try std.testing.expect(!Tokenizer.isGenuineSpecialAt(src_line, std.mem.indexOf(u8, src_line, "<|endoftext|>").?, "<|endoftext|>"));
 }

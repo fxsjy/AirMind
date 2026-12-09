@@ -649,7 +649,7 @@ function updateOptLabels() {
       ptxt.textContent = state.power === 'max' ? state.thermal : `${state.thermal} · cooling`;
     } else if (state.thermal === 'warm') {
       pill.classList.add('show', 'warm');
-      ptxt.textContent = state.power === 'max' ? 'warm' : 'warm · pacing';
+      ptxt.textContent = 'warm';
     } else if (state.lowPower && state.power === 'auto') {
       pill.classList.add('show', 'quiet');
       ptxt.textContent = 'low power';

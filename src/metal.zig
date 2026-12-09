@@ -5000,8 +5000,23 @@ const TensorLoader = struct {
     dense_cursor: *usize,
 };
 
+pub fn isSupportedGpuQuant(gt: gguf.GgmlType) bool {
+    return switch (gt) {
+        .f32, .f16, .bf16, .q4_0, .q4_1, .q8_0, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq4_nl, .iq2_s, .iq4_xs => true,
+        else => false,
+    };
+}
+
 fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *TensorLoader) !GpuTensor {
     const info = model.getTensor(name) orelse return error.MissingTensor;
+    if (!isSupportedGpuQuant(info.ggml_type)) {
+        std.log.err("Unsupported Metal GPU quant format '{s}' (type {d}) on tensor '{s}'.", .{
+            @tagName(info.ggml_type),
+            @intFromEnum(info.ggml_type),
+            name,
+        });
+        return error.UnsupportedQuantType;
+    }
     if (info.shard_index != 0) return error.TensorNotInShard0;
     const shard = model.shards.items[0];
     const abs_start: usize = @intCast(shard.data_offset + info.rel_offset);
@@ -5087,4 +5102,18 @@ test "computeSafeResidentLimit strictly respects GPU working_set (safe on 16 GiB
     // 48 GiB M4 Pro (38338 MiB working_set): IQ4 resident even at 128K ctx
     const mac48_lim = computeSafeResidentLimit(38338 * mib, kv128k, 1024);
     try std.testing.expect(iq4_trunk <= mac48_lim);
+}
+
+test "isSupportedGpuQuant covers all 15 GGML formats and rejects unsupported ones" {
+    const supported = [_]gguf.GgmlType{
+        .f32,     .f16,    .bf16,   .q4_0,
+        .q4_1,    .q8_0,   .q4_k,   .q5_k,
+        .q6_k,    .iq2_xxs, .iq2_xs, .iq3_xxs,
+        .iq4_nl,  .iq2_s,  .iq4_xs,
+    };
+    for (supported) |gt| try std.testing.expect(isSupportedGpuQuant(gt));
+    try std.testing.expect(!isSupportedGpuQuant(.q5_0));
+    try std.testing.expect(!isSupportedGpuQuant(.q2_k));
+    try std.testing.expect(!isSupportedGpuQuant(.q3_k));
+    try std.testing.expect(!isSupportedGpuQuant(.iq1_s));
 }

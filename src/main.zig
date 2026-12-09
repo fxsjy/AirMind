@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
-const AIRMIND_VERSION = "0.2.5";
+const AIRMIND_VERSION = "0.2.6";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn usleep(usec: u32) c_int;
@@ -148,7 +148,132 @@ const HostProfile = struct {
     }
 };
 
-/// Auto-discover local GGUF shards under `./models/` and global `~/.airmind/models/` when `-m` is omitted.
+const DirScanResult = enum {
+    not_dir,
+    incomplete,
+    empty,
+    ok,
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    for (0..haystack.len - needle.len + 1) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isAuxiliaryGguf(name: []const u8) bool {
+    return containsIgnoreCase(name, "mmproj") or
+        containsIgnoreCase(name, "dflash2");
+}
+
+fn collectShardsFromDir(arena: std.mem.Allocator, io: Io, dir_path: []const u8, out_paths: *std.ArrayList([]const u8)) !DirScanResult {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return .not_dir;
+    defer dir.close(io);
+
+    var it0 = dir.iterate();
+    while (try it0.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".aria2")) {
+            return .incomplete;
+        }
+    }
+
+    const start_len = out_paths.items.len;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if ((entry.kind == .file or entry.kind == .sym_link) and
+            std.mem.endsWith(u8, entry.name, ".gguf") and
+            !isAuxiliaryGguf(entry.name))
+        {
+            const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
+            try out_paths.append(arena, full);
+        }
+    }
+    if (out_paths.items.len == start_len) return .empty;
+
+    std.mem.sort([]const u8, out_paths.items[start_len..], {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return .ok;
+}
+
+/// Resolve a `-m` / `--model` argument into one or more GGUF shard paths:
+/// 1. Existing `.gguf` file path -> appended directly (repeatable for manual multi-shard).
+/// 2. Existing directory path -> loads all sorted `.gguf` shards inside.
+/// 3. Subdirectory name -> searches `./models/<name>` and `~/.airmind/models/<name>`.
+fn resolveModelArg(arena: std.mem.Allocator, io: Io, raw_arg: []const u8, out_paths: *std.ArrayList([]const u8)) !bool {
+    const trimmed = std.mem.trimEnd(u8, raw_arg, "/");
+    if (trimmed.len == 0) {
+        std.debug.print("Error: empty model path.\n", .{});
+        return false;
+    }
+
+    // 1. Direct file path (or symlink to file)
+    if (Io.Dir.cwd().statFile(io, trimmed, .{})) |st| {
+        if (st.kind != .directory) {
+            try out_paths.append(arena, trimmed);
+            return true;
+        }
+    } else |_| {}
+
+    // 2. Direct directory path
+    switch (try collectShardsFromDir(arena, io, trimmed, out_paths)) {
+        .ok => return true,
+        .incomplete => {
+            std.debug.print("Error: incomplete download (.aria2 marker found) in '{s}'.\n", .{trimmed});
+            return false;
+        },
+        .empty => {
+            std.debug.print("Error: no .gguf files found in directory '{s}'.\n", .{trimmed});
+            return false;
+        },
+        .not_dir => {},
+    }
+
+    // 3. Subdirectory name under `./models/<name>` or `~/.airmind/models/<name>`
+    if (!std.fs.path.isAbsolute(trimmed)) {
+        var roots: [2][]const u8 = undefined;
+        var n_roots: usize = 0;
+        roots[n_roots] = "models";
+        n_roots += 1;
+        if (try resolveGlobalModelsDir(arena)) |global_dir| {
+            roots[n_roots] = global_dir;
+            n_roots += 1;
+        }
+        for (roots[0..n_roots]) |root| {
+            const cand = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, trimmed });
+            if (std.mem.endsWith(u8, trimmed, ".gguf")) {
+                if (Io.Dir.cwd().statFile(io, cand, .{})) |st| {
+                    if (st.kind != .directory) {
+                        try out_paths.append(arena, cand);
+                        return true;
+                    }
+                } else |_| {}
+            }
+            switch (try collectShardsFromDir(arena, io, cand, out_paths)) {
+                .ok => return true,
+                .incomplete => {
+                    std.debug.print("Error: incomplete download (.aria2 marker found) in '{s}'.\n", .{cand});
+                    return false;
+                },
+                .empty => {
+                    std.debug.print("Error: no .gguf files found in directory '{s}'.\n", .{cand});
+                    return false;
+                },
+                .not_dir => {},
+            }
+        }
+    }
+
+    std.debug.print("Error: model '{s}' not found as a .gguf file, directory, or subdirectory under ./models or ~/.airmind/models.\n", .{raw_arg});
+    return false;
+}
+
+/// Auto-discover local GGUF shards under `./models/` and global `~/.airmind/models/` when `-m`/`--model` is omitted.
 /// On <=18 GiB Macs, prefers full-resident `UD-IQ2_XXS` for zero-swap speed; pass `--iq4` for 4-bit streaming.
 fn discoverDefaultShards(arena: std.mem.Allocator, io: Io, out_paths: *std.ArrayList([]const u8), prefer_iq2: bool) !void {
     var roots: std.ArrayList([]const u8) = .empty;
@@ -176,31 +301,7 @@ fn discoverDefaultShards(arena: std.mem.Allocator, io: Io, out_paths: *std.Array
             else
                 try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, sub });
 
-            var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
-            defer dir.close(io);
-            var has_partial = false;
-            var it0 = dir.iterate();
-            while (try it0.next(io)) |entry| {
-                if (std.mem.endsWith(u8, entry.name, ".aria2")) {
-                    has_partial = true;
-                    break;
-                }
-            }
-            if (has_partial) continue;
-
-            var it = dir.iterate();
-            while (try it.next(io)) |entry| {
-                if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf")) {
-                    const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
-                    try out_paths.append(arena, full);
-                }
-            }
-            if (out_paths.items.len > 0) {
-                std.mem.sort([]const u8, out_paths.items, {}, struct {
-                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.order(u8, a, b) == .lt;
-                    }
-                }.lessThan);
+            if (try collectShardsFromDir(arena, io, dir_path, out_paths) == .ok) {
                 return;
             }
         }
@@ -383,7 +484,39 @@ fn runBuiltinSetup(
     }
 }
 
-pub fn main(init: std.process.Init) !void {
+fn requireArgValue(args: []const []const u8, i: *usize, flag: []const u8) ?[]const u8 {
+    if (i.* + 1 >= args.len) {
+        std.debug.print("Error: option '{s}' requires a value.\nRun `airmind --help` for usage.\n", .{flag});
+        return null;
+    }
+    i.* += 1;
+    return args[i.*];
+}
+
+fn parseIntFlag(comptime T: type, flag: []const u8, raw: []const u8) ?T {
+    return std.fmt.parseInt(T, raw, 10) catch {
+        std.debug.print("Error: invalid integer '{s}' for option '{s}'.\n", .{ raw, flag });
+        return null;
+    };
+}
+
+fn parseFloatFlag(comptime T: type, flag: []const u8, raw: []const u8) ?T {
+    return std.fmt.parseFloat(T, raw) catch {
+        std.debug.print("Error: invalid number '{s}' for option '{s}'.\n", .{ raw, flag });
+        return null;
+    };
+}
+
+fn rejectInvalidArg(cmd: []const u8, arg: []const u8) u8 {
+    if (std.mem.startsWith(u8, arg, "-")) {
+        std.debug.print("Error: unknown option '{s}' for '{s}'.\nRun `airmind --help` for usage.\n", .{ arg, cmd });
+    } else {
+        std.debug.print("Error: unexpected argument '{s}' for '{s}'.\nRun `airmind --help` for usage.\n", .{ arg, cmd });
+    }
+    return 2;
+}
+
+pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const io = init.io;
@@ -403,10 +536,10 @@ pub fn main(init: std.process.Init) !void {
         arg_start = 1;
     } else if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "help")) {
         try printUsage(out);
-        return;
+        return 0;
     } else if (std.mem.eql(u8, args[1], "-v") or std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "version")) {
         try out.print("airmind {s}\n", .{AIRMIND_VERSION});
-        return;
+        return 0;
     } else if (std.mem.startsWith(u8, args[1], "-")) {
         cmd = "agent";
         arg_start = 1;
@@ -423,7 +556,10 @@ pub fn main(init: std.process.Init) !void {
         var si: usize = arg_start;
         while (si < args.len) : (si += 1) {
             const a = args[si];
-            if (std.mem.eql(u8, a, "--iq2") or std.mem.eql(u8, a, "iq2")) {
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                return 0;
+            } else if (std.mem.eql(u8, a, "--iq2") or std.mem.eql(u8, a, "iq2")) {
                 mode_arg = "iq2";
             } else if (std.mem.eql(u8, a, "--iq4") or std.mem.eql(u8, a, "iq4")) {
                 mode_arg = "iq4";
@@ -437,28 +573,28 @@ pub fn main(init: std.process.Init) !void {
                 mode_arg = "auto";
             } else if (std.mem.eql(u8, a, "--dry-run")) {
                 dry_run = true;
-            } else if (std.mem.eql(u8, a, "--dir") and si + 1 < args.len) {
-                si += 1;
-                dir_override = args[si];
+            } else if (std.mem.eql(u8, a, "--dir")) {
+                dir_override = requireArgValue(args, &si, a) orelse return 2;
             } else {
-                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
-                return;
+                _ = rejectInvalidArg("setup", a);
+                std.debug.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                return 2;
             }
         }
         try runBuiltinSetup(arena, io, out, host_prof, mode_arg, dry_run, dir_override);
-        return;
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) {
-            try out.print("Error: inspect requires at least one .gguf file path.\n", .{});
-            return;
+            std.debug.print("Error: inspect requires at least one .gguf file path.\n", .{});
+            return 2;
         }
         var model = airmind.gguf.GgufModel.init(gpa);
         defer model.deinit(io);
         for (args[2..]) |path| try model.addFile(io, path);
         try airmind.gguf.printSummary(&model, out);
-        return;
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "verify-quant")) {
@@ -505,13 +641,13 @@ pub fn main(init: std.process.Init) !void {
             });
         }
         if (!all_ok) return error.QuantVerificationFailed;
-        return;
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "tokenize")) {
         if (args.len < 4) {
-            try out.print("Usage: airmind tokenize <shard1.gguf> <text>\n", .{});
-            return;
+            std.debug.print("Usage: airmind tokenize <shard1.gguf> <text>\n", .{});
+            return 2;
         }
         var model = airmind.gguf.GgufModel.init(gpa);
         defer model.deinit(io);
@@ -530,7 +666,7 @@ pub fn main(init: std.process.Init) !void {
         const decoded = try tok.decode(gpa, ids);
         defer gpa.free(decoded);
         try out.print("Decoded: {s}\n", .{decoded});
-        return;
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "chat")) {
@@ -560,33 +696,35 @@ pub fn main(init: std.process.Init) !void {
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const a = args[i];
-            if (std.mem.eql(u8, a, "-m") and i + 1 < args.len) {
-                i += 1;
-                try shard_paths.append(arena, args[i]);
-            } else if (std.mem.eql(u8, a, "-p") and i + 1 < args.len) {
-                i += 1;
-                prompt = args[i];
-            } else if (std.mem.eql(u8, a, "-n") and i + 1 < args.len) {
-                i += 1;
-                max_tokens = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "-c") and i + 1 < args.len) {
-                i += 1;
-                max_ctx = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "-t") and i + 1 < args.len) {
-                i += 1;
-                n_threads = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "--temp") and i + 1 < args.len) {
-                i += 1;
-                temp = try std.fmt.parseFloat(f32, args[i]);
-            } else if (std.mem.eql(u8, a, "--top-k") and i + 1 < args.len) {
-                i += 1;
-                top_k = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "--top-p") and i + 1 < args.len) {
-                i += 1;
-                top_p = try std.fmt.parseFloat(f32, args[i]);
-            } else if (std.mem.eql(u8, a, "--seed") and i + 1 < args.len) {
-                i += 1;
-                seed = try std.fmt.parseInt(u64, args[i], 10);
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                try printUsage(out);
+                return 0;
+            } else if (std.mem.eql(u8, a, "-m") or std.mem.eql(u8, a, "--model")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                if (!(try resolveModelArg(arena, io, v, &shard_paths))) return 2;
+            } else if (std.mem.eql(u8, a, "-p")) {
+                prompt = requireArgValue(args, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-n")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                max_tokens = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-c")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                max_ctx = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-t")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                n_threads = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--temp")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                temp = parseFloatFlag(f32, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--top-k")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                top_k = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--top-p")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                top_p = parseFloatFlag(f32, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--seed")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                seed = parseIntFlag(u64, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--debug-logits")) {
                 debug_logits = true;
             } else if (std.mem.eql(u8, a, "--think")) {
@@ -599,9 +737,9 @@ pub fn main(init: std.process.Init) !void {
                 use_spec = true;
             } else if (std.mem.eql(u8, a, "--no-spec")) {
                 use_spec = false;
-            } else if (std.mem.eql(u8, a, "--mtp-k") and i + 1 < args.len) {
-                i += 1;
-                mtp_k = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--mtp-k")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                mtp_k = parseIntFlag(usize, a, v) orelse return 2;
                 use_spec = (mtp_k > 0);
             } else if (std.mem.eql(u8, a, "--iq2")) {
                 prefer_iq2 = true;
@@ -609,15 +747,17 @@ pub fn main(init: std.process.Init) !void {
                 prefer_iq2 = false;
             } else if (std.mem.eql(u8, a, "--turbo")) {
                 turbo_mode = true;
-            } else if (std.mem.eql(u8, a, "--cache-mb") and i + 1 < args.len) {
-                i += 1;
-                cache_mb = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--cache-mb")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                cache_mb = parseIntFlag(usize, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--cpu")) {
                 use_gpu = false;
             } else if (std.mem.eql(u8, a, "--gpu")) {
                 use_gpu = true;
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                return rejectInvalidArg(cmd, a);
             } else {
-                try shard_paths.append(arena, a);
+                if (!(try resolveModelArg(arena, io, a, &shard_paths))) return 2;
             }
         }
 
@@ -625,8 +765,8 @@ pub fn main(init: std.process.Init) !void {
             try discoverDefaultShards(arena, io, &shard_paths, prefer_iq2);
         }
         if (shard_paths.items.len == 0) {
-            try out.print("No GGUF model found in ./models or ~/.airmind/models.\nRun `airmind setup` to download the recommended model for this Mac (or pass -m <shard.gguf>).\n", .{});
-            return;
+            try out.print("No GGUF model found in ./models or ~/.airmind/models.\nRun `airmind setup` to download the recommended model for this Mac (or pass -m/--model <path|name>).\n", .{});
+            return 1;
         }
 
         const t_load_start = Io.Clock.awake.now(io);
@@ -805,7 +945,7 @@ pub fn main(init: std.process.Init) !void {
                     pb.hc_ms, pb.gdn_proj_ms, pb.gdn_rec_ms, pb.qsa_proj_ms, pb.qsa_attn_ms,
                     pb.moe_router_ms, pb.moe_gate_up_ms, pb.moe_shexp_ms, pb.moe_down_ms,
                 });
-                return;
+                return 0;
             }
 
             var gen_count: usize = 0;
@@ -986,7 +1126,7 @@ pub fn main(init: std.process.Init) !void {
                     .{ ec.total_hits, ec.total_misses, ec.hitRatePct(), @as(f64, @floatFromInt(ec.total_bytes_read)) / (1024.0 * 1024.0) },
                 );
             }
-            return;
+            return 0;
         }
 
         // CPU fallback
@@ -1041,7 +1181,7 @@ pub fn main(init: std.process.Init) !void {
                 if (dec_s > 0) @as(f64, @floatFromInt(gen_count)) / dec_s else 0.0,
             },
         );
-        return;
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "repl") or std.mem.eql(u8, cmd, "agent") or std.mem.eql(u8, cmd, "serve") or std.mem.eql(u8, cmd, "ui")) {
@@ -1093,43 +1233,43 @@ pub fn main(init: std.process.Init) !void {
         var i: usize = arg_start;
         while (i < args.len) : (i += 1) {
             const a = args[i];
-            if (std.mem.eql(u8, a, "-m") and i + 1 < args.len) {
-                i += 1;
-                try model_paths.append(arena, args[i]);
-            } else if ((std.mem.eql(u8, a, "--system") or std.mem.eql(u8, a, "-s")) and i + 1 < args.len) {
-                i += 1;
-                system_prompt = args[i];
-            } else if (std.mem.eql(u8, a, "--host") and i + 1 < args.len) {
-                i += 1;
-                host = args[i];
-            } else if ((std.mem.eql(u8, a, "--port") or std.mem.eql(u8, a, "-P")) and i + 1 < args.len) {
-                i += 1;
-                port = try std.fmt.parseInt(u16, args[i], 10);
-            } else if (std.mem.eql(u8, a, "--model-name") and i + 1 < args.len) {
-                i += 1;
-                model_name = args[i];
-            } else if (std.mem.eql(u8, a, "-n") and i + 1 < args.len) {
-                i += 1;
-                max_tokens = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "-c") and i + 1 < args.len) {
-                i += 1;
-                max_ctx = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "-t") and i + 1 < args.len) {
-                i += 1;
-                n_threads = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "--temp") and i + 1 < args.len) {
-                i += 1;
-                temp = try std.fmt.parseFloat(f32, args[i]);
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                try printUsage(out);
+                return 0;
+            } else if (std.mem.eql(u8, a, "-m") or std.mem.eql(u8, a, "--model")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                if (!(try resolveModelArg(arena, io, v, &model_paths))) return 2;
+            } else if (std.mem.eql(u8, a, "--system") or std.mem.eql(u8, a, "-s")) {
+                system_prompt = requireArgValue(args, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--host")) {
+                host = requireArgValue(args, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--port") or std.mem.eql(u8, a, "-P")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                port = parseIntFlag(u16, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--model-name")) {
+                model_name = requireArgValue(args, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-n")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                max_tokens = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-c")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                max_ctx = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "-t")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                n_threads = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--temp")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                temp = parseFloatFlag(f32, a, v) orelse return 2;
                 temp_explicit = true;
-            } else if (std.mem.eql(u8, a, "--top-k") and i + 1 < args.len) {
-                i += 1;
-                top_k = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, a, "--top-p") and i + 1 < args.len) {
-                i += 1;
-                top_p = try std.fmt.parseFloat(f32, args[i]);
-            } else if (std.mem.eql(u8, a, "--seed") and i + 1 < args.len) {
-                i += 1;
-                seed = try std.fmt.parseInt(u64, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--top-k")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                top_k = parseIntFlag(usize, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--top-p")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                top_p = parseFloatFlag(f32, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--seed")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                seed = parseIntFlag(u64, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--think")) {
                 effort = .high;
                 effort_explicit = true;
@@ -1143,9 +1283,9 @@ pub fn main(init: std.process.Init) !void {
                 use_spec = true;
             } else if (std.mem.eql(u8, a, "--no-spec")) {
                 use_spec = false;
-            } else if (std.mem.eql(u8, a, "--mtp-k") and i + 1 < args.len) {
-                i += 1;
-                mtp_k = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--mtp-k")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                mtp_k = parseIntFlag(usize, a, v) orelse return 2;
                 use_spec = (mtp_k > 0);
             } else if (std.mem.eql(u8, a, "--iq2")) {
                 prefer_iq2 = true;
@@ -1153,20 +1293,20 @@ pub fn main(init: std.process.Init) !void {
                 prefer_iq2 = false;
             } else if (std.mem.eql(u8, a, "--deep")) {
                 deep_mode = true;
-            } else if (std.mem.eql(u8, a, "--min-p") and i + 1 < args.len) {
-                i += 1;
-                min_p = try std.fmt.parseFloat(f32, args[i]);
+            } else if (std.mem.eql(u8, a, "--min-p")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                min_p = parseFloatFlag(f32, a, v) orelse return 2;
                 min_p_explicit = true;
-            } else if (std.mem.eql(u8, a, "--repeat-penalty") and i + 1 < args.len) {
-                i += 1;
-                repeat_penalty = try std.fmt.parseFloat(f32, args[i]);
+            } else if (std.mem.eql(u8, a, "--repeat-penalty")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                repeat_penalty = parseFloatFlag(f32, a, v) orelse return 2;
                 repeat_explicit = true;
-            } else if (std.mem.eql(u8, a, "--presence-penalty") and i + 1 < args.len) {
-                i += 1;
-                presence_penalty = try std.fmt.parseFloat(f32, args[i]);
-            } else if (std.mem.eql(u8, a, "--think-budget") and i + 1 < args.len) {
-                i += 1;
-                think_budget = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--presence-penalty")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                presence_penalty = parseFloatFlag(f32, a, v) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--think-budget")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                think_budget = parseIntFlag(usize, a, v) orelse return 2;
                 if (!effort_explicit and effort == .off) effort = .low;
             } else if (std.mem.eql(u8, a, "--turbo")) {
                 turbo_mode = true;
@@ -1180,13 +1320,15 @@ pub fn main(init: std.process.Init) !void {
                 yolo_mode = true;
             } else if (std.mem.eql(u8, a, "--no-warmup")) {
                 do_warmup = false;
-            } else if (std.mem.eql(u8, a, "--cache-mb") and i + 1 < args.len) {
-                i += 1;
-                cache_mb = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--cache-mb")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                cache_mb = parseIntFlag(usize, a, v) orelse return 2;
             } else if (std.mem.eql(u8, a, "--cpu")) {
                 use_gpu = false;
             } else if (std.mem.eql(u8, a, "--gpu")) {
                 use_gpu = true;
+            } else {
+                return rejectInvalidArg(cmd, a);
             }
         }
         if (model_paths.items.len == 0) {
@@ -1220,10 +1362,10 @@ pub fn main(init: std.process.Init) !void {
             if (model_paths.items.len == 0) {
                 try out.print(
                     "No GGUF model found under ./models or {s}.\n" ++
-                        "Run `airmind setup` to automatically download {s} for this Mac (or pass -m <shard.gguf>).\n",
+                        "Run `airmind setup` to automatically download {s} for this Mac (or pass -m/--model <path|name>).\n",
                     .{ global_dir, rec_label },
                 );
-                return;
+                return 1;
             }
         }
 
@@ -1377,11 +1519,12 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try airmind.server.runRepl(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp);
         }
-        return;
+        return 0;
     }
 
-    try out.print("Unknown command: {s}\n", .{cmd});
+    std.debug.print("Error: unknown command '{s}'.\n", .{cmd});
     try printUsage(out);
+    return 2;
 }
 
 fn printTop5Logits(tok: *const airmind.tokenizer.Tokenizer, logits: []const f32, gpa: std.mem.Allocator) void {
@@ -1425,7 +1568,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\  airmind --version
         \\
         \\Common options (optional — sensible defaults chosen automatically for this machine):
-        \\  -m <path.gguf>    Model shard path (repeatable; omitted = auto-discover under ./models or ~/.airmind/models)
+        \\  -m, --model <path|name> Model .gguf shard, directory path, or subdir under ./models or ~/.airmind/models (repeatable)
         \\  -c <ctx>          Context window (auto: 24K on 16 GiB, 32K on 24-32 GiB, 128K on >=36 GiB; Q8_0 KV)
         \\  -n <tokens>       Max tokens per turn (auto: 8192 on <=32 GiB, 16384 on >=36 GiB in repl/serve)
         \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS (default >=24 GiB)
@@ -1444,4 +1587,51 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
     , .{AIRMIND_VERSION});
+}
+
+test "collectShardsFromDir sorts .gguf files, skips auxiliary mmproj/dflash2, and rejects incomplete .aria2 directories" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Populate with auxiliary GGUFs first -> must report empty!
+    const f_mm = try tmp.dir.createFile(io, "mmproj-F16.gguf", .{});
+    f_mm.close(io);
+    const f_df = try tmp.dir.createFile(io, "Qwen4-35B-A3B-DFlash2-Q8_0.gguf", .{});
+    f_df.close(io);
+    const readme = try tmp.dir.createFile(io, "README.md", .{});
+    readme.close(io);
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    const res0 = try collectShardsFromDir(arena, io, dir_path, &paths);
+    try std.testing.expectEqual(DirScanResult.empty, res0);
+    try std.testing.expectEqual(@as(usize, 0), paths.items.len);
+
+    // Add out-of-order model shards -> must sort shards and ignore auxiliary GGUFs
+    const f2 = try tmp.dir.createFile(io, "model-00002-of-00002.gguf", .{});
+    f2.close(io);
+    const f1 = try tmp.dir.createFile(io, "model-00001-of-00002.gguf", .{});
+    f1.close(io);
+
+    const res = try collectShardsFromDir(arena, io, dir_path, &paths);
+    try std.testing.expectEqual(DirScanResult.ok, res);
+    try std.testing.expectEqual(@as(usize, 2), paths.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, paths.items[0], "model-00001-of-00002.gguf"));
+    try std.testing.expect(std.mem.endsWith(u8, paths.items[1], "model-00002-of-00002.gguf"));
+
+    // Adding an .aria2 marker should mark directory as incomplete
+    const partial = try tmp.dir.createFile(io, "model-00002-of-00002.gguf.aria2", .{});
+    partial.close(io);
+    paths.clearRetainingCapacity();
+    const res2 = try collectShardsFromDir(arena, io, dir_path, &paths);
+    try std.testing.expectEqual(DirScanResult.incomplete, res2);
 }

@@ -97,6 +97,7 @@ airmind --low-think         # Balanced low-effort <think> reasoning (default in 
 airmind --think             # Full unbounded <think> reasoning
 airmind --no-think          # Instant non-thinking replies
 airmind --iq2 / --iq4       # Switch 2-bit vs 4-bit weights
+airmind --model <dir|path>  # Load a custom model subdir under models/, directory path, or .gguf shard (-m)
 airmind --no-agent          # Plain chat REPL without tools
 airmind chat -p "Hello"     # Single-turn CLI chat
 airmind --help              # All flags
@@ -167,7 +168,7 @@ src/
 ├── main.zig           # CLI entry, Apple Silicon hardware probe, built-in `airmind setup`
 ├── root.zig           # Library exports & test root
 ├── gguf.zig           # Zero-dependency multi-shard GGUF v3 parser + mmap
-├── quant.zig          # Pure-Zig CPU dequant & SIMD dot products (13 GGML formats)
+├── quant.zig          # Pure-Zig CPU dequant & SIMD dot products (15 GGML formats)
 ├── quant_tables.zig   # IQ2 / IQ3 / IQ4_NL / IQ4_XS lookup tables
 ├── tokenizer.zig      # Native BPE tokenizer + Qwen4 special tokens
 ├── sampler.zig        # Zero-alloc SIMD sampler (min_p, top_p, repeat_penalty, Leviathan verify)

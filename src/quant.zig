@@ -41,6 +41,8 @@ pub fn dequantizeRow(ggml_type: GgmlType, src: []const u8, dst: []f32) void {
         .f32 => dequantF32(src, dst),
         .f16 => dequantF16(src, dst),
         .bf16 => dequantBF16(src, dst),
+        .q4_0 => dequantQ4_0(src, dst),
+        .q4_1 => dequantQ4_1(src, dst),
         .q8_0 => dequantQ8_0(src, dst),
         .iq4_nl => dequantIQ4_NL(src, dst),
         .q4_k => dequantQ4_K(src, dst),
@@ -60,6 +62,8 @@ pub fn vecDotF32(ggml_type: GgmlType, weight_row: []const u8, x: []const f32) f3
         .f32 => dotF32(weight_row, x),
         .f16 => dotF16(weight_row, x),
         .bf16 => dotBF16(weight_row, x),
+        .q4_0 => dotQ4_0(weight_row, x),
+        .q4_1 => dotQ4_1(weight_row, x),
         .q8_0 => dotQ8_0(weight_row, x),
         .iq4_nl => dotIQ4_NL(weight_row, x),
         .q4_k => dotQ4_K(weight_row, x),
@@ -135,6 +139,94 @@ fn dotBF16(src: []const u8, x: []const f32) f32 {
     var sum: f32 = @reduce(.Add, acc);
     while (i < x.len) : (i += 1) {
         sum += readBF16(src, i * 2) * x[i];
+    }
+    return sum;
+}
+
+// ---------- Q4_0 (block=32, 18 bytes) & Q4_1 (block=32, 20 bytes) ----------
+
+fn dequantQ4_0(src: []const u8, dst: []f32) void {
+    const nb = dst.len / 32;
+    for (0..nb) |b| {
+        const blk = src[b * 18 ..][0..18];
+        const d = readF16(blk, 0);
+        const qs = blk[2..18];
+        const y = dst[b * 32 ..][0..32];
+        for (0..16) |j| {
+            const x0: i32 = @as(i32, qs[j] & 0x0F) - 8;
+            const x1: i32 = @as(i32, qs[j] >> 4) - 8;
+            y[j] = d * @as(f32, @floatFromInt(x0));
+            y[j + 16] = d * @as(f32, @floatFromInt(x1));
+        }
+    }
+}
+
+fn dotQ4_0(src: []const u8, x: []const f32) f32 {
+    const nb = x.len / 32;
+    var sum: f32 = 0.0;
+    for (0..nb) |b| {
+        const blk = src[b * 18 ..][0..18];
+        const d = readF16(blk, 0);
+        const qs = blk[2..18];
+        const xb = x[b * 32 ..][0..32];
+        var acc: Vec8 = @splat(0.0);
+        inline for (0..2) |g| {
+            var lo: [8]f32 = undefined;
+            var hi: [8]f32 = undefined;
+            inline for (0..8) |k| {
+                const byte = qs[g * 8 + k];
+                lo[k] = @floatFromInt(@as(i32, byte & 0x0F) - 8);
+                hi[k] = @floatFromInt(@as(i32, byte >> 4) - 8);
+            }
+            acc = @mulAdd(Vec8, @as(Vec8, lo), xb[g * 8 ..][0..8].*, acc);
+            acc = @mulAdd(Vec8, @as(Vec8, hi), xb[16 + g * 8 ..][0..8].*, acc);
+        }
+        sum += d * @reduce(.Add, acc);
+    }
+    return sum;
+}
+
+fn dequantQ4_1(src: []const u8, dst: []f32) void {
+    const nb = dst.len / 32;
+    for (0..nb) |b| {
+        const blk = src[b * 20 ..][0..20];
+        const d = readF16(blk, 0);
+        const m = readF16(blk, 2);
+        const qs = blk[4..20];
+        const y = dst[b * 32 ..][0..32];
+        for (0..16) |j| {
+            y[j] = d * @as(f32, @floatFromInt(qs[j] & 0x0F)) + m;
+            y[j + 16] = d * @as(f32, @floatFromInt(qs[j] >> 4)) + m;
+        }
+    }
+}
+
+fn dotQ4_1(src: []const u8, x: []const f32) f32 {
+    const nb = x.len / 32;
+    var sum: f32 = 0.0;
+    for (0..nb) |b| {
+        const blk = src[b * 20 ..][0..20];
+        const d = readF16(blk, 0);
+        const m = readF16(blk, 2);
+        const qs = blk[4..20];
+        const xb = x[b * 32 ..][0..32];
+        var acc: Vec8 = @splat(0.0);
+        var xsum: Vec8 = @splat(0.0);
+        inline for (0..2) |g| {
+            var lo: [8]f32 = undefined;
+            var hi: [8]f32 = undefined;
+            inline for (0..8) |k| {
+                const byte = qs[g * 8 + k];
+                lo[k] = @floatFromInt(byte & 0x0F);
+                hi[k] = @floatFromInt(byte >> 4);
+            }
+            const x_lo: Vec8 = xb[g * 8 ..][0..8].*;
+            const x_hi: Vec8 = xb[16 + g * 8 ..][0..8].*;
+            acc = @mulAdd(Vec8, @as(Vec8, lo), x_lo, acc);
+            acc = @mulAdd(Vec8, @as(Vec8, hi), x_hi, acc);
+            xsum += x_lo + x_hi;
+        }
+        sum += d * @reduce(.Add, acc) + m * @reduce(.Add, xsum);
     }
     return sum;
 }
@@ -1016,12 +1108,12 @@ pub fn matVec(
     matVecSingle(w_bytes, w_type, cols, rows, x, y);
 }
 
-test "all 12 quant types: vecDotF32 matches dequantizeRow + naive dot" {
+test "all 15 quant types: vecDotF32 matches dequantizeRow + naive dot" {
     const types = [_]GgmlType{
-        .f32,     .f16,    .bf16,   .q8_0,
-        .iq4_nl,  .q4_k,   .q5_k,   .q6_k,
-        .iq2_xxs, .iq2_xs, .iq2_s,  .iq3_xxs,
-        .iq4_xs,
+        .f32,     .f16,    .bf16,   .q4_0,
+        .q4_1,    .q8_0,   .iq4_nl, .q4_k,
+        .q5_k,    .q6_k,   .iq2_xxs, .iq2_xs,
+        .iq2_s,   .iq3_xxs, .iq4_xs,
     };
 
     var prng = std.Random.DefaultPrng.init(0x51a7_c0de);
@@ -1061,12 +1153,12 @@ test "all 12 quant types: vecDotF32 matches dequantizeRow + naive dot" {
                         std.mem.writeInt(u16, raw_buf[i * 2 ..][0..2], @intCast(bits >> 16), .little);
                     }
                 },
-                .q8_0, .iq4_nl, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq4_xs => {
+                .q4_0, .q8_0, .iq4_nl, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq4_xs => {
                     for (0..n / bs) |b| {
                         std.mem.writeInt(u16, raw_buf[b * ts ..][0..2], one_f16, .little);
                     }
                 },
-                .q4_k, .q5_k => {
+                .q4_1, .q4_k, .q5_k => {
                     for (0..n / bs) |b| {
                         std.mem.writeInt(u16, raw_buf[b * ts ..][0..2], one_f16, .little);
                         std.mem.writeInt(u16, raw_buf[b * ts + 2 ..][0..2], half_f16, .little);

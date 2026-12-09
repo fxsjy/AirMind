@@ -334,9 +334,54 @@ inline float sub32_f16(device const uchar *row, uint idx, thread const float4 xv
     return acc;
 }
 
+inline float sub32_q4_0(device const uchar *row, uint idx, thread const float4 xv[8]) {
+    device const uchar *blk = row + idx * 18;
+    float d = rd_f16(blk);
+    device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(blk + 2);
+    float acc = 0.0f;
+    for (uint g = 0; g < 4; ++g) {
+        uchar4 q = qs4[g];
+        float4 lo = float4(int4(q & uchar4(0x0F)) - int4(8));
+        float4 hi = float4(int4(q >> uchar4(4)) - int4(8));
+        acc += dot(lo, xv[g]) + dot(hi, xv[g + 4]);
+    }
+    return d * acc;
+}
+
+inline float sub32_q4_1(device const uchar *row, uint idx, thread const float4 xv[8], float sx) {
+    device const uchar *blk = row + idx * 20;
+    float d = rd_f16(blk);
+    float m = rd_f16(blk + 2);
+    device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(blk + 4);
+    float acc = 0.0f;
+    for (uint g = 0; g < 4; ++g) {
+        uchar4 q = qs4[g];
+        float4 lo = float4(q & uchar4(0x0F));
+        float4 hi = float4(q >> uchar4(4));
+        acc += dot(lo, xv[g]) + dot(hi, xv[g + 4]);
+    }
+    return d * acc + m * sx;
+}
+
+inline float sub32_iq4_nl(device const uchar *row, uint idx, thread const float4 xv[8], constant QuantTables &tbl) {
+    device const uchar *blk = row + idx * 18;
+    float d = rd_f16(blk);
+    device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(blk + 2);
+    float acc = 0.0f;
+    for (uint g = 0; g < 4; ++g) {
+        uchar4 q = qs4[g];
+        float4 lo = float4(tbl.kvalues_iq4nl[q.x & 0x0F], tbl.kvalues_iq4nl[q.y & 0x0F], tbl.kvalues_iq4nl[q.z & 0x0F], tbl.kvalues_iq4nl[q.w & 0x0F]);
+        float4 hi = float4(tbl.kvalues_iq4nl[q.x >> 4],   tbl.kvalues_iq4nl[q.y >> 4],   tbl.kvalues_iq4nl[q.z >> 4],   tbl.kvalues_iq4nl[q.w >> 4]);
+        acc += dot(lo, xv[g]) + dot(hi, xv[g + 4]);
+    }
+    return d * acc;
+}
+
 inline float sub32_const(uint ggml_type, device const uchar *row, uint idx, thread const float4 xv[8], float sx, constant QuantTables &tbl) {
     if (ggml_type == 0)  return sub32_f32(row, idx, xv);
     if (ggml_type == 1)  return sub32_f16(row, idx, xv);
+    if (ggml_type == 2)  return sub32_q4_0(row, idx, xv);
+    if (ggml_type == 3)  return sub32_q4_1(row, idx, xv, sx);
     if (ggml_type == 8)  return sub32_q8_0(row, idx, xv);
     if (ggml_type == 12) return sub32_q4_k(row, idx, xv, sx);
     if (ggml_type == 13) return sub32_q5_k(row, idx, xv, sx);
@@ -344,6 +389,7 @@ inline float sub32_const(uint ggml_type, device const uchar *row, uint idx, thre
     if (ggml_type == 16) return sub32_iq2_xxs(row, idx, xv, tbl);
     if (ggml_type == 17) return sub32_iq2_xs(row, idx, xv, tbl);
     if (ggml_type == 18) return sub32_iq3_xxs(row, idx, xv, tbl);
+    if (ggml_type == 20) return sub32_iq4_nl(row, idx, xv, tbl);
     if (ggml_type == 22) return sub32_iq2_s(row, idx, xv, tbl);
     if (ggml_type == 23) return sub32_iq4_xs(row, idx, xv, tbl);
     if (ggml_type == 30) return sub32_bf16(row, idx, xv);
@@ -5711,6 +5757,34 @@ inline void dequant16_to_reg(
         float d = rd_f16(b);
         device const packed_char4 *q4 = (device const packed_char4 *)(b + 2 + half16 * 16);
         for (uint g = 0; g < 4; ++g) dst4[g] = half4(float4(char4(q4[g])) * d);
+    } else if (ggml_type == 2) {
+        device const uchar *b = row + sub_idx * 18;
+        float d = rd_f16(b);
+        device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(b + 2);
+        for (uint g = 0; g < 4; ++g) {
+            uchar4 q = qs4[g];
+            uchar4 nib = (half16 == 0) ? (q & uchar4(0x0F)) : (q >> uchar4(4));
+            dst4[g] = half4(float4(int4(nib) - int4(8)) * d);
+        }
+    } else if (ggml_type == 3) {
+        device const uchar *b = row + sub_idx * 20;
+        float d = rd_f16(b);
+        float m = rd_f16(b + 2);
+        device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(b + 4);
+        for (uint g = 0; g < 4; ++g) {
+            uchar4 q = qs4[g];
+            uchar4 nib = (half16 == 0) ? (q & uchar4(0x0F)) : (q >> uchar4(4));
+            dst4[g] = half4(fma(float4(nib), d, m));
+        }
+    } else if (ggml_type == 20) {
+        device const uchar *b = row + sub_idx * 18;
+        float d = rd_f16(b);
+        device const packed_uchar4 *qs4 = (device const packed_uchar4 *)(b + 2);
+        for (uint g = 0; g < 4; ++g) {
+            uchar4 q = qs4[g];
+            uchar4 nib = (half16 == 0) ? (q & uchar4(0x0F)) : (q >> uchar4(4));
+            dst4[g] = half4(float4(tbl.kvalues_iq4nl[nib.x], tbl.kvalues_iq4nl[nib.y], tbl.kvalues_iq4nl[nib.z], tbl.kvalues_iq4nl[nib.w]) * d);
+        }
     } else if (ggml_type == 0) {
         device const float4 *w4 = (device const float4 *)(row + (sub_idx << 7) + half16 * 64);
         for (uint g = 0; g < 4; ++g) dst4[g] = half4(w4[g]);

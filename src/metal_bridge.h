@@ -69,6 +69,12 @@ uint8_t *mtl_image_decode_bytes(const uint8_t *data, size_t len, uint32_t align_
 uint8_t *mtl_image_decode_clipboard(uint32_t align_px, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h);
 void mtl_image_free(uint8_t *rgb);
 
+// Zero-dependency macOS native thermal & power telemetry (Foundation NSProcessInfo).
+// mtl_thermal_state(): 0 = Nominal (cool), 1 = Fair (warm), 2 = Serious (hot), 3 = Critical.
+// mtl_low_power_mode(): 1 if macOS Low Power Mode is enabled, else 0.
+int mtl_thermal_state(void);
+int mtl_low_power_mode(void);
+
 #ifdef __cplusplus
 }
 #endif

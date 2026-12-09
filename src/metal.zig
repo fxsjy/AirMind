@@ -80,7 +80,81 @@ const c = struct {
     ) void;
     pub extern fn mtl_enc_commit_async(enc: *MtlEnc) void;
     pub extern fn mtl_enc_commit_and_wait(enc: *MtlEnc) f64;
+    pub extern fn mtl_thermal_state() c_int;
+    pub extern fn mtl_low_power_mode() c_int;
 };
+
+pub const ThermalMode = enum {
+    auto,
+    max,
+
+    pub fn label(self: ThermalMode) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .max => "max",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?ThermalMode {
+        if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(raw, "max") or std.ascii.eqlIgnoreCase(raw, "off")) return .max;
+        return null;
+    }
+};
+
+pub const ThermalPacing = struct {
+    /// Rest-to-work ratio applied to actual GPU duration (`sleep_ms = gpu_ms * rest_ratio`).
+    /// Scales automatically across M1/M2/M3/M4 Air/Pro and across M=1, M=4, and Prefill chunks!
+    decode_rest_ratio: f64 = 0.0,
+    prefill_rest_ratio: f64 = 0.0,
+    /// Minimum idle gap (ms) during decode when pacing is active, ensuring Apple Silicon GPU PMU
+    /// actually steps down out of peak voltage P-state instead of hovering at max V^2*f.
+    min_decode_sleep_ms: u32 = 0,
+    prefill_chunk_cap: usize = PREFILL_CHUNK,
+
+    pub fn decodeSleepMs(self: ThermalPacing, gpu_seconds: f64) u32 {
+        if (self.decode_rest_ratio <= 0.0) return 0;
+        const prop: u32 = @intFromFloat(@min(500.0, @max(0.0, gpu_seconds * 1000.0 * self.decode_rest_ratio)));
+        return @max(self.min_decode_sleep_ms, prop);
+    }
+
+    pub fn prefillSleepMs(self: ThermalPacing, gpu_seconds: f64) u32 {
+        if (self.prefill_rest_ratio <= 0.0) return 0;
+        return @intFromFloat(@min(1500.0, @max(0.0, gpu_seconds * 1000.0 * self.prefill_rest_ratio)));
+    }
+};
+
+/// Current macOS chip thermal state: 0=cool (Nominal), 1=warm (Fair), 2=hot (Serious), 3=critical.
+pub fn thermalState() u8 {
+    const v = c.mtl_thermal_state();
+    return if (v <= 0) 0 else if (v >= 3) 3 else @intCast(v);
+}
+
+pub fn isLowPowerMode() bool {
+    return c.mtl_low_power_mode() != 0;
+}
+
+pub fn thermalStateLabel(st: u8) []const u8 {
+    return switch (st) {
+        0 => "cool",
+        1 => "warm",
+        2 => "hot",
+        else => "critical",
+    };
+}
+
+/// Proportional Apple Silicon thermal governor (`sleep = gpu_ms * rest_ratio`):
+/// - `max`: 100% duty (0ms sleep), full-throttle benchmarks.
+/// - `auto`: 100% duty (0ms) when cool; gently paces under warm/Low Power (keeps prefill snappy ~480+ tok/s),
+///   and steps down further under hot/critical to protect comfort and avoid macOS hard throttling.
+pub fn computeThermalPacing(mode: ThermalMode, state: u8, low_power: bool) ThermalPacing {
+    if (mode == .max) return .{};
+    if (state >= 3) return .{ .decode_rest_ratio = 2.5, .prefill_rest_ratio = 1.8, .min_decode_sleep_ms = 55, .prefill_chunk_cap = 512 };
+    if (state == 2) return .{ .decode_rest_ratio = 1.4, .prefill_rest_ratio = 1.0, .min_decode_sleep_ms = 32, .prefill_chunk_cap = 512 };
+    if (state == 1) return .{ .decode_rest_ratio = 0.7, .prefill_rest_ratio = 0.45, .min_decode_sleep_ms = 18, .prefill_chunk_cap = 512 };
+    if (low_power) return .{ .decode_rest_ratio = 0.8, .prefill_rest_ratio = 0.5, .min_decode_sleep_ms = 20, .prefill_chunk_cap = 512 };
+    return .{};
+}
 
 const MSL_SOURCE = @embedFile("qwen4.metal");
 const PAGE_SIZE: usize = 16384;
@@ -5116,4 +5190,31 @@ test "isSupportedGpuQuant covers all 15 GGML formats and rejects unsupported one
     try std.testing.expect(!isSupportedGpuQuant(.q2_k));
     try std.testing.expect(!isSupportedGpuQuant(.q3_k));
     try std.testing.expect(!isSupportedGpuQuant(.iq1_s));
+}
+
+test "computeThermalPacing keeps Nominal/Auto zero-overhead and smoothly paces Warm/Hot/Critical" {
+    // Max mode is always completely unthrottled (100% duty)
+    const p_max = computeThermalPacing(.max, 3, true);
+    try std.testing.expectEqual(@as(u32, 0), p_max.decodeSleepMs(0.030));
+    try std.testing.expectEqual(@as(u32, 0), p_max.prefillSleepMs(0.500));
+    try std.testing.expectEqual(PREFILL_CHUNK, p_max.prefill_chunk_cap);
+
+    // Auto when cool & normal power: 0ms overhead!
+    const p_auto_cool = computeThermalPacing(.auto, 0, false);
+    try std.testing.expectEqual(@as(u32, 0), p_auto_cool.decodeSleepMs(0.030));
+    try std.testing.expectEqual(@as(u32, 0), p_auto_cool.prefillSleepMs(0.500));
+    try std.testing.expectEqual(PREFILL_CHUNK, p_auto_cool.prefill_chunk_cap);
+
+    // Auto when macOS Low Power Mode is active or chip turns Warm (Fair=1)
+    const p_auto_lp = computeThermalPacing(.auto, 0, true);
+    try std.testing.expect(p_auto_lp.decodeSleepMs(0.030) >= 20 and p_auto_lp.prefill_chunk_cap == 512);
+    const p_auto_warm = computeThermalPacing(.auto, 1, false);
+    try std.testing.expect(p_auto_warm.decodeSleepMs(0.030) >= 18 and p_auto_warm.prefillSleepMs(0.500) >= 200);
+    try std.testing.expectEqual(@as(usize, 512), p_auto_warm.prefill_chunk_cap);
+
+    // Escalates monotonically under Hot (Serious=2) and Critical (3)
+    const p_hot = computeThermalPacing(.auto, 2, false);
+    const p_crit = computeThermalPacing(.auto, 3, false);
+    try std.testing.expect(p_hot.decodeSleepMs(0.030) > p_auto_warm.decodeSleepMs(0.030));
+    try std.testing.expect(p_crit.decodeSleepMs(0.030) > p_hot.decodeSleepMs(0.030));
 }

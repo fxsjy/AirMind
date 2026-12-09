@@ -1229,6 +1229,7 @@ pub fn main(init: std.process.Init) !u8 {
         var turbo_mode = !is_serve or is_ui;
         var agent_mode = !is_serve;
         var yolo_mode = false;
+        var thermal_mode: airmind.server.ThermalMode = .auto;
 
         var i: usize = arg_start;
         while (i < args.len) : (i += 1) {
@@ -1312,6 +1313,8 @@ pub fn main(init: std.process.Init) !u8 {
                 turbo_mode = true;
             } else if (std.mem.eql(u8, a, "--no-turbo")) {
                 turbo_mode = false;
+            } else if (std.mem.eql(u8, a, "--max-power")) {
+                thermal_mode = .max;
             } else if (std.mem.eql(u8, a, "--agent")) {
                 agent_mode = true;
             } else if (std.mem.eql(u8, a, "--no-agent")) {
@@ -1492,6 +1495,7 @@ pub fn main(init: std.process.Init) !u8 {
             .seed = seed,
             .mtp_k = mtp_k,
             .use_spec = use_spec,
+            .thermal_mode = thermal_mode,
         };
 
         // Model fingerprint (shard paths + sizes) for disk-persisted startup prefix cache
@@ -1584,6 +1588,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --temp <f>        Sampling temperature (auto: 0.45 on IQ2, 0.60 on IQ4 in repl/serve)
         \\  --cache-mb <MiB>  Override GPU Expert LRU cache budget (auto-enabled for 4-bit models > RAM)
         \\  --turbo/--no-turbo Zero-Amputation soft-threshold 4-bit mode (default: on in repl/agent)
+        \\  --max-power       Disable adaptive thermal pacing (default: auto paces gently only when warm/hot)
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
     , .{AIRMIND_VERSION});

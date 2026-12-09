@@ -442,3 +442,25 @@ uint8_t *mtl_image_decode_clipboard(uint32_t align_px, uint32_t max_pixels, uint
 void mtl_image_free(uint8_t *rgb) {
     if (rgb) free(rgb);
 }
+
+int mtl_thermal_state(void) {
+    @autoreleasepool {
+        NSProcessInfoThermalState st = [[NSProcessInfo processInfo] thermalState];
+        switch (st) {
+            case NSProcessInfoThermalStateNominal:  return 0;
+            case NSProcessInfoThermalStateFair:     return 1;
+            case NSProcessInfoThermalStateSerious:  return 2;
+            case NSProcessInfoThermalStateCritical: return 3;
+            default:                                return 0;
+        }
+    }
+}
+
+int mtl_low_power_mode(void) {
+    @autoreleasepool {
+        if (@available(macOS 12.0, *)) {
+            return [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0;
+        }
+        return 0;
+    }
+}

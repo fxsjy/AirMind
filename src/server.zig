@@ -5285,6 +5285,9 @@ fn handleConnection(
             }
             const fitted = try fitHttpChatPromptToCtx(allocator, session.tok, msgs.items, tools_list.items, no_think, session.max_ctx);
             if (fitted.prompt_ids.len < fitted.orig_tokens) {
+                // Never overwrite the last pure untrimmed snapshot slot with synthetic server-truncated tokens
+                // (the client will send the untrimmed turn back on the next request, causing a full cache miss!).
+                params.save_snapshot = false;
                 std.debug.print(
                     "[airmind-serve] Auto-trimmed oversized tool/message payload: {d} -> {d}/{d} tok (kept head+tail)\n",
                     .{ fitted.orig_tokens, fitted.prompt_ids.len, session.max_ctx },
@@ -5961,7 +5964,12 @@ fn handleAnthropicMessages(
     defer allocator.free(prompt_str);
     defer allocator.free(prompt_ids);
 
+    const is_bg_helper = !params.save_snapshot;
     if (prompt_ids.len < fitted.orig_tokens) {
+        // Never overwrite the last pure untrimmed snapshot slot with synthetic server-truncated tokens!
+        // On the next turn the client resends the original untrimmed history, so keeping the pure slot
+        // intact prevents a 117K full re-prefill cache avalanche while preserving full context for this turn.
+        params.save_snapshot = false;
         std.debug.print(
             "[airmind-serve] Auto-trimmed oversized Anthropic payload: {d} -> {d}/{d} tok (kept head+tail)\n",
             .{ fitted.orig_tokens, prompt_ids.len, session.max_ctx },
@@ -5985,11 +5993,11 @@ fn handleAnthropicMessages(
     }
     defer gpu_lock.unlock();
 
-    // Fast-compact uncached one-off background helper/spinner requests (`!params.save_snapshot`, e.g.
+    // Fast-compact uncached one-off background helper/spinner requests (`is_bg_helper`, e.g.
     // Claude Code's 5-word activity description with `tool_choice: none` or `thinking: disabled`) when
     // they miss all warm in-RAM snapshot slots by >= 8,192 tokens: keep leading system/L2 prefix +
     // the most recent 4 messages so a 5-word spinner runs in ~2s instead of re-prefilling 73K tokens!
-    if (!params.save_snapshot and latest_img_bytes == null and msgs.items.len > 4) {
+    if (is_bg_helper and latest_img_bytes == null and msgs.items.len > 4) {
         const best_ram = session.bestInRamPrefixLen(prompt_ids);
         if (prompt_ids.len > best_ram + 8192) {
             var sys_end: usize = 0;

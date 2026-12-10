@@ -4,7 +4,7 @@
 
 **Zero-dependency Zig + Apple Metal inference engine, local coding agent, and embedded Web UI for Qwen4-35B-A3B.**
 
-Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single 2.5 MB binary with no Python, no llama.cpp, and no external runtime.
+Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single 2.7 MB binary with no Python, no llama.cpp, and no external runtime.
 
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%2014%2B-000000?logo=apple)](https://github.com/fxsjy/AirMind/releases)
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/)
@@ -39,29 +39,29 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 
 ## Why AirMind
 
-- **Single 2.5 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (`simdgroup_matrix` GEMM, FlashAttention-2, GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~0.7 second cold start with disk-persisted prefix cache.
-- **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML chart rendering, and safe read-only default with one-click `Write · On`).
+- **Single 2.7 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~0.7 second cold start with disk-persisted prefix cache.
+- **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML & native SVG bar/line chart rendering, adaptive `Power · Auto / Max` thermal pacing, and safe read-only default with one-click `Write · On`).
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
 - **Native Vision (`⌘V` / `Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the Web UI or terminal REPL, or send Anthropic `image` / OpenAI `image_url` payloads to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast & Lossless by Default**: Auto-tunes context (**24K / 32K / 128K**), lossless native Metal **DFlash2** block-diffusion speculative decoding (auto-replaces `blk.40` MTP to save RAM; seamlessly falls back to adaptive `blk.40` MTP `k=1..3` + shortlist LM Head when absent), reaching **88%–91% of practical M4 Pro hardware roofline**.
+- **Fast, Long-Context & Lossless by Default**: Auto-tunes context (**24K / 32K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus lossless native Metal **DFlash2** block-diffusion speculative decoding (145K ASCII+CJK shortlist + fused draft kernels, ~35 fewer dispatches/cycle), reaching **~83% of real M4 Pro Prefill roofline (`880–902 tok/s`) and ~90% of Decode roofline (`114–124 tok/s`)**.
 
 ---
 
-## Performance (Qwen4-35B-A3B)
+## Performance (Qwen4-35B-A3B · `v0.3.2`)
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
-| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, 128K ctx, DFlash2) | 680–787 tok/s | **85–113 tok/s** (`116 GPU`) | **18–60 ms** restore |
-| **Apple M4 Pro 48 GiB** (Agent REPL ~4K ctx) | `UD-IQ4_XS` (`think=low`, DFlash2) | 680–787 tok/s | **94.6 tok/s** | **18–60 ms** restore |
-| **Apple M4 Pro 48 GiB** (46.5K NIAH) | `UD-IQ4_XS` (GPU QSA Indexer) | 646–652 tok/s | 46–55 tok/s | — |
-| **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (24K–128K ctx, DFlash2) | 718–745 tok/s | **94–106 tok/s** (`109 GPU`) | **18–55 ms** restore |
+| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, **256K ctx**, DFlash2) | **875–880 tok/s** (`M=1024`) | **100–114.5 tok/s** (`120.5 GPU`) | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (Agent REPL) | `UD-IQ4_XS` (`think=low`, DFlash2, 1K+ tok) | **712–880 tok/s** | **98.3 tok/s** | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (54.5K Codebase) | `UD-IQ4_XS` (MMA + Split-K QSA Indexer) | **712 tok/s** (`719 GPU`) | **55.5–59.3 tok/s** (`54.8 M=1`) | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (24K–256K ctx, DFlash2) | **887–902 tok/s** (`M=1024`) | **110–116.5 tok/s** (`124.1 GPU`) | **18–55 ms** restore |
 | **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–55 tok/s | **15–55 ms** restore |
 | **Apple M4 16 GiB** (`--iq4` NVMe LRU) | `UD-IQ4_XS` (zero swap on 16 GiB) | 74–120 tok/s | 15–18 tok/s | — |
 
 <br />
 
 <div align="center">
-  <img src="assets/decode_progression.png" alt="AirMind Decode Throughput Progression from 46.8 to 112.9 tok/s on Apple M4 Pro" width="820" />
+  <img src="assets/decode_progression.png" alt="AirMind Decode Throughput Progression from 46.8 to 114.5 wall / 120.5 GPU tok/s on Apple M4 Pro" width="820" />
 </div>
 
 > Full kernel breakdown, 16 GiB `UD-IQ2_XXS` A/B results, reverted experiments, and hardware roofline accounting → **[Performance Optimization Journey (Wiki)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)**

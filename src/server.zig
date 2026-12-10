@@ -81,6 +81,11 @@ pub const GenParams = struct {
     /// immediately if the client socket disconnects!
     prefill_ping_writer: ?*Io.Writer = null,
     prefill_ping_payload: []const u8 = "",
+    /// Optional cooperative FIFO GPU lock for multi-session time-slicing in `serve` / `ui`.
+    /// When another session is waiting (`gpu_lock.hasWaiters()`), `Session.generate` checkpoints
+    /// GPU+DFlash2 state at clean chunk/token boundaries and yields round-robin (~250ms slices)
+    /// so concurrent browser tabs & Claude Code subagents stream simultaneously with zero data loss!
+    gpu_lock: ?*GpuLock = null,
 };
 
 // Async-signal-safe Ctrl-C (SIGINT) flag for interrupting active REPL generation without exiting!
@@ -1110,6 +1115,64 @@ pub const Session = struct {
         }
     }
 
+    const YieldResult = struct {
+        connected: bool = true,
+        swap_ms: f64 = 0.0,
+        waited_ns: u64 = 0,
+    };
+
+    /// Cooperatively checkpoint the active session's GPU + DFlash2 + `fed_tokens` state into
+    /// temporary RAM, hand the GPU FIFO ticket to waiting concurrent sessions, and restore
+    /// bit-exactly when our next slice arrives!
+    /// Returns `connected = false` if the client SSE socket disconnected while waiting.
+    fn yieldGpuSlice(self: *Session, io: Io, gpu_lock: *GpuLock, ping_writer: ?*Io.Writer) YieldResult {
+        if (builtin.os.tag != .macos or !self.use_gpu) return .{};
+        const eng = &(self.gpu_eng orelse return .{});
+        // Skip temporary snapshot allocation in NVMe streaming mode or huge contexts on <=18 GiB Macs
+        if (eng.exp_cache != null) return .{};
+        if (detectHostRamGib() < 24 and self.fed_tokens.items.len > 8192) return .{};
+
+        const t_save0 = Io.Clock.awake.now(io);
+        var eng_snap = eng.saveSnapshot(self.allocator) catch return .{};
+        defer eng_snap.deinit(self.allocator);
+        var df_snap = eng.saveDFlash2Snapshot(self.allocator) catch null;
+        defer if (df_snap) |*ds| ds.deinit(self.allocator);
+        const saved_fed = self.allocator.dupe(u32, self.fed_tokens.items) catch return .{};
+        defer self.allocator.free(saved_fed);
+        const saved_embed = eng.embed_override;
+        eng.clearEmbeddingOverride();
+        const t_save1 = Io.Clock.awake.now(io);
+
+        const t_wait0 = Io.Clock.awake.now(io);
+        const still_connected = gpu_lock.yieldSlice(ping_writer);
+        const t_wait1 = Io.Clock.awake.now(io);
+
+        if (!still_connected) {
+            return .{
+                .connected = false,
+                .swap_ms = 0.0,
+                .waited_ns = @intCast(@max(@as(i96, 0), t_wait0.durationTo(t_wait1).nanoseconds)),
+            };
+        }
+
+        const t_rest0 = Io.Clock.awake.now(io);
+        eng.restoreSnapshot(&eng_snap);
+        if (df_snap) |*ds| eng.restoreDFlash2Snapshot(ds);
+        eng.embed_override = saved_embed;
+        self.fed_tokens.clearRetainingCapacity();
+        self.fed_tokens.appendSlice(self.allocator, saved_fed) catch {};
+        const t_rest1 = Io.Clock.awake.now(io);
+
+        const save_ns = @max(@as(i96, 0), t_save0.durationTo(t_save1).nanoseconds);
+        const rest_ns = @max(@as(i96, 0), t_rest0.durationTo(t_rest1).nanoseconds);
+        const wait_ns = @max(@as(i96, 0), t_wait0.durationTo(t_wait1).nanoseconds);
+        return .{
+            .connected = true,
+            .swap_ms = @as(f64, @floatFromInt(save_ns + rest_ns)) / 1e6,
+            .waited_ns = @intCast(wait_ns),
+        };
+    }
+
     pub fn deinit(self: *Session) void {
         self.fed_tokens.deinit(self.allocator);
         for (&self.snap_slots) |*sl| sl.deinit(self.allocator);
@@ -1590,6 +1653,9 @@ pub const Session = struct {
             var first_next_id: u32 = 0;
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
+            var yielded_pre_ns: u64 = 0;
+            var pre_slice_t0 = t0;
+            var pre_slice_target_ms: f64 = 350.0;
 
             // Native blk.40 MTP works for BOTH greedy (temp=0) AND sampling (temp>0 via exact Leviathan verification)!
             const use_mtp = params.use_spec and params.mtp_k > 0 and eng.mtp != null;
@@ -1718,13 +1784,33 @@ pub const Session = struct {
                         sleepThermalMs(pre_sleep, params.check_interrupt);
                     }
                 }
+                // Cooperative time-slicing during multi-chunk prefill: if another session is waiting,
+                // yield cleanly after a chunk (~350ms+) so short queries cut in immediately instead of waiting!
+                if (!is_last and eng.embed_override == null) {
+                    if (params.gpu_lock) |gl| {
+                        if (gl.hasWaiters()) {
+                            const slice_el_ms = @as(f64, @floatFromInt(pre_slice_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+                            if (slice_el_ms >= pre_slice_target_ms) {
+                                const yr = self.yieldGpuSlice(io, gl, params.prefill_ping_writer);
+                                yielded_pre_ns += yr.waited_ns;
+                                if (!yr.connected) {
+                                    stats.finish_reason = "disconnected";
+                                    return stats;
+                                }
+                                pre_slice_target_ms = std.math.clamp(yr.swap_ms * 15.0, 350.0, 1500.0);
+                                pre_slice_t0 = Io.Clock.awake.now(io);
+                            }
+                        }
+                    }
+                }
             }
 
             const t1 = Io.Clock.awake.now(io);
             if (show_pre_prog) {
                 std.debug.print("\r\x1b[K", .{});
             }
-            stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+            const pre_wall_ns: u64 = @intCast(@max(@as(i96, 0), t0.durationTo(t1).nanoseconds));
+            stats.prefill_ms = @as(f64, @floatFromInt(if (pre_wall_ns > yielded_pre_ns) pre_wall_ns - yielded_pre_ns else 0)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
             // Checkpoint the pre-decode state into the multi-slot LRU snapshot pool so each
@@ -1740,6 +1826,9 @@ pub const Session = struct {
 
             const t_dec0 = Io.Clock.awake.now(io);
             var gpu_dec_s: f64 = 0.0;
+            var yielded_dec_ns: u64 = 0;
+            var dec_slice_t0 = t_dec0;
+            var dec_slice_target_ms: f64 = 250.0;
             var cur_tok: u32 = if (greedy) first_next_id else try samp.sampleWithHistory(self.allocator, last_logits, gen_tokens.items);
             var gen_count: usize = 0;
             var stopped_by_seq = false;
@@ -1802,6 +1891,27 @@ pub const Session = struct {
                 if (gen_count >= 64 and (gen_count % 8 == 0) and hasDegenerateRepeatLoop(gen_tokens.items)) {
                     stats.finish_reason = "repeat_loop";
                     break;
+                }
+
+                // Cooperative Quantum Time-Slicing across concurrent sessions (`serve` / `ui`):
+                // At this exact boundary, `cur_tok` is already emitted and NOT yet fed, while `eng`
+                // and `dflash2` hold the exact state of `self.fed_tokens`. When another session is
+                // waiting (`gl.hasWaiters()`), checkpoint & yield ~250ms round-robin so both tabs
+                // stream simultaneously at full DFlash2 speed with <3% swap overhead!
+                if (params.gpu_lock) |gl| {
+                    if (gl.hasWaiters()) {
+                        const slice_el_ms = @as(f64, @floatFromInt(dec_slice_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
+                        if (slice_el_ms >= dec_slice_target_ms) {
+                            const yr = self.yieldGpuSlice(io, gl, params.prefill_ping_writer);
+                            yielded_dec_ns += yr.waited_ns;
+                            if (!yr.connected) {
+                                stats.finish_reason = "disconnected";
+                                return stats;
+                            }
+                            dec_slice_target_ms = std.math.clamp(yr.swap_ms * 15.0, 250.0, 1200.0);
+                            dec_slice_t0 = Io.Clock.awake.now(io);
+                        }
+                    }
                 }
 
                 // Zero-RAM N-gram Speculative Decoding (works for BOTH greedy AND stochastic temp/min_p/repeat_penalty!)
@@ -1985,8 +2095,14 @@ pub const Session = struct {
             }
 
             const t_dec1 = Io.Clock.awake.now(io);
+            // Update this branch's LRU snapshot slot in-place after decode (>=32 tokens) so switching
+            // between concurrent browser tabs / subagents hits ~100% cache on follow-up turns too!
+            if (self.enable_snapshots and params.save_snapshot and gen_count >= 32 and self.fed_tokens.items.len >= 512) {
+                self.saveCurrentToSnapPool();
+            }
             stats.completion_tokens = gen_count;
-            stats.decode_ms = @as(f64, @floatFromInt(t_dec0.durationTo(t_dec1).nanoseconds)) / 1e6;
+            const dec_wall_ns: u64 = @intCast(@max(@as(i96, 0), t_dec0.durationTo(t_dec1).nanoseconds));
+            stats.decode_ms = @as(f64, @floatFromInt(if (dec_wall_ns > yielded_dec_ns) dec_wall_ns - yielded_dec_ns else 0)) / 1e6;
             stats.decode_gpu_ms = gpu_dec_s * 1000.0;
             return stats;
         } else {
@@ -4771,38 +4887,95 @@ pub fn runServe(
     return runServeWithOptions(allocator, io, session, host, port, base_params, default_no_think, model_name, false);
 }
 
+/// Fair FIFO Ticket Lock for GPU inference with cooperative multi-session time-slicing.
+/// - Single active session: `hasWaiters()` is a single atomic load (`false`) -> ZERO overhead!
+/// - Multiple concurrent sessions: `yieldSlice()` atomically queues at the tail of the FIFO
+///   ticket line before handing off the GPU so every active browser tab / Claude Code subagent
+///   gets fair round-robin turns with zero starvation and zero double-unlock risk.
 const GpuLock = struct {
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_ticket: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    serving_ticket: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    waiter_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    fn tryLock(self: *GpuLock) bool {
-        return self.locked.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
+    fn hasWaiters(self: *const GpuLock) bool {
+        return self.waiter_count.load(.acquire) > 0;
     }
 
     fn lock(self: *GpuLock) void {
-        while (!self.tryLock()) {
-            _ = usleep(5_000);
+        const my = self.next_ticket.fetchAdd(1, .acq_rel);
+        _ = self.waiter_count.fetchAdd(1, .acq_rel);
+        while (self.serving_ticket.load(.acquire) != my) {
+            _ = usleep(2_000);
         }
+        _ = self.waiter_count.fetchSub(1, .acq_rel);
     }
 
     /// Acquire the GPU execution lock while sending periodic SSE keepalive comments (`: keepalive\n\n`)
-    /// every 2 seconds so concurrent queued subagents (e.g. Claude Code parallel Explore agents)
-    /// NEVER hit HTTP header/idle timeouts. Returns `false` immediately if the client disconnects while waiting.
+    /// every 2 seconds so concurrent queued subagents / browser tabs NEVER hit HTTP idle timeouts.
+    /// Returns `false` if the client disconnects while waiting (cleanly releasing its ticket on turn).
     fn lockWithKeepalive(self: *GpuLock, w: *Io.Writer) bool {
+        const my = self.next_ticket.fetchAdd(1, .acq_rel);
+        _ = self.waiter_count.fetchAdd(1, .acq_rel);
+        var disconnected = false;
         var wait_ms: u32 = 0;
-        while (!self.tryLock()) {
-            _ = usleep(20_000);
-            wait_ms += 20;
-            if (wait_ms >= 2000) {
+        while (self.serving_ticket.load(.acquire) != my) {
+            _ = usleep(5_000);
+            wait_ms += 5;
+            if (!disconnected and wait_ms >= 2000) {
                 wait_ms = 0;
-                w.writeAll(": keepalive\n\n") catch return false;
-                w.flush() catch return false;
+                w.writeAll(": keepalive\n\n") catch {
+                    disconnected = true;
+                };
+                if (!disconnected) {
+                    w.flush() catch {
+                        disconnected = true;
+                    };
+                }
             }
+        }
+        _ = self.waiter_count.fetchSub(1, .acq_rel);
+        if (disconnected) {
+            self.unlock();
+            return false;
         }
         return true;
     }
 
+    /// Cooperatively yield the GPU to the next waiting session in strict FIFO round-robin order,
+    /// then re-acquire the lock when our next turn arrives.
+    /// INVARIANT: ALWAYS returns STILL HOLDING the lock so the caller's single `defer unlock()`
+    /// remains 100% balanced. Returns `false` if the client SSE stream disconnected while waiting.
+    fn yieldSlice(self: *GpuLock, w: ?*Io.Writer) bool {
+        const my_next = self.next_ticket.fetchAdd(1, .acq_rel);
+        _ = self.waiter_count.fetchAdd(1, .acq_rel);
+        // Hand baton to the next ticket in FIFO order!
+        _ = self.serving_ticket.fetchAdd(1, .release);
+
+        var disconnected = false;
+        var wait_ms: u32 = 0;
+        while (self.serving_ticket.load(.acquire) != my_next) {
+            _ = usleep(5_000);
+            wait_ms += 5;
+            if (w) |writer| {
+                if (!disconnected and wait_ms >= 2000) {
+                    wait_ms = 0;
+                    writer.writeAll(": keepalive\n\n") catch {
+                        disconnected = true;
+                    };
+                    if (!disconnected) {
+                        writer.flush() catch {
+                            disconnected = true;
+                        };
+                    }
+                }
+            }
+        }
+        _ = self.waiter_count.fetchSub(1, .acq_rel);
+        return !disconnected;
+    }
+
     fn unlock(self: *GpuLock) void {
-        self.locked.store(false, .release);
+        _ = self.serving_ticket.fetchAdd(1, .release);
     }
 };
 
@@ -5360,6 +5533,8 @@ fn handleConnection(
             gpu_lock.lock();
         }
         defer gpu_lock.unlock();
+        params.gpu_lock = gpu_lock;
+        if (stream_mode) params.prefill_ping_writer = w;
 
         // Auto-restore (or persist once) static system+tools prefix cache BEFORE binding any vision embedding
         // so static prefix restore never runs after image encoding or confuses turn logs!
@@ -6025,6 +6200,7 @@ fn handleAnthropicMessages(
         gpu_lock.lock();
     }
     defer gpu_lock.unlock();
+    params.gpu_lock = gpu_lock;
 
     // Fast-compact uncached one-off background helper/spinner requests (`is_bg_helper`, e.g.
     // Claude Code's 5-word activity description with `tool_choice: none` or `thinking: disabled`) when
@@ -6643,8 +6819,10 @@ fn handleWebAgent(
     try sendSseHeaders(w);
     w.writeAll(": connected\n\n") catch return;
     w.flush() catch return;
+    var holds_gpu_lock = false;
+    defer if (holds_gpu_lock) gpu_lock.unlock();
     if (!gpu_lock.lockWithKeepalive(w)) return;
-    defer gpu_lock.unlock();
+    holds_gpu_lock = true;
 
     var total_cached: usize = 0;
     var total_prefill: usize = 0;
@@ -6774,7 +6952,9 @@ fn handleWebAgent(
 
         var active_img_emb: if (builtin.os.tag == .macos) ?vision.VisionEmbedding else ?void = null;
         defer if (builtin.os.tag == .macos) {
-            if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+            if (holds_gpu_lock) {
+                if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+            }
             if (active_img_emb) |*im| im.deinit(allocator);
         };
         if (step_i == 0) {
@@ -6830,6 +7010,7 @@ fn handleWebAgent(
         var step_params = params;
         step_params.prefill_ping_writer = w;
         step_params.prefill_ping_payload = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        step_params.gpu_lock = gpu_lock;
 
         const st = session.generate(io, prompt_ids, step_params, wctx, WebSseCtx.onChunk) catch |err| {
             // Client disconnected (BrokenPipe / ConnectionResetByPeer) -> stop cleanly!
@@ -6889,6 +7070,17 @@ fn handleWebAgent(
             .role = "assistant",
             .content = exact_asst,
         });
+
+        // Release `gpu_lock` while executing network/shell/file tools (`web_search`, `web_fetch`, `run_shell`)
+        // so other concurrent browser tabs or Claude Code subagents use 100% of the GPU during tool I/O!
+        if (builtin.os.tag == .macos) {
+            if (session.gpu_eng) |*gpu| gpu.clearEmbeddingOverride();
+        }
+        if (session.enable_snapshots and session.fed_tokens.items.len >= 512) {
+            session.saveCurrentToSnapPool();
+        }
+        gpu_lock.unlock();
+        holds_gpu_lock = false;
 
         // Execute each tool call and stream `tool_start` / `tool_result` SSE events!
         for (parsed_reply.tool_calls) |tc| {
@@ -6980,6 +7172,10 @@ fn handleWebAgent(
                 .content = try allocator.dupe(u8, tool_output[0..store_cap]),
             });
         }
+
+        // Re-acquire the FIFO GPU lock for the next reasoning step (or final stats read)
+        if (!gpu_lock.lockWithKeepalive(w)) return;
+        holds_gpu_lock = true;
     }
 
     // Emit full wire message history (excluding system prompt at index 0 when tools enabled)

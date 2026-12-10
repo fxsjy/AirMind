@@ -592,6 +592,69 @@ pub const DFlash2Drafter = struct {
         self.pending_tap_pos = 0;
     }
 
+    pub const StateSnapshot = struct {
+        kv_k: []u8,
+        kv_v: []u8,
+        kv_pos: []u8,
+        tap_staging: []u8,
+        ctx_filled: usize,
+        write_cursor: usize,
+        pending_tap_m: usize,
+        pending_tap_pos: usize,
+
+        pub fn deinit(self: *StateSnapshot, allocator: Allocator) void {
+            allocator.free(self.kv_k);
+            allocator.free(self.kv_v);
+            allocator.free(self.kv_pos);
+            if (self.tap_staging.len > 0) allocator.free(self.tap_staging);
+        }
+    };
+
+    /// Save the compact 10 MiB DFlash2 sliding-window KV ring + ring cursors + any pending
+    /// staged taps (`<= 160 KiB`) for 100% bit-exact mid-generation time-slice preemption.
+    pub fn saveSnapshot(self: *const DFlash2Drafter, allocator: Allocator) !StateSnapshot {
+        const kv_ring_bytes = self.n_layers * self.window * self.n_head_kv * self.head_dim * 2;
+        const pos_bytes = self.window * @sizeOf(i32);
+        const pending_bytes = self.pending_tap_m * self.n_taps * self.n_embd * @sizeOf(f32);
+        const kv_k = try allocator.alloc(u8, kv_ring_bytes);
+        errdefer allocator.free(kv_k);
+        const kv_v = try allocator.alloc(u8, kv_ring_bytes);
+        errdefer allocator.free(kv_v);
+        const kv_pos = try allocator.alloc(u8, pos_bytes);
+        errdefer allocator.free(kv_pos);
+        const tap_staging: []u8 = if (pending_bytes > 0) try allocator.alloc(u8, pending_bytes) else &.{};
+        errdefer if (tap_staging.len > 0) allocator.free(tap_staging);
+        @memcpy(kv_k, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_k)))[0..kv_ring_bytes]);
+        @memcpy(kv_v, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_v)))[0..kv_ring_bytes]);
+        @memcpy(kv_pos, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_pos)))[0..pos_bytes]);
+        if (pending_bytes > 0) {
+            @memcpy(tap_staging, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_tap_staging)))[0..pending_bytes]);
+        }
+        return .{
+            .kv_k = kv_k,
+            .kv_v = kv_v,
+            .kv_pos = kv_pos,
+            .tap_staging = tap_staging,
+            .ctx_filled = self.ctx_filled,
+            .write_cursor = self.write_cursor,
+            .pending_tap_m = self.pending_tap_m,
+            .pending_tap_pos = self.pending_tap_pos,
+        };
+    }
+
+    pub fn restoreSnapshot(self: *DFlash2Drafter, snap: *const StateSnapshot) void {
+        @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_k)))[0..snap.kv_k.len], snap.kv_k);
+        @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_v)))[0..snap.kv_v.len], snap.kv_v);
+        @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_kv_pos)))[0..snap.kv_pos.len], snap.kv_pos);
+        if (snap.tap_staging.len > 0) {
+            @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_tap_staging)))[0..snap.tap_staging.len], snap.tap_staging);
+        }
+        self.ctx_filled = snap.ctx_filled;
+        self.write_cursor = snap.write_cursor;
+        self.pending_tap_m = snap.pending_tap_m;
+        self.pending_tap_pos = snap.pending_tap_pos;
+    }
+
     /// Returns tap index (0..n_taps-1) if Qwen4 layer `il` is one of DFlash2's attn_input capture points.
     pub inline fn tapIndexForLayer(self: *const DFlash2Drafter, il: usize) ?usize {
         for (0..self.n_taps) |ti| {

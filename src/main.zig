@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
-const AIRMIND_VERSION = "0.3.2";
+const AIRMIND_VERSION = "0.3.3";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn usleep(usec: u32) c_int;
@@ -1535,7 +1535,9 @@ pub fn main(init: std.process.Init) !u8 {
             // and per-turn memcpy latency on ALL Macs (and prevents mmap weight eviction on 16 GiB Air).
             // Keep in-RAM snapshots enabled for `airmind serve` where Claude Code sends interleaved
             // background helper requests against 10K-100K+ conversations.
-            session.enable_snapshots = !is_ui;
+            // Enable 8-slot multi-agent / multi-tab LRU KV/GDN snapshot pool in `serve` AND in `ui` on >=24 GiB Macs!
+            // Keeps 16 GiB Air lean in `ui` while allowing instant multi-tab concurrency on 24G-128G Macs.
+            session.enable_snapshots = (!is_ui) or (host_prof.mem_gib >= 24);
             session.model_fp = model_fp;
             var serve_params = params;
             if (effort == .low and serve_params.think_budget == 0) {

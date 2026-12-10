@@ -3523,6 +3523,19 @@ pub const MetalEngine = struct {
         self.embed_override = null;
     }
 
+    pub fn saveDFlash2Snapshot(self: *const MetalEngine, allocator: Allocator) !?dflash2_mod.DFlash2Drafter.StateSnapshot {
+        if (self.dflash2) |df| {
+            return try df.saveSnapshot(allocator);
+        }
+        return null;
+    }
+
+    pub fn restoreDFlash2Snapshot(self: *MetalEngine, snap: *const dflash2_mod.DFlash2Drafter.StateSnapshot) void {
+        if (self.dflash2) |*df| {
+            df.restoreSnapshot(snap);
+        }
+    }
+
     pub fn forwardPrefillChunk(self: *MetalEngine, tokens: []const u32, compute_last_logits: bool) !struct { argmax_id: u32, gpu_seconds: f64 } {
         return self.forwardPrefillChunkOpt(tokens, compute_last_logits, true);
     }

@@ -133,7 +133,7 @@ const HostProfile = struct {
             .p_cores = @max(1, p_cores),
             .e_cores = e_cores,
             .total_cores = @max(1, total_cores),
-            .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else 131072,
+            .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else if (mem_gib < 40) 131072 else 262144,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib < 36) 8192 else 16384,
             // Auto-enable native blk.40 MTP speculative decoding on all Apple Silicon Macs (16G/24G/48G+):

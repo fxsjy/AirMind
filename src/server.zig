@@ -620,20 +620,36 @@ pub fn hasDegenerateRepeatLoop(tokens: []const u32) bool {
 
 /// UTF-8-safe head+tail truncation for oversized HTTP `role: "tool"` / `role: "user"` payloads (keeps 25% head + 75% tail
 /// so time-series JSONs like CoinGecko `market_chart` preserve schema at the start and the most recent entries at the end!).
+/// Guarantees `result.len <= target_bytes` whenever `text.len > target_bytes` and `target_bytes >= 64` so callers
+/// iterating `m.content.len > floor` can NEVER spin on the same message due to marker length bloat.
 fn headTailTruncateUtf8(allocator: Allocator, text: []const u8, target_bytes: usize) ![]u8 {
-    if (text.len <= target_bytes or target_bytes < 256) return allocator.dupe(u8, text);
-    const keep_head_raw = target_bytes / 4;
-    const keep_tail_raw = target_bytes - keep_head_raw;
+    if (text.len <= target_bytes or target_bytes < 64) return allocator.dupe(u8, text);
+    const short_marker = "\n... [truncated] ...\n";
+    // Compute exact marker first, then budget `keep_head + keep_tail <= target_bytes - marker.len`!
+    const use_full_marker = target_bytes >= 256;
+    const est_marker_len: usize = if (use_full_marker) 128 else short_marker.len;
+    const budget = if (target_bytes > est_marker_len + 16) target_bytes - est_marker_len else 16;
+    const keep_head_raw = budget / 4;
+    const keep_tail_raw = budget - keep_head_raw;
     const keep_head = validUtf8PrefixLen(text[0..@min(keep_head_raw, text.len)]);
     var tail_start = text.len - @min(keep_tail_raw, text.len);
     // Advance tail_start to a valid UTF-8 leading byte (skip continuation bytes 10xxxxxx)
     while (tail_start < text.len and (text[tail_start] & 0xC0) == 0x80) : (tail_start += 1) {}
     if (tail_start <= keep_head) return allocator.dupe(u8, text);
     const dropped = tail_start - keep_head;
+    if (use_full_marker) {
+        const res = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n... [truncated {d} middle bytes by AirMind server to fit context window; kept start + tail] ...\n{s}",
+            .{ text[0..keep_head], dropped, text[tail_start..] },
+        );
+        if (res.len <= target_bytes) return res;
+        allocator.free(res);
+    }
     return std.fmt.allocPrint(
         allocator,
-        "{s}\n... [truncated {d} middle bytes by AirMind server to fit context window; kept start + most recent tail] ...\n{s}",
-        .{ text[0..keep_head], dropped, text[tail_start..] },
+        "{s}{s}{s}",
+        .{ text[0..keep_head], short_marker, text[tail_start..] },
     );
 }
 
@@ -673,30 +689,29 @@ fn fitHttpChatPromptToCtxWithHeader(
     }
 
     var pass: usize = 0;
-    while (prompt_ids.len > safe_limit and pass < 64) : (pass += 1) {
+    while (prompt_ids.len > safe_limit and pass < 256) : (pass += 1) {
         // CRITICAL FOR KV/GDN PREFIX CACHE (prevents 128K full-window cache avalanches!):
-        // Strictly walk BACKWARDS from the newest tail messages FIRST (passes 0..23) so trimming
-        // the latest oversized `tool` / `user` results keeps the existing 100K-118K prefix 100% cache-valid
+        // Strictly walk BACKWARDS from the newest tail messages FIRST so trimming the latest
+        // oversized `tool` / `user` results keeps the existing 100K-118K prefix 100% cache-valid
         // instead of mutating an early Turn-5 file read and triggering a 3-minute 116K re-prefill!
+        // Because `headTailTruncateUtf8` strictly guarantees `shrunk.len <= target_bytes`, each
+        // message is shrunk at most ONCE per floor tier (1024 -> 512 -> 256 -> 64) and never stalls!
         var best_idx: ?usize = null;
         var best_len: usize = 0;
-        const tail_floor: usize = if (pass < 12) 1024 else 512;
-        if (pass < 24) {
-            // Walk strictly newest-to-oldest for oversized `tool` messages first
-            var rev: usize = msgs.len;
-            while (rev > 0) {
-                rev -= 1;
-                if (std.mem.eql(u8, msgs[rev].role, "tool") and msgs[rev].content.len > tail_floor) {
-                    best_idx = rev;
-                    best_len = msgs[rev].content.len;
-                    break;
-                }
-            }
-        }
-        if (best_idx == null) {
-            // Walk backwards from newest to oldest across wider roles (`tool` -> `user` -> older `assistant`)
-            // so even under extreme >140K pressure we still preserve the maximum possible prefix cache!
-            const min_floor: usize = if (pass < 32) 512 else 256;
+        var floor_bytes: usize = 1024;
+
+        // Tiered newest-to-oldest search:
+        //   1. `tool` > 1024B   (preserves tail context while protecting early prefix)
+        //   2. `tool` > 256B    (still only touches tool outputs)
+        //   3. `tool`/`user` > 256B
+        //   4. `tool`/`user`/older `assistant` > 64B (extreme >150K safety net: never 400!)
+        const tiers = [_]struct { floor: usize, allow_user: bool, allow_asst: bool }{
+            .{ .floor = 1024, .allow_user = false, .allow_asst = false },
+            .{ .floor = 256, .allow_user = false, .allow_asst = false },
+            .{ .floor = 256, .allow_user = true, .allow_asst = false },
+            .{ .floor = 64, .allow_user = true, .allow_asst = true },
+        };
+        for (tiers) |tier| {
             var rev: usize = msgs.len;
             while (rev > 0) {
                 rev -= 1;
@@ -704,30 +719,33 @@ fn fitHttpChatPromptToCtxWithHeader(
                 const is_tool = std.mem.eql(u8, m.role, "tool");
                 const is_user = std.mem.eql(u8, m.role, "user");
                 const is_asst = std.mem.eql(u8, m.role, "assistant");
-                const eligible = if (pass < 28)
-                    is_tool
-                else if (pass < 40)
-                    (is_tool or is_user)
-                else
-                    (is_tool or is_user or (is_asst and rev + 2 < msgs.len));
-                if (eligible and m.content.len > min_floor) {
-                    best_len = m.content.len;
+                const eligible = is_tool or
+                    (tier.allow_user and is_user) or
+                    (tier.allow_asst and is_asst and rev + 2 < msgs.len);
+                if (eligible and m.content.len > tier.floor) {
                     best_idx = rev;
+                    best_len = m.content.len;
+                    floor_bytes = tier.floor;
                     break;
                 }
             }
+            if (best_idx != null) break;
         }
         const bi = best_idx orelse break;
         const excess_tok = prompt_ids.len - safe_limit;
-        const floor_bytes: usize = if (pass < 12) 1024 else if (pass < 32) 512 else 256;
-        // Estimate this message's byte-to-token ratio proportionally so we keep as much recent tail as fits!
+        // Estimate this message's token count proportionally: if shrinking this message alone can fit
+        // the excess, keep as much of it as possible; otherwise drop it straight to `floor_bytes` in 1 pass!
         const est_msg_tok = @max(@as(usize, 1), (best_len * prompt_ids.len) / @max(@as(usize, 1), prompt_str.len));
         const target_bytes = if (est_msg_tok > excess_tok + 256)
             @max(floor_bytes, (best_len * (est_msg_tok - excess_tok)) / est_msg_tok)
         else
-            @max(floor_bytes, best_len / 4);
+            floor_bytes;
         if (target_bytes >= msgs[bi].content.len) break;
         const shrunk = try headTailTruncateUtf8(allocator, msgs[bi].content, target_bytes);
+        if (shrunk.len >= msgs[bi].content.len) {
+            allocator.free(shrunk);
+            break;
+        }
         allocator.free(msgs[bi].content);
         msgs[bi].content = shrunk;
 
@@ -951,7 +969,8 @@ pub const Session = struct {
 
     fn snapPoolBudgetBytes() usize {
         const ram_gib = detectHostRamGib();
-        if (ram_gib >= 36) return @as(usize, 6) * 1024 * 1024 * 1024; // 6 GiB -> 4-6 concurrent 75K+ agents on 48G+ Macs without eviction
+        if (ram_gib >= 64) return @as(usize, 8) * 1024 * 1024 * 1024; // 8 GiB on 64G+ Macs
+        if (ram_gib >= 36) return @as(usize, 4) * 1024 * 1024 * 1024; // 4 GiB -> safely holds 256K main + parallel subagents on 48G Macs without swap
         if (ram_gib >= 24) return @as(usize, 1280) * 1024 * 1024; // 1.25 GiB -> 3-4 concurrent agents on 24-32G Macs
         return @as(usize, 256) * 1024 * 1024; // 256 MiB safe cap on 16G Macs
     }
@@ -3525,6 +3544,13 @@ pub fn runRepl(
         var readonly_calls: usize = 0;
         var retry_used: usize = 0;
         var boost_repeat_penalty = false;
+        // Accumulate full-turn stats across all tool steps (matches Web UI `/api/agent` accounting!)
+        var turn_cached: usize = 0;
+        var turn_prefill: usize = 0;
+        var turn_prefill_ms: f64 = 0.0;
+        var turn_completion: usize = 0;
+        var turn_decode_ms: f64 = 0.0;
+        var turn_spec: usize = 0;
 
         // Watch for live `Ctrl-O` (toggle execution details mid-turn) via background 20ms poll thread!
         var key_watcher = LiveKeyWatcher{};
@@ -4058,6 +4084,12 @@ pub fn runRepl(
             }
             // Normal non-interrupted completion clears any prior interrupt closing prefix
             interrupt_close_prefix = "";
+            if (step_idx == 0) turn_cached = st.cached_tokens;
+            turn_prefill += st.prefill_tokens;
+            turn_prefill_ms += st.prefill_ms;
+            turn_completion += st.completion_tokens;
+            turn_decode_ms += st.decode_ms;
+            turn_spec += st.spec_accepted;
 
             if (!agent_mode) {
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
@@ -4145,15 +4177,15 @@ pub fn runRepl(
                     synced_hist_len = 0;
                     need_close_assistant = false;
                 }
-                const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) / (st.prefill_ms / 1000.0) else 0.0;
-                const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.completion_tokens)) / (st.decode_ms / 1000.0) else 0.0;
+                const pre_tps = if (turn_prefill_ms > 0) @as(f64, @floatFromInt(turn_prefill)) / (turn_prefill_ms / 1000.0) else 0.0;
+                const dec_tps = if (turn_decode_ms > 0) @as(f64, @floatFromInt(turn_completion)) / (turn_decode_ms / 1000.0) else 0.0;
                 var st_aw: Io.Writer.Allocating = .init(allocator);
                 defer st_aw.deinit();
                 try st_aw.writer.print("\n{s}[cached {d} | prefill {d} tok @ {d:.1} tok/s | decode {d} tok @ {d:.1} tok/s", .{
-                    th.dim, st.cached_tokens, st.prefill_tokens, pre_tps, st.completion_tokens, dec_tps,
+                    th.dim, turn_cached, turn_prefill, pre_tps, turn_completion, dec_tps,
                 });
-                if (st.spec_accepted > 0) {
-                    try st_aw.writer.print(" {s}(+{d} spec){s}", .{ th.cyan, st.spec_accepted, th.dim });
+                if (turn_spec > 0) {
+                    try st_aw.writer.print(" {s}(+{d} spec){s}", .{ th.cyan, turn_spec, th.dim });
                 }
                 try st_aw.writer.print(" | tools {d} | ctx {d}/{d}]{s}\n", .{
                     total_tool_calls, session.currentPos(), session.max_ctx, th.reset,
@@ -7278,4 +7310,26 @@ test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {
     };
     try std.testing.expect(hasPriorPlotChart(&prior, "BTC/USDT 7D Trend", "{\"title\":\"BTC/USDT 7D Trend\"}"));
     try std.testing.expect(!hasPriorPlotChart(&prior, "ETH/USDT 7D Trend", "{\"title\":\"ETH/USDT 7D Trend\"}"));
+}
+
+test "headTailTruncateUtf8 strictly respects target_bytes without marker bloat" {
+    const allocator = std.testing.allocator;
+    var ascii_buf: std.ArrayList(u8) = .empty;
+    defer ascii_buf.deinit(allocator);
+    for (0..400) |_| try ascii_buf.appendSlice(allocator, "0123456789abcdef");
+    var cjk_buf: std.ArrayList(u8) = .empty;
+    defer cjk_buf.deinit(allocator);
+    for (0..120) |_| try cjk_buf.appendSlice(allocator, "量子抗性比特币源码分析与共识验证测试数据");
+
+    for ([_]usize{ 1024, 512, 256, 128, 64 }) |lim| {
+        const a = try headTailTruncateUtf8(allocator, ascii_buf.items, lim);
+        defer allocator.free(a);
+        try std.testing.expect(a.len <= lim);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(a));
+
+        const c = try headTailTruncateUtf8(allocator, cjk_buf.items, lim);
+        defer allocator.free(c);
+        try std.testing.expect(c.len <= lim);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(c));
+    }
 }

@@ -169,6 +169,11 @@ const DFlashElemParams = extern struct {
     count: u32,
 };
 
+const DFlashSiluTransParams = extern struct {
+    n_ff: u32,
+    B: u32,
+};
+
 const DFlashShortlistMatParams = extern struct {
     cols: u32,
     n_short: u32,
@@ -244,13 +249,17 @@ pub const DFlash2Drafter = struct {
     p_transpose_m4: *c.MtlPipe,
     p_transpose_m8: *c.MtlPipe,
     p_rmsnorm: *c.MtlPipe,
+    p_rmsnorm_trans_m4: *c.MtlPipe,
     p_conv: *c.MtlPipe,
+    p_conv_trans_m4: *c.MtlPipe,
+    p_conv_add: *c.MtlPipe,
     p_head_norm_rope: *c.MtlPipe,
     p_kv_store: *c.MtlPipe,
     p_attn_swa: *c.MtlPipe,
     p_attn_swa_splitk: *c.MtlPipe,
     p_attn_swa_reduce: *c.MtlPipe,
     p_silu_mul: *c.MtlPipe,
+    p_silu_mul_trans_m4: *c.MtlPipe,
     p_add_inplace: *c.MtlPipe,
     p_top16_s1: *c.MtlPipe,
     p_top16_s2: *c.MtlPipe,
@@ -465,13 +474,17 @@ pub const DFlash2Drafter = struct {
             .p_transpose_m4 = c.mtl_pipe_create(ctx, "k_transpose_m4") orelse return error.ShaderCompileFailed,
             .p_transpose_m8 = c.mtl_pipe_create(ctx, "k_transpose_m8") orelse return error.ShaderCompileFailed,
             .p_rmsnorm = c.mtl_pipe_create(ctx, "k_dflash2_rmsnorm") orelse return error.ShaderCompileFailed,
+            .p_rmsnorm_trans_m4 = c.mtl_pipe_create(ctx, "k_dflash2_rmsnorm_trans_m4") orelse return error.ShaderCompileFailed,
             .p_conv = c.mtl_pipe_create(ctx, "k_dflash2_conv") orelse return error.ShaderCompileFailed,
+            .p_conv_trans_m4 = c.mtl_pipe_create(ctx, "k_dflash2_conv_trans_m4") orelse return error.ShaderCompileFailed,
+            .p_conv_add = c.mtl_pipe_create(ctx, "k_dflash2_conv_add") orelse return error.ShaderCompileFailed,
             .p_head_norm_rope = c.mtl_pipe_create(ctx, "k_dflash2_head_norm_rope") orelse return error.ShaderCompileFailed,
             .p_kv_store = c.mtl_pipe_create(ctx, "k_dflash2_kv_store") orelse return error.ShaderCompileFailed,
             .p_attn_swa = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa") orelse return error.ShaderCompileFailed,
             .p_attn_swa_splitk = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa_splitk") orelse return error.ShaderCompileFailed,
             .p_attn_swa_reduce = c.mtl_pipe_create(ctx, "k_dflash2_attn_swa_reduce") orelse return error.ShaderCompileFailed,
             .p_silu_mul = c.mtl_pipe_create(ctx, "k_dflash2_silu_mul") orelse return error.ShaderCompileFailed,
+            .p_silu_mul_trans_m4 = c.mtl_pipe_create(ctx, "k_dflash2_silu_mul_trans_m4") orelse return error.ShaderCompileFailed,
             .p_add_inplace = c.mtl_pipe_create(ctx, "k_dflash2_add_inplace") orelse return error.ShaderCompileFailed,
             .p_top16_s1 = c.mtl_pipe_create(ctx, "k_dflash2_top16_s1") orelse return error.ShaderCompileFailed,
             .p_top16_s2 = c.mtl_pipe_create(ctx, "k_dflash2_top16_s2") orelse return error.ShaderCompileFailed,
@@ -522,13 +535,17 @@ pub const DFlash2Drafter = struct {
         c.mtl_pipe_free(self.p_transpose_m4);
         c.mtl_pipe_free(self.p_transpose_m8);
         c.mtl_pipe_free(self.p_rmsnorm);
+        c.mtl_pipe_free(self.p_rmsnorm_trans_m4);
         c.mtl_pipe_free(self.p_conv);
+        c.mtl_pipe_free(self.p_conv_trans_m4);
+        c.mtl_pipe_free(self.p_conv_add);
         c.mtl_pipe_free(self.p_head_norm_rope);
         c.mtl_pipe_free(self.p_kv_store);
         c.mtl_pipe_free(self.p_attn_swa);
         c.mtl_pipe_free(self.p_attn_swa_splitk);
         c.mtl_pipe_free(self.p_attn_swa_reduce);
         c.mtl_pipe_free(self.p_silu_mul);
+        c.mtl_pipe_free(self.p_silu_mul_trans_m4);
         c.mtl_pipe_free(self.p_add_inplace);
         c.mtl_pipe_free(self.p_top16_s1);
         c.mtl_pipe_free(self.p_top16_s2);
@@ -616,7 +633,9 @@ pub const DFlash2Drafter = struct {
             const chunk_u: u32 = @intCast(chunk);
             const tap_byte_off: u64 = @intCast(off_m * feat_dim * 4);
 
-            // 1. fc.weight: [chunk, 10240] -> [chunk, 2048] (hardware simdgroup_matrix for chunk >= 16 -> ~30x faster!)
+            // 1. fc.weight: [chunk, 10240] -> [chunk, 2048]
+            //    - chunk >= 16 (prefill): hardware simdgroup_matrix (`p_q8_sgm`)
+            //    - chunk <= 8  (decode):  vectorized half4 X_T (`p_q8_m4` / `p_q8_m8`)
             if (chunk >= 16 and (feat_dim & 31) == 0) {
                 const sp = DFlashSgmParams{
                     .cols = @intCast(feat_dim),
@@ -629,6 +648,9 @@ pub const DFlash2Drafter = struct {
                 const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, self.buf_fused_ctx, self.buf_fused_ctx, self.w_buf };
                 const offs = [_]u64{ self.off_fc, tap_byte_off, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_q8_sgm, &bufs, &offs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(self.n_embd)) + 63) / 64, 1, 128, 1, 1);
+            } else if (chunk <= 8) {
+                self.encodeTranspose(enc, self.buf_tap_staging, tap_byte_off, @intCast(feat_dim), chunk_u);
+                self.encodeQ8FromTrans(enc, self.off_fc, self.buf_fused_ctx, @intCast(feat_dim), @intCast(self.n_embd), fc_row_bytes, chunk_u);
             } else {
                 const mp = DFlashMatParams{
                     .cols = @intCast(feat_dim),
@@ -649,7 +671,10 @@ pub const DFlash2Drafter = struct {
                 c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), chunk_u, 1, 1, 256, 1, 1);
             }
 
-            // 3. Per draft layer: wk -> k_norm + RoPE, wv -> FP16 ring store
+            // 3. Per draft layer: wk -> k_norm + RoPE, wv -> FP16 ring store (share ONE transpose across all 5 layers!)
+            if (chunk <= 8) {
+                self.encodeTranspose(enc, self.buf_fused_norm, 0, @intCast(self.n_embd), chunk_u);
+            }
             for (0..self.n_layers) |dl| {
                 const ly = self.layers[dl];
                 if (chunk >= 16 and (self.n_embd & 31) == 0) {
@@ -668,6 +693,9 @@ pub const DFlash2Drafter = struct {
                     const vbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_v, self.buf_ctx_v, self.w_buf };
                     const voffs = [_]u64{ ly.attn_v, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, self.p_q8_sgm, &vbufs, &voffs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(kv_dim)) + 63) / 64, 1, 128, 1, 1);
+                } else if (chunk <= 8) {
+                    self.encodeQ8FromTrans(enc, ly.attn_k, self.buf_ctx_k, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
+                    self.encodeQ8FromTrans(enc, ly.attn_v, self.buf_ctx_v, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
                 } else {
                     const mp = DFlashMatParams{ .cols = @intCast(self.n_embd), .rows = @intCast(kv_dim), .row_bytes = embd_row_bytes, .M = chunk_u };
                     const kbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_k };
@@ -809,30 +837,39 @@ pub const DFlash2Drafter = struct {
         const embd_rb: u32 = @intCast((self.n_embd / 32) * 34);
         const ff_rb: u32 = @intCast((self.n_ff / 32) * 34);
 
-        // 2. Five causal GQA + dynamic grouped causal conv layers
+        // 2. Five causal GQA + dynamic grouped causal conv layers (fused rmsnorm/conv/silu+transpose & conv+add -> -35 dispatches!)
         for (0..self.n_layers) |dl| {
             const ly = self.layers[dl];
 
-            // 2a. attn_norm
+            // 2a+2b. attn_norm (+ fused half4 transpose when B<=4) -> attn_conv_proj -> pre-attn conv (+ fused half4 transpose!)
             {
                 const np = DFlashNormParams{ .dim = n_embd_u, .eps = self.rms_eps };
-                const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn };
-                const offs = [_]u64{ 0, ly.attn_norm, 0 };
-                c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
-            }
-            // 2b. attn_conv_proj + pre-attn dynamic conv (side=0) -> buf_conv_out
-            {
-                self.encodeTranspose(enc, self.buf_xn, 0, n_embd_u, B_u);
+                if (B_u <= 4) {
+                    const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn, self.buf_x_trans };
+                    const offs = [_]u64{ 0, ly.attn_norm, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_rmsnorm_trans_m4, &bufs, &offs, 4, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
+                } else {
+                    const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn };
+                    const offs = [_]u64{ 0, ly.attn_norm, 0 };
+                    c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
+                    self.encodeTranspose(enc, self.buf_xn, 0, n_embd_u, B_u);
+                }
                 self.encodeQ8FromTrans(enc, ly.attn_conv_proj, self.buf_conv_dyn, n_embd_u, conv_proj_rows, embd_rb, B_u);
 
                 const cp = DFlashConvParams{ .B = B_u, .dim = n_embd_u, .n_groups = n_groups_u, .group_size = @intCast(self.conv_group_size), .side = 0 };
-                const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
-                const coffs = [_]u64{ 0, 0, ly.attn_conv_base, 0 };
-                c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
+                if (B_u <= 4) {
+                    const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_x_trans };
+                    const coffs = [_]u64{ 0, 0, ly.attn_conv_base, 0 };
+                    c.mtl_enc_run(enc, self.p_conv_trans_m4, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+                } else {
+                    const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
+                    const coffs = [_]u64{ 0, 0, ly.attn_conv_base, 0 };
+                    c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
+                    self.encodeTranspose(enc, self.buf_conv_out, 0, n_embd_u, B_u);
+                }
             }
-            // 2c. wq, wk, wv (share 1 transpose!) + Q/K per-head RMSNorm + NeoX RoPE
+            // 2c. wq, wk, wv (already transposed in buf_x_trans!) + Q/K per-head RMSNorm + NeoX RoPE
             {
-                self.encodeTranspose(enc, self.buf_conv_out, 0, n_embd_u, B_u);
                 self.encodeQ8FromTrans(enc, ly.attn_q, self.buf_q, n_embd_u, n_embd_u, embd_rb, B_u);
                 self.encodeQ8FromTrans(enc, ly.attn_k, self.buf_k, n_embd_u, kv_dim_u, embd_rb, B_u);
                 self.encodeQ8FromTrans(enc, ly.attn_v, self.buf_v, n_embd_u, kv_dim_u, embd_rb, B_u);
@@ -883,60 +920,67 @@ pub const DFlash2Drafter = struct {
                 const aoffs = [_]u64{ 0, 0, 0, 0, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_attn_swa, &abufs, &aoffs, 7, &ap, @sizeOf(DFlashAttnParams), @intCast(self.n_head), B_u, 1, 32, 1, 1);
             }
-            // 2e. wo + post-attn dynamic conv (side=1) + residual add to buf_x
+            // 2e. wo + fused post-attn dynamic conv (side=1) + residual add directly into buf_x!
             {
                 self.encodeTranspose(enc, self.buf_attn, 0, n_embd_u, B_u);
                 self.encodeQ8FromTrans(enc, ly.attn_output, self.buf_wo, n_embd_u, n_embd_u, embd_rb, B_u);
 
                 const cp = DFlashConvParams{ .B = B_u, .dim = n_embd_u, .n_groups = n_groups_u, .group_size = @intCast(self.conv_group_size), .side = 1 };
-                const cbufs = [_]*c.MtlBuf{ self.buf_wo, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
+                const cbufs = [_]*c.MtlBuf{ self.buf_wo, self.buf_conv_dyn, self.w_buf, self.buf_x };
                 const coffs = [_]u64{ 0, 0, ly.attn_conv_base, 0 };
-                c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
-
-                const ep = DFlashElemParams{ .count = B_u * n_embd_u };
-                const rbufs = [_]*c.MtlBuf{ self.buf_x, self.buf_conv_out };
-                const roffs = [_]u64{ 0, 0 };
-                c.mtl_enc_run(enc, self.p_add_inplace, &rbufs, &roffs, 2, &ep, @sizeOf(DFlashElemParams), ((B_u * n_embd_u) / 4 + 255) / 256, 1, 1, 256, 1, 1);
+                c.mtl_enc_run(enc, self.p_conv_add, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
             }
 
-            // 2f. ffn_norm + ffn_conv_proj + pre-ffn dynamic conv (side=0)
+            // 2f. ffn_norm (+ fused half4 transpose) -> ffn_conv_proj -> pre-ffn conv (+ fused half4 transpose)
             {
                 const np = DFlashNormParams{ .dim = n_embd_u, .eps = self.rms_eps };
-                const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn };
-                const offs = [_]u64{ 0, ly.ffn_norm, 0 };
-                c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
-
-                self.encodeTranspose(enc, self.buf_xn, 0, n_embd_u, B_u);
+                if (B_u <= 4) {
+                    const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn, self.buf_x_trans };
+                    const offs = [_]u64{ 0, ly.ffn_norm, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_rmsnorm_trans_m4, &bufs, &offs, 4, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
+                } else {
+                    const bufs = [_]*c.MtlBuf{ self.buf_x, self.w_buf, self.buf_xn };
+                    const offs = [_]u64{ 0, ly.ffn_norm, 0 };
+                    c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), B_u, 1, 1, 256, 1, 1);
+                    self.encodeTranspose(enc, self.buf_xn, 0, n_embd_u, B_u);
+                }
                 self.encodeQ8FromTrans(enc, ly.ffn_conv_proj, self.buf_conv_dyn, n_embd_u, conv_proj_rows, embd_rb, B_u);
 
                 const cp = DFlashConvParams{ .B = B_u, .dim = n_embd_u, .n_groups = n_groups_u, .group_size = @intCast(self.conv_group_size), .side = 0 };
-                const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
-                const coffs = [_]u64{ 0, 0, ly.ffn_conv_base, 0 };
-                c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
+                if (B_u <= 4) {
+                    const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_x_trans };
+                    const coffs = [_]u64{ 0, 0, ly.ffn_conv_base, 0 };
+                    c.mtl_enc_run(enc, self.p_conv_trans_m4, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, 1, 1, 256, 1, 1);
+                } else {
+                    const cbufs = [_]*c.MtlBuf{ self.buf_xn, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
+                    const coffs = [_]u64{ 0, 0, ly.ffn_conv_base, 0 };
+                    c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
+                    self.encodeTranspose(enc, self.buf_conv_out, 0, n_embd_u, B_u);
+                }
             }
-            // 2g. SwiGLU FFN (gate+up share 1 transpose!) + post-ffn dynamic conv (side=1) + residual add
+            // 2g. SwiGLU FFN (gate+up already transposed!) + fused silu_mul+transpose + down + fused conv_add!
             {
-                self.encodeTranspose(enc, self.buf_conv_out, 0, n_embd_u, B_u);
                 self.encodeQ8FromTrans(enc, ly.ffn_gate, self.buf_ff_g, n_embd_u, n_ff_u, embd_rb, B_u);
                 self.encodeQ8FromTrans(enc, ly.ffn_up, self.buf_ff_u, n_embd_u, n_ff_u, embd_rb, B_u);
 
-                const sep = DFlashElemParams{ .count = B_u * n_ff_u };
-                const sbufs = [_]*c.MtlBuf{ self.buf_ff_g, self.buf_ff_u };
-                const soffs = [_]u64{ 0, 0 };
-                c.mtl_enc_run(enc, self.p_silu_mul, &sbufs, &soffs, 2, &sep, @sizeOf(DFlashElemParams), (B_u * n_ff_u + 255) / 256, 1, 1, 256, 1, 1);
-
-                self.encodeTranspose(enc, self.buf_ff_g, 0, n_ff_u, B_u);
+                if (B_u <= 4) {
+                    const stp = DFlashSiluTransParams{ .n_ff = n_ff_u, .B = B_u };
+                    const sbufs = [_]*c.MtlBuf{ self.buf_ff_g, self.buf_ff_u, self.buf_x_trans };
+                    const soffs = [_]u64{ 0, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_silu_mul_trans_m4, &sbufs, &soffs, 3, &stp, @sizeOf(DFlashSiluTransParams), (n_ff_u + 255) / 256, 1, 1, 256, 1, 1);
+                } else {
+                    const sep = DFlashElemParams{ .count = B_u * n_ff_u };
+                    const sbufs = [_]*c.MtlBuf{ self.buf_ff_g, self.buf_ff_u };
+                    const soffs = [_]u64{ 0, 0 };
+                    c.mtl_enc_run(enc, self.p_silu_mul, &sbufs, &soffs, 2, &sep, @sizeOf(DFlashElemParams), (B_u * n_ff_u + 255) / 256, 1, 1, 256, 1, 1);
+                    self.encodeTranspose(enc, self.buf_ff_g, 0, n_ff_u, B_u);
+                }
                 self.encodeQ8FromTrans(enc, ly.ffn_down, self.buf_wo, n_ff_u, n_embd_u, ff_rb, B_u);
 
                 const cp = DFlashConvParams{ .B = B_u, .dim = n_embd_u, .n_groups = n_groups_u, .group_size = @intCast(self.conv_group_size), .side = 1 };
-                const cbufs = [_]*c.MtlBuf{ self.buf_wo, self.buf_conv_dyn, self.w_buf, self.buf_conv_out };
+                const cbufs = [_]*c.MtlBuf{ self.buf_wo, self.buf_conv_dyn, self.w_buf, self.buf_x };
                 const coffs = [_]u64{ 0, 0, ly.ffn_conv_base, 0 };
-                c.mtl_enc_run(enc, self.p_conv, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
-
-                const ep = DFlashElemParams{ .count = B_u * n_embd_u };
-                const rbufs = [_]*c.MtlBuf{ self.buf_x, self.buf_conv_out };
-                const roffs = [_]u64{ 0, 0 };
-                c.mtl_enc_run(enc, self.p_add_inplace, &rbufs, &roffs, 2, &ep, @sizeOf(DFlashElemParams), ((B_u * n_embd_u) / 4 + 255) / 256, 1, 1, 256, 1, 1);
+                c.mtl_enc_run(enc, self.p_conv_add, &cbufs, &coffs, 4, &cp, @sizeOf(DFlashConvParams), (n_embd_u + 255) / 256, B_u, 1, 256, 1, 1);
             }
         }
 

@@ -9188,6 +9188,48 @@ kernel void k_dflash2_rmsnorm(
     }
 }
 
+// Fused DFlash2 RMSNorm + half4 X_T transpose for B <= 4 (writes BOTH buf_xn AND half4 x_trans, -10 dispatches/draft!)
+// Grid: (B, 1, 1), TG: (256, 1, 1)
+kernel void k_dflash2_rmsnorm_trans_m4(
+    device const float4 *X       [[buffer(0)]],
+    device const float4 *W       [[buffer(1)]],
+    device float4 *Y             [[buffer(2)]],
+    device half *X_T             [[buffer(3)]], // [dim][4] half (written at col*4 + tgid)
+    constant DFlashNormParams &p [[buffer(4)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sgitg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    threadgroup float smem[8];
+    uint n4 = p.dim >> 2;
+    device const float4 *xm = X + uint64_t(tgid) * n4;
+    device float4 *ym = Y + uint64_t(tgid) * n4;
+    float ss = 0.0f;
+    for (uint i = tid; i < n4; i += 256) {
+        float4 v = xm[i];
+        ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) smem[sgitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        float t = (lane < 8) ? smem[lane] : 0.0f;
+        smem[0] = rsqrt(simd_sum(t) / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sc = smem[0];
+    for (uint i = tid; i < n4; i += 256) {
+        float4 y = (xm[i] * sc) * W[i];
+        ym[i] = y;
+        uint d0 = i << 2;
+        X_T[(d0 + 0) * 4 + tgid] = half(y.x);
+        X_T[(d0 + 1) * 4 + tgid] = half(y.y);
+        X_T[(d0 + 2) * 4 + tgid] = half(y.z);
+        X_T[(d0 + 3) * 4 + tgid] = half(y.w);
+    }
+}
+
 struct DFlashConvParams {
     uint B;
     uint dim;
@@ -9195,6 +9237,59 @@ struct DFlashConvParams {
     uint group_size;
     uint side; // 0 = pre-sublayer, 1 = post-sublayer
 };
+
+// Fused DFlash2 pre-sublayer dynamic conv (side=0) + half4 X_T transpose for B <= 4 (-10 dispatches/draft!)
+// Grid: ((dim + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void k_dflash2_conv_trans_m4(
+    device const float *X        [[buffer(0)]], // [B][dim]
+    device const float *dyn      [[buffer(1)]], // [B][4 * n_groups]
+    device const float *base     [[buffer(2)]], // [2][2][dim]
+    device half4 *X_T            [[buffer(3)]], // [dim] half4
+    constant DFlashConvParams &p [[buffer(4)]],
+    uint d                       [[thread_position_in_grid]]
+) {
+    if (d >= p.dim) return;
+    uint g = d / p.group_size;
+    uint b_base = p.side * (2 * p.dim);
+    float bw0 = base[b_base + d];
+    float bw1 = base[b_base + p.dim + d];
+    float x_prev = 0.0f;
+    float y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint t = 0; t < p.B; ++t) {
+        uint dyn_base = t * (4 * p.n_groups) + p.side * (2 * p.n_groups);
+        float xt = X[t * p.dim + d];
+        float acc = (dyn[dyn_base + g] + bw0) * xt;
+        if (t > 0) acc += (dyn[dyn_base + p.n_groups + g] + bw1) * x_prev;
+        y[t] = acc;
+        x_prev = xt;
+    }
+    X_T[d] = half4(y[0], y[1], y[2], y[3]);
+}
+
+// Fused DFlash2 post-sublayer dynamic conv (side=1) + residual add directly into buf_x (-10 dispatches/draft!)
+// Grid: ((dim + 255) / 256, B, 1), TG: (256, 1, 1)
+kernel void k_dflash2_conv_add(
+    device const float *X        [[buffer(0)]], // [B][dim]
+    device const float *dyn      [[buffer(1)]], // [B][4 * n_groups]
+    device const float *base     [[buffer(2)]], // [2][2][dim]
+    device float *res            [[buffer(3)]], // [B][dim] in-place residual += conv
+    constant DFlashConvParams &p [[buffer(4)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.dim || t >= p.B) return;
+    uint g = d / p.group_size;
+    uint dyn_base = t * (4 * p.n_groups) + p.side * (2 * p.n_groups);
+    uint b_base = p.side * (2 * p.dim);
+    float w0 = dyn[dyn_base + g] + base[b_base + d];
+    float acc = w0 * X[t * p.dim + d];
+    if (t > 0) {
+        float w1 = dyn[dyn_base + p.n_groups + g] + base[b_base + p.dim + d];
+        acc += w1 * X[(t - 1) * p.dim + d];
+    }
+    res[t * p.dim + d] += acc;
+}
 
 // Exact DFlash2 grouped causal convolution (kernel_size=2):
 // y[t][d] = (dyn[t][side, 0, g] + base[side, 0, d]) * x[t][d]
@@ -9839,6 +9934,26 @@ kernel void k_dflash2_silu_mul(
     if (gid >= p.count) return;
     float g = gate[gid];
     gate[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
+// Fused DFlash2 SiLU*Up + half4 X_T transpose for B <= 4 (-5 dispatches/draft!)
+// Grid: ((n_ff + 255) / 256, 1, 1), TG: (256, 1, 1)
+struct DFlashSiluTransParams { uint n_ff; uint B; };
+kernel void k_dflash2_silu_mul_trans_m4(
+    device const float *gate           [[buffer(0)]], // [B][n_ff]
+    device const float *up             [[buffer(1)]], // [B][n_ff]
+    device half4 *X_T                  [[buffer(2)]], // [n_ff] half4
+    constant DFlashSiluTransParams &p  [[buffer(3)]],
+    uint d                             [[thread_position_in_grid]]
+) {
+    if (d >= p.n_ff) return;
+    float y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint t = 0; t < p.B; ++t) {
+        uint idx = t * p.n_ff + d;
+        float g = gate[idx];
+        y[t] = (g / (1.0f + exp(-g))) * up[idx];
+    }
+    X_T[d] = half4(y[0], y[1], y[2], y[3]);
 }
 
 kernel void k_dflash2_add_inplace(

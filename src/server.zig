@@ -1798,7 +1798,8 @@ pub const Session = struct {
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 const dflash_ok_now = use_dflash and max_d >= 2 and (!in_think_budget or (gen_count + 4 < params.think_budget));
                 if (dflash_ok_now) {
-                    const target_w: usize = if (dflash_al_ema >= 2.2) 3 else 2;
+                    const w3_thresh: f32 = if (is_iq2_resident) 2.2 else 1.5;
+                    const target_w: usize = if (dflash_al_ema >= w3_thresh) 3 else 2;
                     n_draft = @min(max_d, target_w);
                     const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
                     gpu_dec_s += dt_df;

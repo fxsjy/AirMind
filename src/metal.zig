@@ -4425,7 +4425,8 @@ pub const MetalEngine = struct {
     /// covers top ~48K English/Code/ASCII + top ~36K Chinese/CJK + all special control tokens (~2.9x faster draft LM Head,
     /// while trunk verification STILL runs the full 248,320 vocabulary -> 100% mathematically lossless!).
     pub fn initMtpShortlist(self: *MetalEngine, tok: *const tokenizer.Tokenizer) !void {
-        if (self.mtp == null) return;
+        // Build the 90K frequency shortlist (~360 KiB) for BOTH blk.40 MTP and DFlash2 drafters!
+        // Previously gated on `self.mtp != null`, which accidentally forced DFlash2 to scan all 248K vocab rows (350 MiB vs 127 MiB)!
         const n_vocab = self.cfg.n_vocab;
         if (n_vocab <= 96000) return;
 
@@ -4438,9 +4439,9 @@ pub const MetalEngine = struct {
 
         var cjk_added: usize = 0;
         var ascii_mid_added: usize = 0;
-        const base_cutoff: usize = @min(n_vocab, 40960);
-        const max_ascii_mid: usize = 12288;
-        const max_cjk: usize = 36864;
+        const base_cutoff: usize = @min(n_vocab, 65536);
+        const max_ascii_mid: usize = 70000;
+        const max_cjk: usize = 50000;
 
         for (0..n_vocab) |tid_u| {
             const tid: u32 = @intCast(tid_u);
@@ -4498,7 +4499,7 @@ pub const MetalEngine = struct {
             if (has_cjk and only_cjk_or_punct and cjk_added < max_cjk) {
                 try ids.append(self.allocator, tid);
                 cjk_added += 1;
-            } else if (all_ascii and tid_u < 85000 and ascii_mid_added < max_ascii_mid) {
+            } else if (all_ascii and tid_u < 152000 and ascii_mid_added < max_ascii_mid) {
                 try ids.append(self.allocator, tid);
                 ascii_mid_added += 1;
             }

@@ -923,6 +923,27 @@ pub fn main(init: std.process.Init) !u8 {
                     pb1.hc_ms, pb1.gdn_proj_ms, pb1.gdn_rec_ms, pb1.qsa_proj_ms, pb1.qsa_attn_ms,
                     pb1.moe_router_ms, pb1.moe_gate_up_ms, pb1.moe_shexp_ms, pb1.moe_down_ms, pb1.lm_head_ms, pb1.ple_ms,
                 });
+                const pb4 = try eng.profileBatch4();
+                const tot4 = pb4.hc_ms + pb4.gdn_proj_ms + pb4.gdn_rec_ms + pb4.qsa_proj_ms + pb4.qsa_attn_ms +
+                    pb4.moe_router_ms + pb4.moe_gate_up_ms + pb4.moe_shexp_ms + pb4.moe_down_ms + pb4.lm_head_ms + pb4.ple_ms;
+                std.debug.print(
+                    \\[airmind-metal] GPU Speculative Verify (M=4) Breakdown (total {d:.2} ms):
+                    \\  HC Mix (81x)      : {d:6.2} ms
+                    \\  GDN Proj (30x)    : {d:6.2} ms
+                    \\  GDN Rec+Conv (30x): {d:6.2} ms
+                    \\  QSA Proj (10x)    : {d:6.2} ms
+                    \\  QSA Attn (10x)    : {d:6.2} ms
+                    \\  MoE Router (40x)  : {d:6.2} ms
+                    \\  MoE Gate+Up (40x) : {d:6.2} ms
+                    \\  MoE ShExp GU (40x): {d:6.2} ms
+                    \\  MoE Down+HC (40x) : {d:6.2} ms
+                    \\  LM Head (M=4)     : {d:6.2} ms
+                    \\
+                , .{
+                    tot4,
+                    pb4.hc_ms, pb4.gdn_proj_ms, pb4.gdn_rec_ms, pb4.qsa_proj_ms, pb4.qsa_attn_ms,
+                    pb4.moe_router_ms, pb4.moe_gate_up_ms, pb4.moe_shexp_ms, pb4.moe_down_ms, pb4.lm_head_ms,
+                });
                 const M_prof = @min(prompt_ids.len, eng.maxPrefillChunk());
                 const pb = try eng.profilePrefill(prompt_ids[0..M_prof]);
                 const tot = pb.hc_ms + pb.gdn_proj_ms + pb.gdn_rec_ms + pb.qsa_proj_ms + pb.qsa_attn_ms +
@@ -983,7 +1004,8 @@ pub fn main(init: std.process.Init) !u8 {
                     // Sweet spot on Apple Silicon unified memory (Qwen4 256-expert MoE):
                     // `w=3 (M=4)` keeps unique MoE experts ~22/layer (~28ms verify) + ~2.5ms causal B=4 DFlash2 draft -> 85-100+ tok/s!
                     // Drops to `w=2 (M=3, 25ms)` on low-acceptance creative prose to prevent regression.
-                    const target_w: usize = if (dflash_al_ema >= 2.2) 3 else 2;
+                    const w3_thresh: f32 = if (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024) 2.2 else 1.5;
+                    const target_w: usize = if (dflash_al_ema >= w3_thresh) 3 else 2;
                     n_draft = @min(max_d, target_w);
                     const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
                     gpu_draft_s += dt_df;

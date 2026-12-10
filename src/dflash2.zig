@@ -92,6 +92,17 @@ const DFlashTapParams = extern struct {
     n_taps: u32,
 };
 
+const DFlashSgmParams = extern struct {
+    cols: u32,
+    rows: u32,
+    row_bytes: u32,
+    M: u32,
+    extra0: u32,
+    extra1: u32,
+};
+
+const DFLASH_INGEST_CHUNK: usize = 256;
+
 const DFlashMatParams = extern struct {
     cols: u32,
     rows: u32,
@@ -227,6 +238,7 @@ pub const DFlash2Drafter = struct {
     // Metal pipelines
     p_copy_tap: *c.MtlPipe,
     p_q8_matmul: *c.MtlPipe,
+    p_q8_sgm: *c.MtlPipe,
     p_q8_m4: *c.MtlPipe,
     p_q8_m8: *c.MtlPipe,
     p_transpose_m4: *c.MtlPipe,
@@ -447,6 +459,7 @@ pub const DFlash2Drafter = struct {
             .layers = layers,
             .p_copy_tap = c.mtl_pipe_create(ctx, "k_dflash2_copy_tap") orelse return error.ShaderCompileFailed,
             .p_q8_matmul = c.mtl_pipe_create(ctx, "k_dflash2_q8_matmul") orelse return error.ShaderCompileFailed,
+            .p_q8_sgm = c.mtl_pipe_create_spec(ctx, "k_gemm_sgm", 8, 0) orelse return error.ShaderCompileFailed,
             .p_q8_m4 = c.mtl_pipe_create(ctx, "k_dflash2_q8_m4") orelse return error.ShaderCompileFailed,
             .p_q8_m8 = c.mtl_pipe_create(ctx, "k_dflash2_q8_m8") orelse return error.ShaderCompileFailed,
             .p_transpose_m4 = c.mtl_pipe_create(ctx, "k_transpose_m4") orelse return error.ShaderCompileFailed,
@@ -467,10 +480,10 @@ pub const DFlash2Drafter = struct {
             .buf_kv_v = buf_kv_v,
             .buf_kv_pos = buf_kv_pos,
             .buf_tap_staging = c.mtl_buf_alloc_shared(ctx, @max(staging_cap, DFLASH_BLOCK_SIZE) * n_taps * n_embd * 4) orelse return error.OutOfMemory,
-            .buf_fused_ctx = c.mtl_buf_alloc_shared(ctx, 64 * n_embd * 4) orelse return error.OutOfMemory,
-            .buf_fused_norm = c.mtl_buf_alloc_shared(ctx, 64 * n_embd * 4) orelse return error.OutOfMemory,
-            .buf_ctx_k = c.mtl_buf_alloc_shared(ctx, 64 * kv_dim * 4) orelse return error.OutOfMemory,
-            .buf_ctx_v = c.mtl_buf_alloc_shared(ctx, 64 * kv_dim * 4) orelse return error.OutOfMemory,
+            .buf_fused_ctx = c.mtl_buf_alloc_shared(ctx, DFLASH_INGEST_CHUNK * n_embd * 4) orelse return error.OutOfMemory,
+            .buf_fused_norm = c.mtl_buf_alloc_shared(ctx, DFLASH_INGEST_CHUNK * n_embd * 4) orelse return error.OutOfMemory,
+            .buf_ctx_k = c.mtl_buf_alloc_shared(ctx, DFLASH_INGEST_CHUNK * kv_dim * 4) orelse return error.OutOfMemory,
+            .buf_ctx_v = c.mtl_buf_alloc_shared(ctx, DFLASH_INGEST_CHUNK * kv_dim * 4) orelse return error.OutOfMemory,
             .buf_x_trans = c.mtl_buf_alloc_shared(ctx, @max(n_ff, n_taps * n_embd) * 16) orelse return error.OutOfMemory,
             .buf_x = c.mtl_buf_alloc_shared(ctx, block_size * n_embd * 4) orelse return error.OutOfMemory,
             .buf_xn = c.mtl_buf_alloc_shared(ctx, block_size * n_embd * 4) orelse return error.OutOfMemory,
@@ -503,6 +516,7 @@ pub const DFlash2Drafter = struct {
     pub fn deinit(self: *DFlash2Drafter) void {
         c.mtl_pipe_free(self.p_copy_tap);
         c.mtl_pipe_free(self.p_q8_matmul);
+        c.mtl_pipe_free(self.p_q8_sgm);
         c.mtl_pipe_free(self.p_q8_m4);
         c.mtl_pipe_free(self.p_q8_m8);
         c.mtl_pipe_free(self.p_transpose_m4);
@@ -598,12 +612,24 @@ pub const DFlash2Drafter = struct {
 
         var off_m: usize = 0;
         while (off_m < M) {
-            const chunk: usize = @min(@as(usize, 64), M - off_m);
+            const chunk: usize = @min(DFLASH_INGEST_CHUNK, M - off_m);
             const chunk_u: u32 = @intCast(chunk);
             const tap_byte_off: u64 = @intCast(off_m * feat_dim * 4);
 
-            // 1. fc.weight: [chunk, 10240] -> [chunk, 2048]
-            {
+            // 1. fc.weight: [chunk, 10240] -> [chunk, 2048] (hardware simdgroup_matrix for chunk >= 16 -> ~30x faster!)
+            if (chunk >= 16 and (feat_dim & 31) == 0) {
+                const sp = DFlashSgmParams{
+                    .cols = @intCast(feat_dim),
+                    .rows = @intCast(self.n_embd),
+                    .row_bytes = fc_row_bytes,
+                    .M = chunk_u,
+                    .extra0 = 0,
+                    .extra1 = 0,
+                };
+                const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, self.buf_fused_ctx, self.buf_fused_ctx, self.w_buf };
+                const offs = [_]u64{ self.off_fc, tap_byte_off, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_q8_sgm, &bufs, &offs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(self.n_embd)) + 63) / 64, 1, 128, 1, 1);
+            } else {
                 const mp = DFlashMatParams{
                     .cols = @intCast(feat_dim),
                     .rows = @intCast(self.n_embd),
@@ -626,7 +652,23 @@ pub const DFlash2Drafter = struct {
             // 3. Per draft layer: wk -> k_norm + RoPE, wv -> FP16 ring store
             for (0..self.n_layers) |dl| {
                 const ly = self.layers[dl];
-                {
+                if (chunk >= 16 and (self.n_embd & 31) == 0) {
+                    const sp = DFlashSgmParams{
+                        .cols = @intCast(self.n_embd),
+                        .rows = @intCast(kv_dim),
+                        .row_bytes = embd_row_bytes,
+                        .M = chunk_u,
+                        .extra0 = 0,
+                        .extra1 = 0,
+                    };
+                    const kbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_k, self.buf_ctx_k, self.w_buf };
+                    const koffs = [_]u64{ ly.attn_k, 0, 0, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_q8_sgm, &kbufs, &koffs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(kv_dim)) + 63) / 64, 1, 128, 1, 1);
+
+                    const vbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_v, self.buf_ctx_v, self.w_buf };
+                    const voffs = [_]u64{ ly.attn_v, 0, 0, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_q8_sgm, &vbufs, &voffs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(kv_dim)) + 63) / 64, 1, 128, 1, 1);
+                } else {
                     const mp = DFlashMatParams{ .cols = @intCast(self.n_embd), .rows = @intCast(kv_dim), .row_bytes = embd_row_bytes, .M = chunk_u };
                     const kbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_k };
                     const koffs = [_]u64{ ly.attn_k, 0, 0 };

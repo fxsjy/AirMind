@@ -157,7 +157,7 @@ pub fn computeThermalPacing(mode: ThermalMode, state: u8, low_power: bool) Therm
     if (mode == .max) return .{};
     if (state >= 3) return .{ .decode_rest_ratio = 1.0, .prefill_rest_ratio = 0.8, .min_decode_sleep_ms = 28, .prefill_chunk_cap = 512 };
     if (state == 2) return .{ .decode_rest_ratio = 0.35, .prefill_rest_ratio = 0.40, .min_decode_sleep_ms = 10, .prefill_chunk_cap = 512 };
-    if (state == 1) return .{ .decode_rest_ratio = 0.0, .prefill_rest_ratio = 0.20, .min_decode_sleep_ms = 0, .prefill_chunk_cap = 512 };
+    if (state == 1) return .{ .decode_rest_ratio = 0.0, .prefill_rest_ratio = 0.20, .min_decode_sleep_ms = 0, .prefill_chunk_cap = 1024 };
     return .{};
 }
 
@@ -1223,7 +1223,7 @@ pub const MetalEngine = struct {
             .buf_moe_sh_up = try allocZeroed(ctx, prefill_cap * cfg.n_ff_shexp * 4),
             .buf_moe_sh_down = try allocZeroed(ctx, prefill_cap * cfg.n_embd * 4),
             .buf_moe_exp_cnt = try allocZeroed(ctx, 256 * 4),
-            .buf_moe_exp_off = try allocZeroed(ctx, 256 * 4),
+            .buf_moe_exp_off = try allocZeroed(ctx, (256 + 1 + 3 * (256 + (prefill_cap * 8 + 63) / 64 + 16)) * 4),
             .buf_moe_packed = try allocZeroed(ctx, prefill_cap * 8 * 4),
             .buf_moe_slot_down = try allocZeroed(ctx, prefill_cap * 8 * cfg.n_embd * 4),
             .buf_hc_gate = try allocZeroed(ctx, 4), // aliased to buf_moe_slot_down during HC mix!
@@ -2056,7 +2056,7 @@ pub const MetalEngine = struct {
                     const gcp = BatchGdnConvParams{ .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .kern = @intCast(cfg.ssm_conv_kernel), .M = M_u, .write_out = 1 };
                     const cbufs = [_]*c.MtlBuf{ self.buf_gdn_qkvz, self.buf_f32, self.buf_gdn_conv_hist[src_bank], self.buf_gdn_conv_hist[dst_bank], self.buf_gdn_conv_out };
                     const coffs = [_]u64{ 0, lg.gdn_conv1d, conv_hist_off, conv_hist_off, 0 };
-                    c.mtl_enc_run(e, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, 1, 1, 256, 1, 1);
+                    c.mtl_enc_run(e, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, (M_u + 15) / 16, 1, 256, 1, 1);
                     const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = conv_dim, .eps = cfg.rms_eps };
                     const l2b = [_]*c.MtlBuf{self.buf_gdn_conv_out};
                     const l2o = [_]u64{0};
@@ -2126,19 +2126,21 @@ pub const MetalEngine = struct {
                     .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes,
                     .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type),
                 };
+                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
                 const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
                 const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_gdn_qkvz, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
                 const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(e, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, max_tiles, 1, 128, 1, 1);
                 pb.moe_gate_up_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
             }
             {
                 const e = c.mtl_enc_begin(self.ctx);
+                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
                 const p_d = MoeSgmParams{ .cols = @intCast(cfg.n_ff_exp), .rows = n_embd_u, .row_bytes = lg.moe_down_exps.row_bytes, .exp_bytes = lg.moe_down_exps.exp_bytes };
                 const pipe_d = self.getSpecPipe(PipeKind.moe_gemm_sgm, @intFromEnum(lg.moe_down_exps.ggml_type), 1);
                 const dbufs = [_]*c.MtlBuf{ lg.moe_down_exps.buf, self.buf_moe_act, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_slot_down, self.buf_tables };
                 const doffs = [_]u64{ lg.moe_down_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, pipe_d, &dbufs, &doffs, 7, &p_d, @sizeOf(MoeSgmParams), (n_embd_u + 63) / 64, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(e, pipe_d, &dbufs, &doffs, 7, &p_d, @sizeOf(MoeSgmParams), (n_embd_u + 63) / 64, max_tiles, 1, 128, 1, 1);
                 pb.moe_down_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
             }
             {
@@ -3358,7 +3360,7 @@ pub const MetalEngine = struct {
             const gcp = BatchGdnConvParams{ .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .kern = @intCast(cfg.ssm_conv_kernel), .M = M_u, .write_out = 1 };
             const cbufs = [_]*c.MtlBuf{ self.buf_gdn_qkvz, self.buf_f32, conv_src, conv_dst, self.buf_gdn_conv_out };
             const coffs = [_]u64{ 0, lg.gdn_conv1d, conv_hist_off, conv_hist_off, 0 };
-            c.mtl_enc_run(enc, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, 1, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, (M_u + 15) / 16, 1, 256, 1, 1);
 
             const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = conv_dim, .eps = cfg.rms_eps };
             const l2b = [_]*c.MtlBuf{self.buf_gdn_conv_out};
@@ -3459,18 +3461,20 @@ pub const MetalEngine = struct {
                     .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes,
                     .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type),
                 };
+                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
                 const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
                 const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_gdn_qkvz, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
                 const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, max_tiles, 1, 128, 1, 1);
             }
 
             {
+                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
                 const p_d = MoeSgmParams{ .cols = @intCast(cfg.n_ff_exp), .rows = n_embd_u, .row_bytes = lg.moe_down_exps.row_bytes, .exp_bytes = lg.moe_down_exps.exp_bytes };
                 const pipe_d = self.getSpecPipe(PipeKind.moe_gemm_sgm, @intFromEnum(lg.moe_down_exps.ggml_type), 1);
                 const dbufs = [_]*c.MtlBuf{ lg.moe_down_exps.buf, self.buf_moe_act, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_slot_down, self.buf_tables };
                 const doffs = [_]u64{ lg.moe_down_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, pipe_d, &dbufs, &doffs, 7, &p_d, @sizeOf(MoeSgmParams), (n_embd_u + 63) / 64, @intCast(cfg.n_expert), 1, 128, 1, 1);
+                c.mtl_enc_run(enc, pipe_d, &dbufs, &doffs, 7, &p_d, @sizeOf(MoeSgmParams), (n_embd_u + 63) / 64, max_tiles, 1, 128, 1, 1);
             }
 
             {
@@ -3725,7 +3729,7 @@ pub const MetalEngine = struct {
                 c.mtl_enc_run(enc, self.p_f32_to_f16, &fbufs, &foffs, 2, &fp, @sizeOf(F32ToF16Params), (count4 + 255) / 256, 1, 1, 256, 1, 1);
             }
 
-            // 3. Padded 4-SG BM=64xBN=64 FP16 simdgroup_matrix GEMM (stride=36, 9 KiB shmem)!
+            // 3. Padded 4-SG BM=64xBN=64 FP16 simdgroup_matrix (or Apple MPP matmul2d on macOS 26+) GEMM!
             const gpipe = self.getSpecPipe(PipeKind.gemm_f16_sgm, 0, epilogue);
             const gbufs = [_]*c.MtlBuf{ w_src_buf, self.buf_x_f16, y_buf, aux_buf };
             const goffs = [_]u64{ w_src_off, 0, y_off, aux_off };
@@ -5211,10 +5215,10 @@ test "computeThermalPacing keeps Decode full-speed when Cool/Warm and smooths Pr
     try std.testing.expectEqual(@as(u32, 0), p_auto_lp.decodeSleepMs(0.030));
     try std.testing.expectEqual(PREFILL_CHUNK, p_auto_cool.prefill_chunk_cap);
 
-    // Fair (warm): foreground decode stays 0ms full speed, while 50W prefill gets light 0.20x smoothing
+    // Fair (warm): foreground decode stays 0ms full speed, while 50W prefill keeps efficient 1024-tok chunks + light 0.20x smoothing
     const p_auto_fair = computeThermalPacing(.auto, 1, false);
     try std.testing.expectEqual(@as(u32, 0), p_auto_fair.decodeSleepMs(0.030));
-    try std.testing.expect(p_auto_fair.prefillSleepMs(0.500) >= 80 and p_auto_fair.prefill_chunk_cap == 512);
+    try std.testing.expect(p_auto_fair.prefillSleepMs(0.500) >= 80 and p_auto_fair.prefill_chunk_cap == 1024);
 
     // Serious (hot) and Critical: escalate smoothly on both prefill and decode
     const p_hot = computeThermalPacing(.auto, 2, false);

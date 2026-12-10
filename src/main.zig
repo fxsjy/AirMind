@@ -923,7 +923,7 @@ pub fn main(init: std.process.Init) !u8 {
                     pb1.hc_ms, pb1.gdn_proj_ms, pb1.gdn_rec_ms, pb1.qsa_proj_ms, pb1.qsa_attn_ms,
                     pb1.moe_router_ms, pb1.moe_gate_up_ms, pb1.moe_shexp_ms, pb1.moe_down_ms, pb1.lm_head_ms, pb1.ple_ms,
                 });
-                const M_prof = @min(prompt_ids.len, airmind.metal.PREFILL_CHUNK);
+                const M_prof = @min(prompt_ids.len, eng.maxPrefillChunk());
                 const pb = try eng.profilePrefill(prompt_ids[0..M_prof]);
                 const tot = pb.hc_ms + pb.gdn_proj_ms + pb.gdn_rec_ms + pb.qsa_proj_ms + pb.qsa_attn_ms +
                     pb.moe_router_ms + pb.moe_gate_up_ms + pb.moe_shexp_ms + pb.moe_down_ms + pb.lm_head_ms + pb.ple_ms;
@@ -940,8 +940,8 @@ pub fn main(init: std.process.Init) !u8 {
                     \\  MoE Down Grp (40x): {d:6.2} ms
                     \\
                 , .{
-                    @min(prompt_ids.len, airmind.metal.PREFILL_CHUNK), tot,
-                    @as(f64, @floatFromInt(@min(prompt_ids.len, airmind.metal.PREFILL_CHUNK))) / (tot / 1000.0),
+                    M_prof, tot,
+                    @as(f64, @floatFromInt(M_prof)) / (tot / 1000.0),
                     pb.hc_ms, pb.gdn_proj_ms, pb.gdn_rec_ms, pb.qsa_proj_ms, pb.qsa_attn_ms,
                     pb.moe_router_ms, pb.moe_gate_up_ms, pb.moe_shexp_ms, pb.moe_down_ms,
                 });

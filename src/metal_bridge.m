@@ -18,9 +18,93 @@ struct MtlCtx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
+    id<MTLLibrary> mpp_library;
     struct MtlEnc reusable_enc;
     char dev_name[128];
 };
+
+// Standalone MSL 4.0 Apple MetalPerformancePrimitives (`mpp::tensor_ops::matmul2d`) GEMM library.
+// Compiled ONLY on macOS 26+ while keeping all main kernels in MSL 3.1 (zero Decode/MoE regression!).
+static const char *MPP_GEMM_MSL =
+    "#include <metal_stdlib>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace metal;\n"
+    "using namespace mpp::tensor_ops;\n"
+    "constant uint FC_TYPE0 [[function_constant(0)]];\n"
+    "constant uint FC_TYPE1 [[function_constant(1)]];\n"
+    "struct SgmGemmParams { uint cols; uint rows; uint row_bytes; uint M; uint extra0; uint extra1; };\n"
+    "inline float mpp_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }\n"
+    "inline float mpp_silu(float x) { return x / (1.0f + exp(-x)); }\n"
+    "template <typename CT>\n"
+    "inline void apply_epilogue(thread CT &cT, device float *Y, device float *aux, constant SgmGemmParams &p, int m0, int n0) {\n"
+    "    #pragma unroll\n"
+    "    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n"
+    "        if (cT.is_valid_element(i)) {\n"
+    "            auto idx = cT.get_multidimensional_index(i);\n"
+    "            uint gm_o = uint(m0) + uint(idx[1]);\n"
+    "            uint gn_o = uint(n0) + uint(idx[0]);\n"
+    "            if (gm_o < p.M && gn_o < p.rows) {\n"
+    "                float val = cT[i];\n"
+    "                if (FC_TYPE1 == 1) {\n"
+    "                    device float *rm = Y + uint64_t(gm_o) * 4 * p.rows;\n"
+    "                    device const float *im = aux + uint64_t(gm_o) * 4;\n"
+    "                    for (uint s = 0; s < 4; ++s) rm[s * p.rows + gn_o] += (2.0f * mpp_sigmoid(im[s])) * val;\n"
+    "                } else if (FC_TYPE1 == 2) {\n"
+    "                    float scaled = val * (1.0f / float(p.extra1));\n"
+    "                    if (gn_o < p.extra0) Y[uint64_t(gm_o) * p.extra0 + gn_o] = mpp_silu(scaled);\n"
+    "                    else aux[uint64_t(gm_o) * p.extra1 + (gn_o - p.extra0)] = scaled;\n"
+    "                } else if (FC_TYPE1 == 3) {\n"
+    "                    uint64_t gidx = uint64_t(gm_o) * p.rows + gn_o;\n"
+    "                    Y[gidx] = 0.25f * aux[gidx] * mpp_sigmoid(val);\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "kernel void k_gemm_f16_sgm(\n"
+    "    device const half *W_f16  [[buffer(0)]],\n"
+    "    device const half *X_f16  [[buffer(1)]],\n"
+    "    device float *Y           [[buffer(2)]],\n"
+    "    device float *aux         [[buffer(3)]],\n"
+    "    constant SgmGemmParams &p [[buffer(4)]],\n"
+    "    uint2 tgid                [[threadgroup_position_in_grid]]\n"
+    ") {\n"
+    "    int m0 = int(tgid.x) * 64, n0 = int(tgid.y) * 64;\n"
+    "    int M = int(p.M), N = int(p.rows), K = int(p.cols);\n"
+    "    auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half *>(X_f16), dextents<int32_t, 2>(K, M));\n"
+    "    auto tW = tensor<device half, dextents<int32_t, 2>, tensor_inline>(const_cast<device half *>(W_f16), dextents<int32_t, 2>(K, N));\n"
+    "    constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);\n"
+    "    matmul2d<desc, execution_simdgroups<4>> op;\n"
+    "    bool interior = (m0 + 64 <= M) && (n0 + 64 <= N);\n"
+    "    if (FC_TYPE1 == 0) {\n"
+    "        auto tY = tensor<device float, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));\n"
+    "        if (interior) {\n"
+    "            auto sX = tX.slice<dynamic_extent, 64>(0, m0);\n"
+    "            auto sW = tW.slice<dynamic_extent, 64>(0, n0);\n"
+    "            auto sY = tY.slice<64, 64>(n0, m0);\n"
+    "            op.run(sX, sW, sY);\n"
+    "        } else {\n"
+    "            auto sX = tX.slice(0, m0);\n"
+    "            auto sW = tW.slice(0, n0);\n"
+    "            auto sY = tY.slice(n0, m0);\n"
+    "            op.run(sX, sW, sY);\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    if (interior) {\n"
+    "        auto sX = tX.slice<dynamic_extent, 64>(0, m0);\n"
+    "        auto sW = tW.slice<dynamic_extent, 64>(0, n0);\n"
+    "        auto cT = op.get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();\n"
+    "        op.run(sX, sW, cT);\n"
+    "        apply_epilogue(cT, Y, aux, p, m0, n0);\n"
+    "    } else {\n"
+    "        auto sX = tX.slice(0, m0);\n"
+    "        auto sW = tW.slice(0, n0);\n"
+    "        auto cT = op.get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();\n"
+    "        op.run(sX, sW, cT);\n"
+    "        apply_epilogue(cT, Y, aux, p, m0, n0);\n"
+    "    }\n"
+    "}\n";
 
 struct MtlBuf {
     id<MTLBuffer> buffer;
@@ -55,8 +139,8 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
             opts.fastMathEnabled = YES;
             #pragma clang diagnostic pop
         }
+        // Keep main `qwen4.metal` on MSL 3.1 (preserves optimal register allocation for M=1/M=4 Decode & MoE).
         opts.languageVersion = MTLLanguageVersion3_1;
-
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
@@ -65,10 +149,25 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
             return NULL;
         }
 
+        // On macOS 26+, compile standalone 70-line MSL 4.0 Apple MPP (`matmul2d`) library for `k_gemm_f16_sgm`!
+        id<MTLLibrary> mpp_lib = nil;
+        if ([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion >= 26) {
+            MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *)) {
+                mpp_opts.mathMode = MTLMathModeFast;
+            }
+            mpp_opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
+            NSError *mpp_err = nil;
+            mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MPP_GEMM_MSL]
+                                        options:mpp_opts
+                                          error:&mpp_err];
+        }
+
         MtlCtx *ctx = (MtlCtx *)calloc(1, sizeof(MtlCtx));
         ctx->device = dev;
         ctx->queue = queue;
         ctx->library = lib;
+        ctx->mpp_library = mpp_lib;
         const char *name = [[dev name] UTF8String];
         snprintf(ctx->dev_name, sizeof(ctx->dev_name), "%s", name ? name : "Apple GPU");
         return ctx;
@@ -78,6 +177,7 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
 void mtl_deinit(MtlCtx *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        ctx->mpp_library = nil;
         ctx->library = nil;
         ctx->queue = nil;
         ctx->device = nil;
@@ -184,7 +284,14 @@ MtlPipe *mtl_pipe_create_spec(MtlCtx *ctx, const char *fn_name, uint32_t fc0, ui
         [vals setConstantValue:&fc0 type:MTLDataTypeUInt atIndex:0];
         [vals setConstantValue:&fc1 type:MTLDataTypeUInt atIndex:1];
         NSError *err = nil;
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:ns constantValues:vals error:&err];
+        id<MTLFunction> fn = nil;
+        if (ctx->mpp_library && strcmp(fn_name, "k_gemm_f16_sgm") == 0) {
+            fn = [ctx->mpp_library newFunctionWithName:ns constantValues:vals error:&err];
+            if (!fn) err = nil;
+        }
+        if (!fn) {
+            fn = [ctx->library newFunctionWithName:ns constantValues:vals error:&err];
+        }
         if (!fn) {
             fprintf(stderr, "[metal] Specialized function error %s(%u,%u): %s\n",
                     fn_name, fc0, fc1, err ? [[err localizedDescription] UTF8String] : "unknown");

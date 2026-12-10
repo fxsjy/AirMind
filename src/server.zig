@@ -489,7 +489,7 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
         const body_start = abs + "<tool_call>".len;
         const end_rel = std.mem.indexOf(u8, raw[body_start..], "</tool_call>") orelse {
             const rem = std.mem.trim(u8, raw[body_start..], " \t\r\n");
-            if (rem.len < 24 or std.mem.startsWith(u8, rem, "<function=")) {
+            if (rem.len < 24 or std.mem.startsWith(u8, rem, "<function=") or std.mem.startsWith(u8, rem, "=") or std.mem.startsWith(u8, rem, "function=")) {
                 try vis.appendSlice(allocator, raw[pos..abs]);
                 truncated_tc = true;
                 break;
@@ -502,8 +502,18 @@ pub fn parseQwen4ToolCalls(allocator: Allocator, raw: []const u8) !ParsedAssista
         const block = std.mem.trim(u8, raw[body_start .. body_start + end_rel], " \t\r\n");
         pos = @min(raw.len, body_start + end_rel + "</tool_call>".len);
 
-        if (std.mem.indexOf(u8, block, "<function=")) |fn_s| {
-            const name_start = fn_s + "<function=".len;
+        // Tolerate occasional Qwen4 sampling glitches where `<function` is dropped right after
+        // `<tool_call>` (e.g. `<tool_call>=Bash>\n<parameter=...>...</function></tool_call>`).
+        const name_start_opt: ?usize = if (std.mem.indexOf(u8, block, "<function=")) |fn_s|
+            fn_s + "<function=".len
+        else if (std.mem.startsWith(u8, block, "="))
+            1
+        else if (std.mem.startsWith(u8, block, "function="))
+            "function=".len
+        else
+            null;
+
+        if (name_start_opt) |name_start| {
             const name_end_rel = std.mem.indexOfScalar(u8, block[name_start..], '>') orelse continue;
             const fn_name = std.mem.trim(u8, block[name_start .. name_start + name_end_rel], " \t\r\n");
             if (!isValidToolName(fn_name)) continue;
@@ -7511,4 +7521,26 @@ test "headTailTruncateUtf8 strictly respects target_bytes without marker bloat" 
         try std.testing.expect(c.len <= lim);
         try std.testing.expect(std.unicode.utf8ValidateSlice(c));
     }
+}
+
+test "parseQwen4ToolCalls tolerates dropped <function prefix like <tool_call>=Bash>" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\Checking main.zig:
+        \\<tool_call>=Bash>
+        \\<parameter=command>
+        \\grep -n "serve" src/main.zig
+        \\</parameter>
+        \\<parameter=description>
+        \\Find CLI dispatch
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+    ;
+    var parsed = try parseQwen4ToolCalls(allocator, raw);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed.tool_calls.len);
+    try std.testing.expectEqualStrings("Bash", parsed.tool_calls[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.tool_calls[0].arguments_json, "grep -n") != null);
+    try std.testing.expectEqualStrings("Checking main.zig:", std.mem.trim(u8, parsed.visible_text, " \t\r\n"));
 }

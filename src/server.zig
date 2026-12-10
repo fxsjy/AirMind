@@ -674,18 +674,19 @@ fn fitHttpChatPromptToCtxWithHeader(
 
     var pass: usize = 0;
     while (prompt_ids.len > safe_limit and pass < 64) : (pass += 1) {
-        // CRITICAL FOR KV/GDN PREFIX CACHE:
-        // Trim the NEWEST (tail-most) oversized `tool` message FIRST so the existing 50K-110K
-        // conversation prefix stays 100% cache-valid instead of mutating Turn 1 and triggering
-        // a 3-4 minute full re-prefill from token 0!
+        // CRITICAL FOR KV/GDN PREFIX CACHE (prevents 128K full-window cache avalanches!):
+        // Strictly walk BACKWARDS from the newest tail messages FIRST (passes 0..23) so trimming
+        // the latest oversized `tool` / `user` results keeps the existing 100K-118K prefix 100% cache-valid
+        // instead of mutating an early Turn-5 file read and triggering a 3-minute 116K re-prefill!
         var best_idx: ?usize = null;
         var best_len: usize = 0;
-        if (pass < 4) {
-            // Pass 0-3: find the newest oversized tool message (>= 4 KiB) from the tail
+        const tail_floor: usize = if (pass < 12) 1024 else 512;
+        if (pass < 24) {
+            // Walk strictly newest-to-oldest for oversized `tool` messages first
             var rev: usize = msgs.len;
             while (rev > 0) {
                 rev -= 1;
-                if (std.mem.eql(u8, msgs[rev].role, "tool") and msgs[rev].content.len > 4096) {
+                if (std.mem.eql(u8, msgs[rev].role, "tool") and msgs[rev].content.len > tail_floor) {
                     best_idx = rev;
                     best_len = msgs[rev].content.len;
                     break;
@@ -693,31 +694,32 @@ fn fitHttpChatPromptToCtxWithHeader(
             }
         }
         if (best_idx == null) {
-            // Pass 4+: fall back to largest trimmable message (prefer newest on ties!).
-            // As pass deepens (when 20-40+ tool calls fill the entire 128K window), progressively
-            // widen scope to tool -> user -> older assistant turns and lower floor to 256B so
-            // `prompt_ids.len` ALWAYS lands <= safe_limit and preserves full output headroom!
-            const min_floor: usize = if (pass < 16) 1024 else 256;
-            best_len = min_floor;
-            for (msgs, 0..) |m, idx| {
+            // Walk backwards from newest to oldest across wider roles (`tool` -> `user` -> older `assistant`)
+            // so even under extreme >140K pressure we still preserve the maximum possible prefix cache!
+            const min_floor: usize = if (pass < 32) 512 else 256;
+            var rev: usize = msgs.len;
+            while (rev > 0) {
+                rev -= 1;
+                const m = msgs[rev];
                 const is_tool = std.mem.eql(u8, m.role, "tool");
                 const is_user = std.mem.eql(u8, m.role, "user");
                 const is_asst = std.mem.eql(u8, m.role, "assistant");
-                const eligible = if (pass < 12)
+                const eligible = if (pass < 28)
                     is_tool
-                else if (pass < 24)
+                else if (pass < 40)
                     (is_tool or is_user)
                 else
-                    (is_tool or is_user or (is_asst and idx + 2 < msgs.len));
-                if (eligible and m.content.len >= best_len) {
+                    (is_tool or is_user or (is_asst and rev + 2 < msgs.len));
+                if (eligible and m.content.len > min_floor) {
                     best_len = m.content.len;
-                    best_idx = idx;
+                    best_idx = rev;
+                    break;
                 }
             }
         }
         const bi = best_idx orelse break;
         const excess_tok = prompt_ids.len - safe_limit;
-        const floor_bytes: usize = if (pass < 16) 1024 else 256;
+        const floor_bytes: usize = if (pass < 12) 1024 else if (pass < 32) 512 else 256;
         // Estimate this message's byte-to-token ratio proportionally so we keep as much recent tail as fits!
         const est_msg_tok = @max(@as(usize, 1), (best_len * prompt_ids.len) / @max(@as(usize, 1), prompt_str.len));
         const target_bytes = if (est_msg_tok > excess_tok + 256)

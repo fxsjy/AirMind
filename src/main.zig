@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
-const AIRMIND_VERSION = "0.3.3";
+const AIRMIND_VERSION = "0.3.4";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn usleep(usec: u32) c_int;

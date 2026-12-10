@@ -83,9 +83,13 @@ pub const GenParams = struct {
     prefill_ping_payload: []const u8 = "",
     /// Optional cooperative FIFO GPU lock for multi-session time-slicing in `serve` / `ui`.
     /// When another session is waiting (`gpu_lock.hasWaiters()`), `Session.generate` checkpoints
-    /// GPU+DFlash2 state at clean chunk/token boundaries and yields round-robin (~250ms slices)
+    /// GPU+DFlash2 state at clean decode boundaries and yields round-robin (~250ms slices)
     /// so concurrent browser tabs & Claude Code subagents stream simultaneously with zero data loss!
     gpu_lock: ?*GpuLock = null,
+    /// Only enable post-decode snapshot overwrite when the caller preserves verbatim assistant
+    /// output (`airmind ui`); Claude Code `/v1/messages` re-serializes `tool_use` JSON and strips
+    /// `<think>`, so keeping the pre-decode snapshot guarantees ~100% Turn N -> N+1 prefix hits!
+    save_post_decode_snapshot: bool = false,
 };
 
 // Async-signal-safe Ctrl-C (SIGINT) flag for interrupting active REPL generation without exiting!
@@ -1653,9 +1657,6 @@ pub const Session = struct {
             var first_next_id: u32 = 0;
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
-            var yielded_pre_ns: u64 = 0;
-            var pre_slice_t0 = t0;
-            var pre_slice_target_ms: f64 = 350.0;
 
             // Native blk.40 MTP works for BOTH greedy (temp=0) AND sampling (temp>0 via exact Leviathan verification)!
             const use_mtp = params.use_spec and params.mtp_k > 0 and eng.mtp != null;
@@ -1784,33 +1785,13 @@ pub const Session = struct {
                         sleepThermalMs(pre_sleep, params.check_interrupt);
                     }
                 }
-                // Cooperative time-slicing during multi-chunk prefill: if another session is waiting,
-                // yield cleanly after a chunk (~350ms+) so short queries cut in immediately instead of waiting!
-                if (!is_last and eng.embed_override == null) {
-                    if (params.gpu_lock) |gl| {
-                        if (gl.hasWaiters()) {
-                            const slice_el_ms = @as(f64, @floatFromInt(pre_slice_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
-                            if (slice_el_ms >= pre_slice_target_ms) {
-                                const yr = self.yieldGpuSlice(io, gl, params.prefill_ping_writer);
-                                yielded_pre_ns += yr.waited_ns;
-                                if (!yr.connected) {
-                                    stats.finish_reason = "disconnected";
-                                    return stats;
-                                }
-                                pre_slice_target_ms = std.math.clamp(yr.swap_ms * 15.0, 350.0, 1500.0);
-                                pre_slice_t0 = Io.Clock.awake.now(io);
-                            }
-                        }
-                    }
-                }
             }
 
             const t1 = Io.Clock.awake.now(io);
             if (show_pre_prog) {
                 std.debug.print("\r\x1b[K", .{});
             }
-            const pre_wall_ns: u64 = @intCast(@max(@as(i96, 0), t0.durationTo(t1).nanoseconds));
-            stats.prefill_ms = @as(f64, @floatFromInt(if (pre_wall_ns > yielded_pre_ns) pre_wall_ns - yielded_pre_ns else 0)) / 1e6;
+            stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
             // Checkpoint the pre-decode state into the multi-slot LRU snapshot pool so each
@@ -2095,9 +2076,10 @@ pub const Session = struct {
             }
 
             const t_dec1 = Io.Clock.awake.now(io);
-            // Update this branch's LRU snapshot slot in-place after decode (>=32 tokens) so switching
-            // between concurrent browser tabs / subagents hits ~100% cache on follow-up turns too!
-            if (self.enable_snapshots and params.save_snapshot and gen_count >= 32 and self.fed_tokens.items.len >= 512) {
+            // Update this branch's LRU snapshot slot in-place after decode ONLY when the caller
+            // preserves verbatim assistant output (`save_post_decode_snapshot == true`, i.e. Web UI);
+            // Claude Code re-serializes `tool_use` JSON, so keeping its exact pre-decode slot avoids cache misses!
+            if (self.enable_snapshots and params.save_snapshot and params.save_post_decode_snapshot and gen_count >= 32 and self.fed_tokens.items.len >= 512) {
                 self.saveCurrentToSnapPool();
             }
             stats.completion_tokens = gen_count;
@@ -7011,6 +6993,7 @@ fn handleWebAgent(
         step_params.prefill_ping_writer = w;
         step_params.prefill_ping_payload = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
         step_params.gpu_lock = gpu_lock;
+        step_params.save_post_decode_snapshot = true;
 
         const st = session.generate(io, prompt_ids, step_params, wctx, WebSseCtx.onChunk) catch |err| {
             // Client disconnected (BrokenPipe / ConnectionResetByPeer) -> stop cleanly!

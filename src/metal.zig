@@ -168,7 +168,9 @@ const QuantTablesC = extern struct {
     iq2xxs_grid: [256]u64,
     iq2xs_grid: [512]u64,
     iq2s_grid: [1024]u64,
+    iq1s_grid: [2048]u64,
     iq3xxs_grid: [256]u32,
+    iq3s_grid: [512]u32,
     ksigns_iq2xs: [128]u8,
     kvalues_iq4nl: [16]i8,
 };
@@ -785,7 +787,9 @@ pub const MetalEngine = struct {
             .iq2xxs_grid = tables.iq2xxs_grid,
             .iq2xs_grid = tables.iq2xs_grid,
             .iq2s_grid = tables.iq2s_grid,
+            .iq1s_grid = tables.iq1s_grid,
             .iq3xxs_grid = tables.iq3xxs_grid,
+            .iq3s_grid = tables.iq3s_grid,
             .ksigns_iq2xs = tables.ksigns_iq2xs,
             .kvalues_iq4nl = tables.kvalues_iq4nl,
         };
@@ -4911,7 +4915,7 @@ pub const MetalEngine = struct {
             c.mtl_enc_run(enc, if (is_m8) self.p_q8_matmul_m8 else self.p_q8_matmul_m4, &bufs, &offs, 3, &q8p, @sizeOf(@TypeOf(q8p)), (w.rows + 3) / 4, 1, 1, 64, 1, 1);
             return;
         }
-        if (is_kq and M <= 8 and w.cols <= 8192) {
+        if ((is_kq and M <= 8 or (gt == 23 and M <= 4)) and w.cols <= 8192) {
             const is_m8 = (M > 4);
             if (!x_trans_ready) {
                 const tp = TransParams{ .cols = w.cols, .M = M };
@@ -4946,7 +4950,7 @@ pub const MetalEngine = struct {
             .ggml_type = gt,
             .M = M,
         };
-        if ((gt == 14 or gt == 8) and M <= 8 and w.cols <= 8192) {
+        if (((gt == 14 or gt == 8) and M <= 8 or ((gt == 12 or gt == 13 or gt == 23) and M <= 4)) and w.cols <= 8192) {
             const is_m8 = (M > 4);
             const tp = TransParams{ .cols = w.cols, .M = M };
             const tbufs = [_]*c.MtlBuf{ x_buf, self.buf_x_trans };
@@ -5128,7 +5132,7 @@ const TensorLoader = struct {
 
 pub fn isSupportedGpuQuant(gt: gguf.GgmlType) bool {
     return switch (gt) {
-        .f32, .f16, .bf16, .q4_0, .q4_1, .q8_0, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq4_nl, .iq2_s, .iq4_xs => true,
+        .f32, .f16, .bf16, .q4_0, .q4_1, .q8_0, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq1_s, .iq4_nl, .iq3_s, .iq2_s, .iq4_xs, .iq1_m => true,
         else => false,
     };
 }
@@ -5230,18 +5234,19 @@ test "computeSafeResidentLimit strictly respects GPU working_set (safe on 16 GiB
     try std.testing.expect(iq4_trunk <= mac48_lim);
 }
 
-test "isSupportedGpuQuant covers all 15 GGML formats and rejects unsupported ones" {
+test "isSupportedGpuQuant covers all 18 GGML formats and rejects unsupported ones" {
     const supported = [_]gguf.GgmlType{
         .f32,     .f16,    .bf16,   .q4_0,
         .q4_1,    .q8_0,   .q4_k,   .q5_k,
         .q6_k,    .iq2_xxs, .iq2_xs, .iq3_xxs,
-        .iq4_nl,  .iq2_s,  .iq4_xs,
+        .iq1_s,   .iq4_nl, .iq3_s,  .iq2_s,
+        .iq4_xs,  .iq1_m,
     };
     for (supported) |gt| try std.testing.expect(isSupportedGpuQuant(gt));
     try std.testing.expect(!isSupportedGpuQuant(.q5_0));
     try std.testing.expect(!isSupportedGpuQuant(.q2_k));
     try std.testing.expect(!isSupportedGpuQuant(.q3_k));
-    try std.testing.expect(!isSupportedGpuQuant(.iq1_s));
+    try std.testing.expect(!isSupportedGpuQuant(.tq1_0));
 }
 
 test "computeThermalPacing keeps Decode full-speed when Cool/Warm and smooths Prefill spikes under heat" {

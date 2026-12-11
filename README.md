@@ -30,32 +30,34 @@ airmind         # Or drop straight into the terminal coding agent
 
 On first launch, `airmind` detects your Mac's unified memory and downloads only the optimal Qwen4-35B-A3B shards into `~/.airmind/models`:
 
-- **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, full RAM resident) + vision `mmproj` + `DFlash2`
-- **≥ 24 GiB RAM** → `UD-IQ4_XS` (4-bit, full RAM resident) + vision `mmproj` + `DFlash2`
+- **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, 10.3 GiB GPU resident) + vision `mmproj` + `DFlash2`
+- **≥ 24 GiB RAM** → `ISTA-DASLab GSQ-RCO-IQ3_XXS` (3.25 bpw, 14.3 GiB GPU resident, **100.2% BF16 recovery**) + vision `mmproj` + `DFlash2` (existing `UD-IQ4_XS` installs continue working seamlessly with zero re-download)
 
-> Need a mirror or manual selection? Run `HF_ENDPOINT=https://hf-mirror.com airmind setup` or `airmind setup --iq2 | --iq4 | --mmproj | --dflash2`.
+> Need a mirror or manual selection? Run `HF_ENDPOINT=https://hf-mirror.com airmind setup` or `airmind setup --gsq | --iq4 | --iq2 | --mmproj | --dflash2`.
 
 ---
 
 ## Why AirMind
 
-- **Single 2.7 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders (isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, Q8_0 KV cache) — 1 second to install, ~0.7 second cold start with disk-persisted prefix cache.
+- **Single 2.7 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders covering **18 GGML quant formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`), isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, and Q8_0 KV cache — 1 second to install, ~0.5 second cold start.
 - **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML & native SVG bar/line chart rendering, adaptive `Power · Auto / Max` thermal pacing, and safe read-only default with one-click `Write · On`).
+- **Concurrent Multi-Session Streaming (`ui` + `serve`)**: Fair FIFO quantum time-slicing (~250 ms decode slices) + 10 MiB lossless DFlash2 state checkpoints + tool-I/O GPU lock release let multiple browser tabs and parallel Claude Code subagents stream simultaneously (short queries cut in within ~0.2–0.6 s with <3% swap overhead and 0% single-session overhead).
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
 - **Native Vision (`⌘V` / `Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the Web UI or terminal REPL, or send Anthropic `image` / OpenAI `image_url` payloads to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast, Long-Context & Lossless by Default**: Auto-tunes context (**24K / 32K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus lossless native Metal **DFlash2** block-diffusion speculative decoding (145K ASCII+CJK shortlist + fused draft kernels, ~35 fewer dispatches/cycle), reaching **~83% of real M4 Pro Prefill roofline (`880–902 tok/s`) and ~90% of Decode roofline (`114–124 tok/s`)**.
+- **Fast, Long-Context & Lossless by Default**: Auto-tunes context (**24K / 64K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus lossless native Metal **DFlash2** block-diffusion speculative decoding (145K ASCII+CJK shortlist + fused draft kernels, ~35 fewer dispatches/cycle), reaching **~84% of real M4 Pro Prefill roofline (`898–902 tok/s`) and ~91% of Decode roofline (`116–124 tok/s`)**.
 
 ---
 
-## Performance (Qwen4-35B-A3B · `v0.3.2`)
+## Performance (Qwen4-35B-A3B · `v0.4.0`)
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
-| **Apple M4 Pro 48 GiB** (20-core GPU) | `UD-IQ4_XS` (default, **256K ctx**, DFlash2) | **875–880 tok/s** (`M=1024`) | **100–114.5 tok/s** (`120.5 GPU`) | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (20-core GPU) | **`GSQ-RCO-IQ3_XXS`** (default ≥24 GiB, 14.3 GiB GPU, **256K ctx**, DFlash2) | **898 tok/s** (`M=1024`) | **108–119 tok/s** (`123.7 GPU`) | **18–60 ms** restore |
+| **Apple M4 Pro 48 GiB** (`--iq4`) | `UD-IQ4_XS` (18.7 GiB GPU, **256K ctx**, DFlash2) | **875–880 tok/s** (`M=1024`) | **100–116.7 tok/s** (`122.4 GPU`) | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (Agent REPL) | `UD-IQ4_XS` (`think=low`, DFlash2, 1K+ tok) | **712–880 tok/s** | **98.3 tok/s** | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (54.5K Codebase) | `UD-IQ4_XS` (MMA + Split-K QSA Indexer) | **712 tok/s** (`719 GPU`) | **55.5–59.3 tok/s** (`54.8 M=1`) | **18–60 ms** restore |
 | **Apple M4 Pro 48 GiB** (`--iq2`) | `UD-IQ2_XXS` (24K–256K ctx, DFlash2) | **887–902 tok/s** (`M=1024`) | **110–116.5 tok/s** (`124.1 GPU`) | **18–55 ms** restore |
-| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–55 tok/s | **15–55 ms** restore |
+| **Apple M4 16 GiB** (10-core GPU) | `UD-IQ2_XXS` (default ≤18 GiB, 24K ctx, MTP/DFlash2) | 350–366 tok/s | 40–55 tok/s | **15–55 ms** restore |
 | **Apple M4 16 GiB** (`--iq4` NVMe LRU) | `UD-IQ4_XS` (zero swap on 16 GiB) | 74–120 tok/s | 15–18 tok/s | — |
 
 <br />
@@ -96,7 +98,7 @@ airmind --yolo              # Auto-approve write_file / edit_file / run_shell
 airmind --low-think         # Balanced low-effort <think> reasoning (default in resident mode)
 airmind --think             # Full unbounded <think> reasoning
 airmind --no-think          # Instant non-thinking replies
-airmind --iq2 / --iq4       # Switch 2-bit vs 4-bit weights
+airmind --gsq / --iq4 / --iq2 # Switch GSQ-RCO-IQ3_XXS (default >=24 GiB), UD-IQ4_XS, or UD-IQ2_XXS (default <=18 GiB)
 airmind --model <dir|path>  # Load a custom model subdir under models/, directory path, or .gguf shard (-m)
 airmind --no-agent          # Plain chat REPL without tools
 airmind chat -p "Hello"     # Single-turn CLI chat

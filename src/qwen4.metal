@@ -7,13 +7,15 @@ constant uint FC_TYPE0 [[function_constant(0)]];
 constant uint FC_TYPE1 [[function_constant(1)]];
 
 // ============================================================================
-// Constant Quantization Lookup Tables (~15.4 KiB, fits in M4 constant L1 cache)
+// Constant Quantization Lookup Tables (~33.4 KiB, fits in M4 constant L1 cache)
 // ============================================================================
 struct QuantTables {
     uint64_t iq2xxs_grid[256];
     uint64_t iq2xs_grid[512];
     uint64_t iq2s_grid[1024];
+    uint64_t iq1s_grid[2048];
     uint32_t iq3xxs_grid[256];
+    uint32_t iq3s_grid[512];
     uchar    ksigns_iq2xs[128];
     char     kvalues_iq4nl[16];
 };
@@ -73,6 +75,27 @@ inline float dot_grid8_signed_f4(uint64_t g64, uchar signs, float4 x0, float4 x1
     return dot(g0, x0) + dot(g1, x1);
 }
 
+inline float dot_grid8_iq1_f4(uint64_t grid, float delta, float4 x0, float4 x1) {
+    char4 b0 = as_type<char4>(uint(grid));
+    char4 b1 = as_type<char4>(uint(grid >> 32));
+    return dot(float4(b0) + float4(delta), x0) + dot(float4(b1) + float4(delta), x1);
+}
+
+inline uint iq_superblock_bytes(uint ggml_type) {
+    if (ggml_type == 16) return 66u;
+    if (ggml_type == 17) return 74u;
+    if (ggml_type == 18) return 98u;
+    if (ggml_type == 19) return 50u;
+    if (ggml_type == 21) return 110u;
+    if (ggml_type == 22) return 82u;
+    return 56u; // 29 == IQ1_M
+}
+
+inline bool is_iq_superblock(uint ggml_type) {
+    return ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+           ggml_type == 19 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+}
+
 inline float sub32_iq2_f4(uint ggml_type, device const uchar *b, uint ib, thread const float4 x[8], constant QuantTables &tbl) {
     if (ggml_type == 16) {
         device const uchar *aux0 = b + 2 + ib * 8;
@@ -103,7 +126,7 @@ inline float sub32_iq2_f4(uint ggml_type, device const uchar *b, uint ib, thread
         float sb = dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[2]) | ((qh_b << 4) & 0x300)], sg[2], x[4], x[5])
                  + dot_grid8_signed_f4(tbl.iq2s_grid[uint(qs[3]) | ((qh_b << 2) & 0x300)], sg[3], x[6], x[7]);
         return d * ((0.5f + float(sc & 0xF)) * sa + (0.5f + float(sc >> 4)) * sb);
-    } else { // 18 == IQ3_XXS
+    } else if (ggml_type == 18) { // IQ3_XXS
         device const uchar *qs = b + 2 + ib * 8;
         uint aux32 = rd_u32(b + 66 + ib * 4);
         float db = rd_f16(b) * (0.5f + float(aux32 >> 28)) * 0.5f;
@@ -115,6 +138,53 @@ inline float sub32_iq2_f4(uint ggml_type, device const uchar *b, uint ib, thread
             acc += dot_grid8_signed_f4(g64, signs, x[2 * l], x[2 * l + 1]);
         }
         return db * acc;
+    } else if (ggml_type == 21) { // IQ3_S (110B)
+        device const uchar *qs = b + 2 + ib * 8;
+        uint qh_b = b[66 + ib];
+        device const uchar *sg = b + 74 + ib * 4;
+        uchar sc_b = b[106 + (ib >> 1)];
+        uint sc_n = (ib & 1) ? (sc_b >> 4) : (sc_b & 0xF);
+        float db = rd_f16(b) * float(1 + 2 * sc_n);
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint l = 0; l < 4; ++l) {
+            uint i1 = uint(qs[2 * l + 0]) | (((qh_b >> (2 * l + 0)) & 1u) << 8);
+            uint i2 = uint(qs[2 * l + 1]) | (((qh_b >> (2 * l + 1)) & 1u) << 8);
+            uint64_t g64 = uint64_t(tbl.iq3s_grid[i1]) | (uint64_t(tbl.iq3s_grid[i2]) << 32);
+            acc += dot_grid8_signed_f4(g64, sg[l], x[2 * l], x[2 * l + 1]);
+        }
+        return db * acc;
+    } else if (ggml_type == 19) { // IQ1_S (50B)
+        device const uchar *qs = b + 2 + ib * 4;
+        uint qh_w = rd_u16(b + 34 + ib * 2);
+        float dl = rd_f16(b) * float(2 * ((qh_w >> 12) & 7u) + 1);
+        float delta = (qh_w & 0x8000u) ? -0.125f : 0.125f;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint l = 0; l < 4; ++l) {
+            uint gi = uint(qs[l]) | (((qh_w >> (3 * l)) & 7u) << 8);
+            acc += dot_grid8_iq1_f4(tbl.iq1s_grid[gi], delta, x[2 * l], x[2 * l + 1]);
+        }
+        return dl * acc;
+    } else { // 29 == IQ1_M (56B)
+        device const uchar *qs = b + ib * 4;
+        uint qh0 = b[32 + ib * 2 + 0];
+        uint qh1 = b[32 + ib * 2 + 1];
+        uint sc0 = rd_u16(b + 48);
+        uint sc1 = rd_u16(b + 50);
+        uint sc2 = rd_u16(b + 52);
+        uint sc3 = rd_u16(b + 54);
+        ushort d_u16 = ushort((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        float d = float(as_type<half>(d_u16));
+        uint sc_w = rd_u16(b + 48 + (ib >> 1) * 2);
+        uint sh = 6 * (ib & 1);
+        float dl1 = d * float(2 * ((sc_w >> sh) & 7u) + 1);
+        float dl2 = d * float(2 * ((sc_w >> (sh + 3)) & 7u) + 1);
+        float acc1 = dot_grid8_iq1_f4(tbl.iq1s_grid[uint(qs[0]) | ((qh0 << 8) & 0x700u)], (qh0 & 0x08u) ? -0.125f : 0.125f, x[0], x[1])
+                   + dot_grid8_iq1_f4(tbl.iq1s_grid[uint(qs[1]) | ((qh0 << 4) & 0x700u)], (qh0 & 0x80u) ? -0.125f : 0.125f, x[2], x[3]);
+        float acc2 = dot_grid8_iq1_f4(tbl.iq1s_grid[uint(qs[2]) | ((qh1 << 8) & 0x700u)], (qh1 & 0x08u) ? -0.125f : 0.125f, x[4], x[5])
+                   + dot_grid8_iq1_f4(tbl.iq1s_grid[uint(qs[3]) | ((qh1 << 4) & 0x700u)], (qh1 & 0x80u) ? -0.125f : 0.125f, x[6], x[7]);
+        return dl1 * acc1 + dl2 * acc2;
     }
 }
 
@@ -389,9 +459,12 @@ inline float sub32_const(uint ggml_type, device const uchar *row, uint idx, thre
     if (ggml_type == 16) return sub32_iq2_xxs(row, idx, xv, tbl);
     if (ggml_type == 17) return sub32_iq2_xs(row, idx, xv, tbl);
     if (ggml_type == 18) return sub32_iq3_xxs(row, idx, xv, tbl);
+    if (ggml_type == 19) return sub32_iq2_f4(19, row + (idx >> 3) * 50u, idx & 7u, xv, tbl);
     if (ggml_type == 20) return sub32_iq4_nl(row, idx, xv, tbl);
+    if (ggml_type == 21) return sub32_iq2_f4(21, row + (idx >> 3) * 110u, idx & 7u, xv, tbl);
     if (ggml_type == 22) return sub32_iq2_s(row, idx, xv, tbl);
     if (ggml_type == 23) return sub32_iq4_xs(row, idx, xv, tbl);
+    if (ggml_type == 29) return sub32_iq2_f4(29, row + (idx >> 3) * 56u, idx & 7u, xv, tbl);
     if (ggml_type == 30) return sub32_bf16(row, idx, xv);
     return 0.0f;
 }
@@ -2175,6 +2248,10 @@ inline float sub32_l1(uint ggml_type, device const uchar *row, uint idx, device 
         }
         return db * acc;
     }
+    if (ggml_type == 21 || ggml_type == 19 || ggml_type == 29) {
+        float4 xv[8] = { x4[0], x4[1], x4[2], x4[3], x4[4], x4[5], x4[6], x4[7] };
+        return sub32_iq2_f4(ggml_type, row + (idx >> 3) * iq_superblock_bytes(ggml_type), idx & 7u, xv, tbl);
+    }
     if (ggml_type == 23) {
         uint sb = idx >> 3;
         uint ib = idx & 7;
@@ -2269,9 +2346,9 @@ kernel void k_moe_gate_up_silu(
             }
             g0 += vals[0]; g1 += vals[1]; u0 += vals[2]; u1 += vals[3];
         }
-    } else if ((FC_TYPE0 == 16 || FC_TYPE0 == 17 || FC_TYPE0 == 22) && FC_TYPE0 == FC_TYPE1) {
-        // Coalesced 8-lane/superblock IQ2_XXS / IQ2_XS / IQ2_S fast path (100% of all 40 UD-IQ2_XXS layers!):
-        uint blk_sz = (FC_TYPE0 == 16) ? 66u : ((FC_TYPE0 == 17) ? 74u : 82u);
+    } else if (is_iq_superblock(FC_TYPE0) && FC_TYPE0 == FC_TYPE1) {
+        // Coalesced 8-lane/superblock IQ1/IQ2/IQ3 fast path (100% of UD-IQ2_XXS & GSQ-RCO layers!):
+        uint blk_sz = iq_superblock_bytes(FC_TYPE0);
         uint nb = p.n_embd >> 8;
         uint sb0 = lane >> 3;
         uint ib  = lane & 7;
@@ -2424,9 +2501,9 @@ kernel void k_moe_down_combine(
                       + (d1 * float(sc1)) * dot(float4(qb1 >> uchar4(4)),   xh) - (dm1 * float(m1)) * sh;
             }
         }
-    } else if ((FC_TYPE0 == 17 || FC_TYPE0 == 22 || FC_TYPE0 == 18) && p.n_ff == 512) {
-        // Coalesced 8-lane/superblock IQ2_XS / IQ2_S / IQ3_XXS fast path (100% of all 40 UD-IQ2_XXS layers!):
-        uint blk_sz = (FC_TYPE0 == 17) ? 74u : ((FC_TYPE0 == 22) ? 82u : 98u);
+    } else if (is_iq_superblock(FC_TYPE0) && p.n_ff == 512) {
+        // Coalesced 8-lane/superblock IQ1/IQ2/IQ3 fast path (100% of UD-IQ2_XXS & GSQ-RCO layers!):
+        uint blk_sz = iq_superblock_bytes(FC_TYPE0);
         uint sb = sub_idx >> 3; // 0 or 1
         uint ib = sub_idx & 7;  // 0..7
         for (uint k = 0; k < 8; ++k) {
@@ -5367,9 +5444,9 @@ kernel void k_moe_gate_up_batch(
     device const uchar *ru1 = ru0 + p.row_bytes_u;
 
     float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-    if ((FC_TYPE0 == 16 || FC_TYPE0 == 17 || FC_TYPE0 == 22) && FC_TYPE0 == FC_TYPE1) {
-        // Coalesced 8-lane/superblock IQ2_XXS / IQ2_XS / IQ2_S fast path for M=2..4 (ZERO dead tokens, cur loaded ONCE for all 4 rows!)
-        uint blk_sz = (FC_TYPE0 == 16) ? 66u : ((FC_TYPE0 == 17) ? 74u : 82u);
+    if (is_iq_superblock(FC_TYPE0) && FC_TYPE0 == FC_TYPE1) {
+        // Coalesced 8-lane/superblock IQ1/IQ2/IQ3 fast path for M=2..4 (ZERO dead tokens, cur loaded ONCE for all 4 rows!)
+        uint blk_sz = iq_superblock_bytes(FC_TYPE0);
         uint nb = p.n_embd >> 8;
         uint sb0 = lane >> 3;
         uint ib  = lane & 7;
@@ -5487,9 +5564,9 @@ kernel void k_moe_down_combine_batch(
     if (r0 >= p.n_embd) return;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if ((FC_TYPE0 == 17 || FC_TYPE0 == 22 || FC_TYPE0 == 18) && p.n_ff == 512) {
-        // Coalesced 8-lane/superblock IQ2_XS / IQ2_S / IQ3_XXS fast path for M=2..4 (loads moe_act ONCE for rd0+rd1!)
-        uint blk_sz = (FC_TYPE0 == 17) ? 74u : ((FC_TYPE0 == 22) ? 82u : 98u);
+    if (is_iq_superblock(FC_TYPE0) && p.n_ff == 512) {
+        // Coalesced 8-lane/superblock IQ1/IQ2/IQ3 fast path for M=2..4 (loads moe_act ONCE for rd0+rd1!)
+        uint blk_sz = iq_superblock_bytes(FC_TYPE0);
         uint sb = sub_idx >> 3;
         uint ib = sub_idx & 7;
         for (uint k = 0; k < 8; ++k) {
@@ -5789,6 +5866,37 @@ kernel void k_matmul_kquant_m4(
             acc0 = fma(ba0, d0, acc0);
             acc1 = fma(ba1, d1, acc1);
         }
+    } else if (FC_TYPE0 == 23) {
+        // Coalesced 2-row/SG IQ4_XS (136B/superblock) using transposed half4 X_T (8 lanes/superblock -> 4 SB/iter!)
+        uint ib = l8;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const uchar *b0 = row0 + sb * 136;
+            device const uchar *b1 = row1 + sb * 136;
+            float d0 = rd_f16(b0), d1 = rd_f16(b1);
+            uint sh0 = rd_u16(b0 + 2), sh1 = rd_u16(b1 + 2);
+            uchar sl0 = b0[4 + (ib >> 1)], sl1 = b1[4 + (ib >> 1)];
+            int ls0 = int((ib & 1) ? (sl0 >> 4) : (sl0 & 0x0F)) | int(((sh0 >> (2 * ib)) & 3) << 4);
+            int ls1 = int((ib & 1) ? (sl1 >> 4) : (sl1 & 0x0F)) | int(((sh1 >> (2 * ib)) & 3) << 4);
+            float dl0 = d0 * float(ls0 - 32);
+            float dl1 = d1 * float(ls1 - 32);
+            device const packed_uchar4 *qs0 = (device const packed_uchar4 *)(b0 + 8 + ib * 16);
+            device const packed_uchar4 *qs1 = (device const packed_uchar4 *)(b1 + 8 + ib * 16);
+            uint xb = (sb << 8) + (ib << 5);
+            half4 s0 = half4(0.0h), s1 = half4(0.0h);
+            #pragma unroll
+            for (uint g = 0; g < 4; ++g) {
+                uchar4 q0 = uchar4(qs0[g]);
+                uchar4 q1 = uchar4(qs1[g]);
+                half4 x0 = X_T[xb + g * 4 + 0], x1 = X_T[xb + g * 4 + 1], x2 = X_T[xb + g * 4 + 2], x3 = X_T[xb + g * 4 + 3];
+                s0 = fma(x0, IQ4NL_LUT[q0.x & 0x0F], fma(x1, IQ4NL_LUT[q0.y & 0x0F], fma(x2, IQ4NL_LUT[q0.z & 0x0F], fma(x3, IQ4NL_LUT[q0.w & 0x0F], s0))));
+                s1 = fma(x0, IQ4NL_LUT[q1.x & 0x0F], fma(x1, IQ4NL_LUT[q1.y & 0x0F], fma(x2, IQ4NL_LUT[q1.z & 0x0F], fma(x3, IQ4NL_LUT[q1.w & 0x0F], s1))));
+                x0 = X_T[xb + 16 + g * 4 + 0]; x1 = X_T[xb + 16 + g * 4 + 1]; x2 = X_T[xb + 16 + g * 4 + 2]; x3 = X_T[xb + 16 + g * 4 + 3];
+                s0 = fma(x0, IQ4NL_LUT[q0.x >> 4],   fma(x1, IQ4NL_LUT[q0.y >> 4],   fma(x2, IQ4NL_LUT[q0.z >> 4],   fma(x3, IQ4NL_LUT[q0.w >> 4],   s0))));
+                s1 = fma(x0, IQ4NL_LUT[q1.x >> 4],   fma(x1, IQ4NL_LUT[q1.y >> 4],   fma(x2, IQ4NL_LUT[q1.z >> 4],   fma(x3, IQ4NL_LUT[q1.w >> 4],   s1))));
+            }
+            acc0 = fma(float4(s0), dl0, acc0);
+            acc1 = fma(float4(s1), dl1, acc1);
+        }
     }
 
     acc0 = simd_sum(acc0);
@@ -5904,6 +6012,109 @@ kernel void k_matmul_hc_combine_m4(
             }
             acc0 = fma(ba0, d0, acc0);
             acc1 = fma(ba1, d1, acc1);
+        }
+    } else if (FC_TYPE0 == 12) {
+        uint nb = p.cols >> 8;
+        uint sb0 = lane >> 3;
+        uint l8  = lane & 7;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const uchar *b0 = row0 + sb * 144;
+            device const uchar *b1 = row1 + sb * 144;
+            float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
+            float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+            uchar sc0[8], mn0[8], sc1[8], mn1[8];
+            unpack_k4_scales(b0 + 4, sc0, mn0);
+            unpack_k4_scales(b1 + 4, sc1, mn1);
+            device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 16);
+            device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 16);
+            uint x_sb = (sb << 8);
+            #pragma unroll
+            for (uint pair = 0; pair < 4; ++pair) {
+                uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
+                uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
+                half4 qlo0 = half4(qb0 & uchar4(0x0F)), qhi0 = half4(qb0 >> uchar4(4));
+                half4 qlo1 = half4(qb1 & uchar4(0x0F)), qhi1 = half4(qb1 >> uchar4(4));
+                uint kl = x_sb + pair * 64 + l8 * 4;
+                uint kh = kl + 32;
+                half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
+                float4 sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0[pair * 2]), fma(sx, -dm0 * float(mn0[pair * 2]), acc0));
+                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc1[pair * 2]), fma(sx, -dm1 * float(mn1[pair * 2]), acc1));
+                x0 = X_T[kh + 0]; x1 = X_T[kh + 1]; x2 = X_T[kh + 2]; x3 = X_T[kh + 3];
+                sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc0[pair * 2 + 1]), fma(sx, -dm0 * float(mn0[pair * 2 + 1]), acc0));
+                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1[pair * 2 + 1]), fma(sx, -dm1 * float(mn1[pair * 2 + 1]), acc1));
+            }
+        }
+    } else if (FC_TYPE0 == 13) {
+        uint nb = p.cols >> 8;
+        uint sb0 = lane >> 3;
+        uint l8  = lane & 7;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const uchar *b0 = row0 + sb * 176;
+            device const uchar *b1 = row1 + sb * 176;
+            float d0 = rd_f16(b0), dm0 = rd_f16(b0 + 2);
+            float d1 = rd_f16(b1), dm1 = rd_f16(b1 + 2);
+            uchar sc0[8], mn0[8], sc1[8], mn1[8];
+            unpack_k4_scales(b0 + 4, sc0, mn0);
+            unpack_k4_scales(b1 + 4, sc1, mn1);
+            uchar4 qh0 = uchar4(((device const packed_uchar4 *)(b0 + 16))[l8]);
+            uchar4 qh1 = uchar4(((device const packed_uchar4 *)(b1 + 16))[l8]);
+            device const packed_uchar4 *ql0 = (device const packed_uchar4 *)(b0 + 48);
+            device const packed_uchar4 *ql1 = (device const packed_uchar4 *)(b1 + 48);
+            uint x_sb = (sb << 8);
+            #pragma unroll
+            for (uint pair = 0; pair < 4; ++pair) {
+                uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
+                uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
+                uchar s_lo = uchar(pair * 2), s_hi = uchar(pair * 2 + 1);
+                half4 qlo0 = half4((qb0 & uchar4(0x0F)) | (((qh0 >> s_lo) & uchar4(1)) << uchar4(4)));
+                half4 qhi0 = half4((qb0 >> uchar4(4))   | (((qh0 >> s_hi) & uchar4(1)) << uchar4(4)));
+                half4 qlo1 = half4((qb1 & uchar4(0x0F)) | (((qh1 >> s_lo) & uchar4(1)) << uchar4(4)));
+                half4 qhi1 = half4((qb1 >> uchar4(4))   | (((qh1 >> s_hi) & uchar4(1)) << uchar4(4)));
+                uint kl = x_sb + pair * 64 + l8 * 4;
+                uint kh = kl + 32;
+                half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
+                float4 sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, qlo0.x, fma(x1, qlo0.y, fma(x2, qlo0.z, x3 * qlo0.w)))), d0 * float(sc0[s_lo]), fma(sx, -dm0 * float(mn0[s_lo]), acc0));
+                acc1 = fma(float4(fma(x0, qlo1.x, fma(x1, qlo1.y, fma(x2, qlo1.z, x3 * qlo1.w)))), d1 * float(sc1[s_lo]), fma(sx, -dm1 * float(mn1[s_lo]), acc1));
+                x0 = X_T[kh + 0]; x1 = X_T[kh + 1]; x2 = X_T[kh + 2]; x3 = X_T[kh + 3];
+                sx = float4(x0 + x1 + x2 + x3);
+                acc0 = fma(float4(fma(x0, qhi0.x, fma(x1, qhi0.y, fma(x2, qhi0.z, x3 * qhi0.w)))), d0 * float(sc0[s_hi]), fma(sx, -dm0 * float(mn0[s_hi]), acc0));
+                acc1 = fma(float4(fma(x0, qhi1.x, fma(x1, qhi1.y, fma(x2, qhi1.z, x3 * qhi1.w)))), d1 * float(sc1[s_hi]), fma(sx, -dm1 * float(mn1[s_hi]), acc1));
+            }
+        }
+    } else if (FC_TYPE0 == 23) {
+        uint nb = p.cols >> 8;
+        uint sb0 = lane >> 3;
+        uint ib  = lane & 7;
+        for (uint sb = sb0; sb < nb; sb += 4) {
+            device const uchar *b0 = row0 + sb * 136;
+            device const uchar *b1 = row1 + sb * 136;
+            float d0 = rd_f16(b0), d1 = rd_f16(b1);
+            uint sh0 = rd_u16(b0 + 2), sh1 = rd_u16(b1 + 2);
+            uchar sl0 = b0[4 + (ib >> 1)], sl1 = b1[4 + (ib >> 1)];
+            int ls0 = int((ib & 1) ? (sl0 >> 4) : (sl0 & 0x0F)) | int(((sh0 >> (2 * ib)) & 3) << 4);
+            int ls1 = int((ib & 1) ? (sl1 >> 4) : (sl1 & 0x0F)) | int(((sh1 >> (2 * ib)) & 3) << 4);
+            float dl0 = d0 * float(ls0 - 32);
+            float dl1 = d1 * float(ls1 - 32);
+            device const packed_uchar4 *qs0 = (device const packed_uchar4 *)(b0 + 8 + ib * 16);
+            device const packed_uchar4 *qs1 = (device const packed_uchar4 *)(b1 + 8 + ib * 16);
+            uint xb = (sb << 8) + (ib << 5);
+            half4 s0 = half4(0.0h), s1 = half4(0.0h);
+            #pragma unroll
+            for (uint g = 0; g < 4; ++g) {
+                uchar4 q0 = uchar4(qs0[g]);
+                uchar4 q1 = uchar4(qs1[g]);
+                half4 x0 = X_T[xb + g * 4 + 0], x1 = X_T[xb + g * 4 + 1], x2 = X_T[xb + g * 4 + 2], x3 = X_T[xb + g * 4 + 3];
+                s0 = fma(x0, IQ4NL_LUT[q0.x & 0x0F], fma(x1, IQ4NL_LUT[q0.y & 0x0F], fma(x2, IQ4NL_LUT[q0.z & 0x0F], fma(x3, IQ4NL_LUT[q0.w & 0x0F], s0))));
+                s1 = fma(x0, IQ4NL_LUT[q1.x & 0x0F], fma(x1, IQ4NL_LUT[q1.y & 0x0F], fma(x2, IQ4NL_LUT[q1.z & 0x0F], fma(x3, IQ4NL_LUT[q1.w & 0x0F], s1))));
+                x0 = X_T[xb + 16 + g * 4 + 0]; x1 = X_T[xb + 16 + g * 4 + 1]; x2 = X_T[xb + 16 + g * 4 + 2]; x3 = X_T[xb + 16 + g * 4 + 3];
+                s0 = fma(x0, IQ4NL_LUT[q0.x >> 4],   fma(x1, IQ4NL_LUT[q0.y >> 4],   fma(x2, IQ4NL_LUT[q0.z >> 4],   fma(x3, IQ4NL_LUT[q0.w >> 4],   s0))));
+                s1 = fma(x0, IQ4NL_LUT[q1.x >> 4],   fma(x1, IQ4NL_LUT[q1.y >> 4],   fma(x2, IQ4NL_LUT[q1.z >> 4],   fma(x3, IQ4NL_LUT[q1.w >> 4],   s1))));
+            }
+            acc0 = fma(float4(s0), dl0, acc0);
+            acc1 = fma(float4(s1), dl1, acc1);
         }
     }
 
@@ -6228,6 +6439,70 @@ inline void dequant16_to_reg(
             dst4[lp*2 + 0] = select(half4(b0), -half4(b0), bool4((signs&1)!=0, (signs&2)!=0, (signs&4)!=0, (signs&8)!=0)) * db;
             dst4[lp*2 + 1] = select(half4(b1), -half4(b1), bool4((signs&16)!=0, (signs&32)!=0, (signs&64)!=0, (signs&128)!=0)) * db;
         }
+    } else if (ggml_type == 21) { // IQ3_S (110B)
+        uint sb = sub_idx >> 3;
+        uint ib32 = sub_idx & 7;
+        device const uchar *b = row + sb * 110;
+        float d = rd_f16(b);
+        device const uchar *qs = b + 2 + ib32 * 8;
+        uint qh_b = b[66 + ib32];
+        device const uchar *sg = b + 74 + ib32 * 4;
+        uchar sc_b = b[106 + (ib32 >> 1)];
+        uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xF);
+        half db = half(d * float(1 + 2 * sc_n));
+        for (uint lp = 0; lp < 2; ++lp) {
+            uint l = half16 * 2 + lp;
+            uint i1 = uint(qs[2 * l + 0]) | (((qh_b >> (2 * l + 0)) & 1u) << 8);
+            uint i2 = uint(qs[2 * l + 1]) | (((qh_b >> (2 * l + 1)) & 1u) << 8);
+            uchar4 b0 = as_type<uchar4>(tbl.iq3s_grid[i1]);
+            uchar4 b1 = as_type<uchar4>(tbl.iq3s_grid[i2]);
+            uchar signs = sg[l];
+            dst4[lp*2 + 0] = select(half4(b0), -half4(b0), bool4((signs&1)!=0, (signs&2)!=0, (signs&4)!=0, (signs&8)!=0)) * db;
+            dst4[lp*2 + 1] = select(half4(b1), -half4(b1), bool4((signs&16)!=0, (signs&32)!=0, (signs&64)!=0, (signs&128)!=0)) * db;
+        }
+    } else if (ggml_type == 19) { // IQ1_S (50B)
+        uint sb = sub_idx >> 3;
+        uint ib = sub_idx & 7;
+        device const uchar *b = row + sb * 50;
+        float d = rd_f16(b);
+        device const uchar *qs = b + 2 + ib * 4;
+        uint qh_w = rd_u16(b + 34 + ib * 2);
+        half dl = half(d * float(2 * ((qh_w >> 12) & 7u) + 1));
+        half delta = (qh_w & 0x8000u) ? half(-0.125h) : half(0.125h);
+        for (uint lp = 0; lp < 2; ++lp) {
+            uint l = half16 * 2 + lp;
+            uint gi = uint(qs[l]) | (((qh_w >> (3 * l)) & 7u) << 8);
+            uint64_t g64 = tbl.iq1s_grid[gi];
+            char4 b0 = as_type<char4>(uint(g64));
+            char4 b1 = as_type<char4>(uint(g64 >> 32));
+            dst4[lp*2 + 0] = (half4(b0) + half4(delta)) * dl;
+            dst4[lp*2 + 1] = (half4(b1) + half4(delta)) * dl;
+        }
+    } else if (ggml_type == 29) { // IQ1_M (56B)
+        uint sb = sub_idx >> 3;
+        uint ib = sub_idx & 7;
+        device const uchar *b = row + sb * 56;
+        device const uchar *qs = b + ib * 4;
+        uint qh_b = b[32 + ib * 2 + half16];
+        uint sc0 = rd_u16(b + 48);
+        uint sc1 = rd_u16(b + 50);
+        uint sc2 = rd_u16(b + 52);
+        uint sc3 = rd_u16(b + 54);
+        ushort d_u16 = ushort((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        float d = float(as_type<half>(d_u16));
+        uint sc_w = rd_u16(b + 48 + (ib >> 1) * 2);
+        uint sh = 6 * (ib & 1) + half16 * 3;
+        half dl = half(d * float(2 * ((sc_w >> sh) & 7u) + 1));
+        uint gi0 = uint(qs[half16 * 2 + 0]) | ((qh_b << 8) & 0x700u);
+        uint gi1 = uint(qs[half16 * 2 + 1]) | ((qh_b << 4) & 0x700u);
+        half dlt0 = (qh_b & 0x08u) ? half(-0.125h) : half(0.125h);
+        half dlt1 = (qh_b & 0x80u) ? half(-0.125h) : half(0.125h);
+        uint64_t g0 = tbl.iq1s_grid[gi0];
+        uint64_t g1 = tbl.iq1s_grid[gi1];
+        dst4[0] = (half4(as_type<char4>(uint(g0)))       + half4(dlt0)) * dl;
+        dst4[1] = (half4(as_type<char4>(uint(g0 >> 32))) + half4(dlt0)) * dl;
+        dst4[2] = (half4(as_type<char4>(uint(g1)))       + half4(dlt1)) * dl;
+        dst4[3] = (half4(as_type<char4>(uint(g1 >> 32))) + half4(dlt1)) * dl;
     } else if (ggml_type == 23) {
         uint sb = sub_idx >> 3;
         uint ib = sub_idx & 7;
@@ -7004,6 +7279,33 @@ inline void sub32_multi_tok(
             uint g2 = tbl.iq3xxs_grid[qs[2 * l + 1]];
             uchar4 b0 = as_type<uchar4>(g1);
             uchar4 b1 = as_type<uchar4>(g2);
+            float4 g0 = select(float4(b0), -float4(b0), bool4((signs&1)!=0, (signs&2)!=0, (signs&4)!=0, (signs&8)!=0));
+            float4 g1f = select(float4(b1), -float4(b1), bool4((signs&16)!=0, (signs&32)!=0, (signs&64)!=0, (signs&128)!=0));
+            uint loff = x_off + l * 8;
+            for (uint ci = 0; ci < cr; ++ci) {
+                device const float4 *x4 = (device const float4 *)(X + tok_idxs[ci] * x_stride + loff);
+                loc[ci] += dot(g0, x4[0]) + dot(g1f, x4[1]);
+            }
+        }
+        for (uint ci = 0; ci < cr; ++ci) acc[ci] += db * loc[ci];
+    } else if (ggml_type == 21) { // IQ3_S (110B)
+        uint sb = idx >> 3;
+        uint ib32 = idx & 7;
+        device const uchar *blk = row + sb * 110;
+        float d = rd_f16(blk);
+        device const uchar *qs = blk + 2 + ib32 * 8;
+        uint qh_b = blk[66 + ib32];
+        device const uchar *sg = blk + 74 + ib32 * 4;
+        uchar sc_b = blk[106 + (ib32 >> 1)];
+        uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xF);
+        float db = d * float(1 + 2 * sc_n);
+        float loc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (uint l = 0; l < 4; ++l) {
+            uint i1 = uint(qs[2 * l + 0]) | (((qh_b >> (2 * l + 0)) & 1u) << 8);
+            uint i2 = uint(qs[2 * l + 1]) | (((qh_b >> (2 * l + 1)) & 1u) << 8);
+            uchar4 b0 = as_type<uchar4>(tbl.iq3s_grid[i1]);
+            uchar4 b1 = as_type<uchar4>(tbl.iq3s_grid[i2]);
+            uchar signs = sg[l];
             float4 g0 = select(float4(b0), -float4(b0), bool4((signs&1)!=0, (signs&2)!=0, (signs&4)!=0, (signs&8)!=0));
             float4 g1f = select(float4(b1), -float4(b1), bool4((signs&16)!=0, (signs&32)!=0, (signs&64)!=0, (signs&128)!=0));
             uint loff = x_off + l * 8;

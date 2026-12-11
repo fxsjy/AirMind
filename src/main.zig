@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const airmind = @import("airmind");
 
-const AIRMIND_VERSION = "0.3.5";
+const AIRMIND_VERSION = "0.4.0";
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn usleep(usec: u32) c_int;
@@ -133,7 +133,7 @@ const HostProfile = struct {
             .p_cores = @max(1, p_cores),
             .e_cores = e_cores,
             .total_cores = @max(1, total_cores),
-            .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 32768 else if (mem_gib < 40) 131072 else 262144,
+            .default_ctx = if (mem_gib <= 18) 24576 else if (mem_gib < 36) 65536 else if (mem_gib < 40) 131072 else 262144,
             .default_max_tokens_chat = if (mem_gib <= 18) 512 else 1024,
             .default_max_tokens_serve = if (mem_gib < 36) 8192 else 16384,
             // Auto-enable native blk.40 MTP speculative decoding on all Apple Silicon Macs (16G/24G/48G+):
@@ -198,6 +198,39 @@ fn collectShardsFromDir(arena: std.mem.Allocator, io: Io, dir_path: []const u8, 
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);
+
+    // Support ISTA-DASLab GSQ-RCO layout where Shard 2 (`per_layer_token_embd.weight`) sits inside
+    // `<dir>/ngram/Qwen4-35B-A3B-ngram-{BF16,Q8_0}.gguf` without requiring manual symlinking!
+    if (out_paths.items.len - start_len == 1 and containsIgnoreCase(out_paths.items[start_len], "-00001-of-00002")) {
+        const ngram_dir_path = try std.fmt.allocPrint(arena, "{s}/ngram", .{dir_path});
+        if (Io.Dir.cwd().openDir(io, ngram_dir_path, .{ .iterate = true })) |ng_dir_val| {
+            var ng_dir = ng_dir_val;
+            defer ng_dir.close(io);
+            var best_ng: ?[]const u8 = null;
+            var best_rank: u8 = 0;
+            var ng_it = ng_dir.iterate();
+            while (try ng_it.next(io)) |entry| {
+                if ((entry.kind == .file or entry.kind == .sym_link) and
+                    std.mem.endsWith(u8, entry.name, ".gguf") and
+                    !isAuxiliaryGguf(entry.name))
+                {
+                    const rank: u8 = if (containsIgnoreCase(entry.name, "bf16"))
+                        3
+                    else if (containsIgnoreCase(entry.name, "q8_0"))
+                        2
+                    else
+                        1;
+                    if (rank > best_rank) {
+                        best_rank = rank;
+                        best_ng = try std.fmt.allocPrint(arena, "{s}/{s}", .{ ngram_dir_path, entry.name });
+                    }
+                }
+            }
+            if (best_ng) |ng_path| {
+                try out_paths.append(arena, ng_path);
+            }
+        } else |_| {}
+    }
     return .ok;
 }
 
@@ -273,26 +306,45 @@ fn resolveModelArg(arena: std.mem.Allocator, io: Io, raw_arg: []const u8, out_pa
     return false;
 }
 
+const ModelPref = enum { gsq, iq4, iq2 };
+
 /// Auto-discover local GGUF shards under `./models/` and global `~/.airmind/models/` when `-m`/`--model` is omitted.
-/// On <=18 GiB Macs, prefers full-resident `UD-IQ2_XXS` for zero-swap speed; pass `--iq4` for 4-bit streaming.
-fn discoverDefaultShards(arena: std.mem.Allocator, io: Io, out_paths: *std.ArrayList([]const u8), prefer_iq2: bool) !void {
+/// - `<= 18 GiB`: prefers full-resident `UD-IQ2_XXS` (10.33 GiB GPU, zero swap)
+/// - `>= 24 GiB`: prefers `GSQ-RCO-IQ3_XXS` (14.34 GiB GPU, 100.2% BF16 recovery), seamlessly falling back to
+///   existing `UD-IQ4_XS` installs so upgrading never forces a re-download!
+fn discoverDefaultShards(arena: std.mem.Allocator, io: Io, out_paths: *std.ArrayList([]const u8), pref: ModelPref) !void {
     var roots: std.ArrayList([]const u8) = .empty;
     try roots.append(arena, "models");
     if (try resolveGlobalModelsDir(arena)) |global_dir| {
         try roots.append(arena, global_dir);
     }
 
-    const subdirs_iq2 = [_][]const u8{
-        "Qwen4-35B-A3B-UD-IQ2_XXS",
+    const subdirs_gsq = [_][]const u8{
+        "GSQ-RCO-IQ3_XXS",
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
         "Qwen4-35B-A3B-UD-IQ4_XS",
+        "Qwen4-35B-A3B-UD-IQ2_XXS",
         "",
     };
     const subdirs_iq4 = [_][]const u8{
         "Qwen4-35B-A3B-UD-IQ4_XS",
+        "GSQ-RCO-IQ3_XXS",
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
         "Qwen4-35B-A3B-UD-IQ2_XXS",
         "",
     };
-    const subdirs = if (prefer_iq2) &subdirs_iq2 else &subdirs_iq4;
+    const subdirs_iq2 = [_][]const u8{
+        "Qwen4-35B-A3B-UD-IQ2_XXS",
+        "GSQ-RCO-IQ3_XXS",
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+        "Qwen4-35B-A3B-UD-IQ4_XS",
+        "",
+    };
+    const subdirs: []const []const u8 = switch (pref) {
+        .gsq => &subdirs_gsq,
+        .iq4 => &subdirs_iq4,
+        .iq2 => &subdirs_iq2,
+    };
 
     for (roots.items) |root| {
         for (subdirs) |sub| {
@@ -425,8 +477,9 @@ fn runBuiltinSetup(
     const hf_base = std.mem.trimEnd(u8, getEnvSlice("HF_ENDPOINT") orelse "https://huggingface.co", "/");
     const want_iq2 = std.mem.eql(u8, mode_arg, "iq2") or std.mem.eql(u8, mode_arg, "all") or
         (std.mem.eql(u8, mode_arg, "auto") and host_prof.mem_gib <= 18);
-    const want_iq4 = std.mem.eql(u8, mode_arg, "iq4") or std.mem.eql(u8, mode_arg, "all") or
+    const want_gsq = std.mem.eql(u8, mode_arg, "gsq") or std.mem.eql(u8, mode_arg, "all") or
         (std.mem.eql(u8, mode_arg, "auto") and host_prof.mem_gib > 18);
+    const want_iq4 = std.mem.eql(u8, mode_arg, "iq4") or std.mem.eql(u8, mode_arg, "all");
     const want_mmproj = std.mem.eql(u8, mode_arg, "mmproj") or std.mem.eql(u8, mode_arg, "all") or
         std.mem.eql(u8, mode_arg, "auto");
     const want_dflash2 = std.mem.eql(u8, mode_arg, "dflash2") or std.mem.eql(u8, mode_arg, "all") or
@@ -435,8 +488,10 @@ fn runBuiltinSetup(
     try out.print("[AirMind] Detected {d} GiB unified memory ({s}) | preset: {s} | target dir: {s}\n", .{
         host_prof.mem_gib,
         host_prof.chipName(),
-        if (want_iq2 and want_iq4)
-            "iq2 + iq4 + vision mmproj + DFlash2"
+        if (want_iq2 and want_gsq and want_iq4)
+            "gsq + iq2 + iq4 + vision mmproj + DFlash2"
+        else if (want_gsq)
+            (if (want_mmproj and want_dflash2) "GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU / ~37 GB disk) + vision mmproj (858 MiB) + DFlash2 (411 MiB)" else "GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU / ~37 GB disk)")
         else if (want_iq2)
             (if (want_mmproj and want_dflash2) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj (858 MiB) + DFlash2 (411 MiB)" else "UD-IQ2_XXS (2-bit, ~21 GiB)")
         else if (want_iq4)
@@ -449,6 +504,8 @@ fn runBuiltinSetup(
     });
     try out.flush();
 
+    const gsq_s1_dst = try std.fmt.allocPrint(arena, "{s}/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", .{models_dir});
+    const gsq_s2_dst = try std.fmt.allocPrint(arena, "{s}/GSQ-RCO-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", .{models_dir});
     const iq2_s1_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", .{models_dir});
     const iq2_s2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", .{models_dir});
     const iq4_s1_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{models_dir});
@@ -456,6 +513,8 @@ fn runBuiltinSetup(
     const mmproj_dst = try std.fmt.allocPrint(arena, "{s}/mmproj-F16.gguf", .{models_dir});
     const dflash2_dst = try std.fmt.allocPrint(arena, "{s}/Qwen4-35B-A3B-DFlash2-Q8_0.gguf", .{models_dir});
 
+    const gsq_s1_url = try std.fmt.allocPrint(arena, "{s}/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", .{hf_base});
+    const gsq_s2_url = try std.fmt.allocPrint(arena, "{s}/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", .{hf_base});
     const iq2_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", .{hf_base});
     const iq2_s2_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", .{hf_base});
     const iq4_s1_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", .{hf_base});
@@ -463,6 +522,10 @@ fn runBuiltinSetup(
     const mmproj_url = try std.fmt.allocPrint(arena, "{s}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf", .{hf_base});
     const dflash2_url = try std.fmt.allocPrint(arena, "{s}/ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF/resolve/main/Qwen4-35B-A3B-ik_llama-DFlash2-Q8_0.gguf", .{hf_base});
 
+    if (want_gsq) {
+        try fetchShardWithTool(arena, io, out, gsq_s1_url, gsq_s1_dst, 15_000_000_000, dry_run);
+        try fetchShardWithTool(arena, io, out, gsq_s2_url, gsq_s2_dst, 21_000_000_000, dry_run);
+    }
     if (want_iq2) {
         try fetchShardWithTool(arena, io, out, iq2_s1_url, iq2_s1_dst, 10_000_000_000, dry_run);
         try hardlinkOrFetchShard2(arena, io, out, iq4_s2_dst, iq2_s2_dst, iq2_s2_url, 10_000_000_000, dry_run);
@@ -557,8 +620,10 @@ pub fn main(init: std.process.Init) !u8 {
         while (si < args.len) : (si += 1) {
             const a = args[si];
             if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-                try out.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                try out.print("Usage: airmind setup [--gsq|--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
                 return 0;
+            } else if (std.mem.eql(u8, a, "--gsq") or std.mem.eql(u8, a, "gsq")) {
+                mode_arg = "gsq";
             } else if (std.mem.eql(u8, a, "--iq2") or std.mem.eql(u8, a, "iq2")) {
                 mode_arg = "iq2";
             } else if (std.mem.eql(u8, a, "--iq4") or std.mem.eql(u8, a, "iq4")) {
@@ -577,7 +642,7 @@ pub fn main(init: std.process.Init) !u8 {
                 dir_override = requireArgValue(args, &si, a) orelse return 2;
             } else {
                 _ = rejectInvalidArg("setup", a);
-                std.debug.print("Usage: airmind setup [--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
+                std.debug.print("Usage: airmind setup [--gsq|--iq2|--iq4|--mmproj|--dflash2|--all] [--dry-run] [--dir <models-dir>]\n", .{});
                 return 2;
             }
         }
@@ -686,7 +751,7 @@ pub fn main(init: std.process.Init) !u8 {
         var debug_logits = false;
         var no_think = true;
         var profile_gpu = false;
-        var prefer_iq2: bool = (host_prof.mem_gib <= 18);
+        var model_pref: ModelPref = if (host_prof.mem_gib <= 18) .iq2 else .gsq;
         var use_spec = host_prof.default_use_spec;
         var mtp_k: usize = 2;
         var use_gpu = (builtin.os.tag == .macos);
@@ -741,10 +806,12 @@ pub fn main(init: std.process.Init) !u8 {
                 const v = requireArgValue(args, &i, a) orelse return 2;
                 mtp_k = parseIntFlag(usize, a, v) orelse return 2;
                 use_spec = (mtp_k > 0);
+            } else if (std.mem.eql(u8, a, "--gsq")) {
+                model_pref = .gsq;
             } else if (std.mem.eql(u8, a, "--iq2")) {
-                prefer_iq2 = true;
+                model_pref = .iq2;
             } else if (std.mem.eql(u8, a, "--iq4")) {
-                prefer_iq2 = false;
+                model_pref = .iq4;
             } else if (std.mem.eql(u8, a, "--turbo")) {
                 turbo_mode = true;
             } else if (std.mem.eql(u8, a, "--cache-mb")) {
@@ -762,7 +829,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         if (shard_paths.items.len == 0) {
-            try discoverDefaultShards(arena, io, &shard_paths, prefer_iq2);
+            try discoverDefaultShards(arena, io, &shard_paths, model_pref);
         }
         if (shard_paths.items.len == 0) {
             try out.print("No GGUF model found in ./models or ~/.airmind/models.\nRun `airmind setup` to download the recommended model for this Mac (or pass -m/--model <path|name>).\n", .{});
@@ -1240,7 +1307,7 @@ pub fn main(init: std.process.Init) !u8 {
         // Override anytime via `/think`, `--think`, `--no-think`, or HTTP `thinking: {type: "disabled"}`.
         var effort: airmind.server.ReasoningEffort = .low;
         var effort_explicit = false;
-        var prefer_iq2: bool = (host_prof.mem_gib <= 18);
+        var model_pref: ModelPref = if (host_prof.mem_gib <= 18) .iq2 else .gsq;
         var use_spec = host_prof.default_use_spec;
         var mtp_k: usize = 2;
         var use_gpu = (builtin.os.tag == .macos);
@@ -1310,10 +1377,12 @@ pub fn main(init: std.process.Init) !u8 {
                 const v = requireArgValue(args, &i, a) orelse return 2;
                 mtp_k = parseIntFlag(usize, a, v) orelse return 2;
                 use_spec = (mtp_k > 0);
+            } else if (std.mem.eql(u8, a, "--gsq")) {
+                model_pref = .gsq;
             } else if (std.mem.eql(u8, a, "--iq2")) {
-                prefer_iq2 = true;
+                model_pref = .iq2;
             } else if (std.mem.eql(u8, a, "--iq4")) {
-                prefer_iq2 = false;
+                model_pref = .iq4;
             } else if (std.mem.eql(u8, a, "--deep")) {
                 deep_mode = true;
             } else if (std.mem.eql(u8, a, "--min-p")) {
@@ -1357,11 +1426,15 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
         if (model_paths.items.len == 0) {
-            try discoverDefaultShards(arena, io, &model_paths, prefer_iq2);
+            try discoverDefaultShards(arena, io, &model_paths, model_pref);
         }
         if (model_paths.items.len == 0) {
             const global_dir = (try resolveGlobalModelsDir(arena)) orelse "models";
-            const rec_label: []const u8 = if (prefer_iq2) "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj" else "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj";
+            const rec_label: []const u8 = switch (model_pref) {
+                .iq2 => "UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj + DFlash2",
+                .iq4 => "UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj + DFlash2",
+                .gsq => "GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU / ~37 GB disk) + vision mmproj + DFlash2",
+            };
             if (builtin.os.tag != .windows and std.c.isatty(0) != 0) {
                 try out.print(
                     "No Qwen4-35B-A3B model shards found in ./models or {s}.\n" ++
@@ -1381,7 +1454,7 @@ pub fn main(init: std.process.Init) !u8 {
                 }
                 if (first_b == '\n' or first_b == 'y' or first_b == 'Y') {
                     try runBuiltinSetup(arena, io, out, host_prof, "auto", false, null);
-                    try discoverDefaultShards(arena, io, &model_paths, prefer_iq2);
+                    try discoverDefaultShards(arena, io, &model_paths, model_pref);
                 }
             }
             if (model_paths.items.len == 0) {
@@ -1585,7 +1658,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\
         \\Usage (auto-detects Apple Silicon RAM/P-cores and ./models or ~/.airmind/models shards):
         \\  airmind [options]                     Launch built-in local coding agent directly (default!)
-        \\  airmind setup [--iq2|--iq4|--dry-run] Download optimal Qwen4-35B-A3B shards for this Mac into ~/.airmind/models
+        \\  airmind setup [--gsq|--iq2|--iq4|--dry-run] Download optimal Qwen4-35B-A3B shards for this Mac into ~/.airmind/models
         \\  airmind agent / repl [options]        Same as bare `airmind` (interactive agent REPL)
         \\  airmind ui    [--port 8080] [options] Launch local Web UI in browser (zero-dep embedded HTML + Agent)
         \\  airmind serve [--port 8080] [options] OpenAI & Anthropic (/v1/messages) HTTP server + Web UI on /
@@ -1597,9 +1670,9 @@ fn printUsage(out: *Io.Writer) !void {
         \\
         \\Common options (optional — sensible defaults chosen automatically for this machine):
         \\  -m, --model <path|name> Model .gguf shard, directory path, or subdir under ./models or ~/.airmind/models (repeatable)
-        \\  -c <ctx>          Context window (auto: 24K on 16 GiB, 32K on 24-32 GiB, 128K on >=36 GiB; Q8_0 KV)
+        \\  -c <ctx>          Context window (auto: 24K on 16 GiB, 64K on 24-32 GiB, 128K on 36 GiB, 256K on >=40 GiB; Q8_0 KV)
         \\  -n <tokens>       Max tokens per turn (auto: 8192 on <=32 GiB, 16384 on >=36 GiB in repl/serve)
-        \\  --iq2 / --iq4     Select full-resident IQ2_XXS (default <=18 GiB) or 4-bit IQ4_XS (default >=24 GiB)
+        \\  --gsq / --iq4 / --iq2 Select GSQ-RCO-IQ3_XXS (default >=24 GiB), Unsloth UD-IQ4_XS, or UD-IQ2_XXS (default <=18 GiB)
         \\  --low-think       Balanced Qwen4 low-effort thinking (default on all Macs: 256-tok 16G / 384-tok >=24G)
         \\  --think/--no-think Toggle full Qwen4 <think> reasoning on/off
         \\  --deep            Enable 512-token bounded high-effort <think> reasoning mode

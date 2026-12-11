@@ -52,6 +52,9 @@ pub fn dequantizeRow(ggml_type: GgmlType, src: []const u8, dst: []f32) void {
         .iq2_xs => dequantIQ2_XS(src, dst),
         .iq2_s => dequantIQ2_S(src, dst),
         .iq3_xxs => dequantIQ3_XXS(src, dst),
+        .iq3_s => dequantIQ3_S(src, dst),
+        .iq1_s => dequantIQ1_S(src, dst),
+        .iq1_m => dequantIQ1_M(src, dst),
         .iq4_xs => dequantIQ4_XS(src, dst),
         else => @panic("unsupported ggml_type in dequantizeRow"),
     }
@@ -73,6 +76,9 @@ pub fn vecDotF32(ggml_type: GgmlType, weight_row: []const u8, x: []const f32) f3
         .iq2_xs => dotIQ2_XS(weight_row, x),
         .iq2_s => dotIQ2_S(weight_row, x),
         .iq3_xxs => dotIQ3_XXS(weight_row, x),
+        .iq3_s => dotIQ3_S(weight_row, x),
+        .iq1_s => dotIQ1_S(weight_row, x),
+        .iq1_m => dotIQ1_M(weight_row, x),
         .iq4_xs => dotIQ4_XS(weight_row, x),
         else => @panic("unsupported ggml_type in vecDotF32"),
     };
@@ -942,6 +948,263 @@ fn dotIQ3_XXS(src: []const u8, x: []const f32) f32 {
     return total;
 }
 
+// ---------- IQ3_S (110 bytes per 256 elements) ----------
+// Layout: f16 d (2) | qs[64] (64) | qh[8] (8) | signs[32] (32) | scales[4] (4)
+
+fn dequantIQ3_S(src: []const u8, dst: []f32) void {
+    const nb = dst.len / 256;
+    var out_idx: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 110 ..][0..110];
+        const d = readF16(blk, 0);
+        const qs = blk[2..66];
+        const qh = blk[66..74];
+        const signs = blk[74..106];
+        const scales = blk[106..110];
+
+        for (0..8) |ib32| {
+            const sc_nibble: u8 = if ((ib32 & 1) == 0) (scales[ib32 >> 1] & 0x0F) else (scales[ib32 >> 1] >> 4);
+            const db = d * @as(f32, @floatFromInt(1 + 2 * @as(u32, sc_nibble)));
+            const qh_b: u16 = qh[ib32];
+            for (0..4) |l| {
+                const sh0: u4 = @intCast(2 * l);
+                const sh1: u4 = @intCast(2 * l + 1);
+                const idx1: usize = @as(usize, qs[ib32 * 8 + 2 * l]) | (@as(usize, (qh_b >> sh0) & 1) << 8);
+                const idx2: usize = @as(usize, qs[ib32 * 8 + 2 * l + 1]) | (@as(usize, (qh_b >> sh1) & 1) << 8);
+                const g1: [4]u8 = @bitCast(tables.iq3s_grid[idx1]);
+                const g2: [4]u8 = @bitCast(tables.iq3s_grid[idx2]);
+                const sign_b = signs[ib32 * 4 + l];
+                for (0..4) |j| {
+                    const s0: f32 = if ((sign_b & tables.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+                    const s1: f32 = if ((sign_b & tables.kmask_iq2xs[j + 4]) != 0) -1.0 else 1.0;
+                    dst[out_idx + j] = db * @as(f32, @floatFromInt(g1[j])) * s0;
+                    dst[out_idx + j + 4] = db * @as(f32, @floatFromInt(g2[j])) * s1;
+                }
+                out_idx += 8;
+            }
+        }
+    }
+}
+
+fn dotIQ3_S(src: []const u8, x: []const f32) f32 {
+    const nb = x.len / 256;
+    var total: f32 = 0.0;
+    var x_off: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 110 ..][0..110];
+        const d = readF16(blk, 0);
+        const qs = blk[2..66];
+        const qh = blk[66..74];
+        const signs = blk[74..106];
+        const scales = blk[106..110];
+        var bsum: f32 = 0.0;
+
+        for (0..8) |ib32| {
+            const sc_nibble: u8 = if ((ib32 & 1) == 0) (scales[ib32 >> 1] & 0x0F) else (scales[ib32 >> 1] >> 4);
+            const scale = @as(f32, @floatFromInt(1 + 2 * @as(u32, sc_nibble)));
+            const qh_b: u16 = qh[ib32];
+            var acc: Vec8 = @splat(0.0);
+            for (0..4) |l| {
+                const sh0: u4 = @intCast(2 * l);
+                const sh1: u4 = @intCast(2 * l + 1);
+                const idx1: usize = @as(usize, qs[ib32 * 8 + 2 * l]) | (@as(usize, (qh_b >> sh0) & 1) << 8);
+                const idx2: usize = @as(usize, qs[ib32 * 8 + 2 * l + 1]) | (@as(usize, (qh_b >> sh1) & 1) << 8);
+                const g1: [4]u8 = @bitCast(tables.iq3s_grid[idx1]);
+                const g2: [4]u8 = @bitCast(tables.iq3s_grid[idx2]);
+                const sign_b = signs[ib32 * 4 + l];
+                var gv: [8]f32 = undefined;
+                inline for (0..4) |j| {
+                    const f0: f32 = @floatFromInt(g1[j]);
+                    const f1: f32 = @floatFromInt(g2[j]);
+                    gv[j] = if ((sign_b & (@as(u8, 1) << j)) != 0) -f0 else f0;
+                    gv[j + 4] = if ((sign_b & (@as(u8, 1) << (j + 4))) != 0) -f1 else f1;
+                }
+                acc = @mulAdd(Vec8, @as(Vec8, gv), x[x_off..][0..8].*, acc);
+                x_off += 8;
+            }
+            bsum += scale * @reduce(.Add, acc);
+        }
+        total += d * bsum;
+    }
+    return total;
+}
+
+// ---------- IQ1_S (50 bytes per 256 elements) ----------
+// Layout: f16 d (2) | qs[32] (32) | qh[8] u16 (16)
+
+fn dequantIQ1_S(src: []const u8, dst: []f32) void {
+    const nb = dst.len / 256;
+    const iq1s_delta: f32 = 0.125;
+    var out_idx: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 50 ..][0..50];
+        const d = readF16(blk, 0);
+        const qs = blk[2..34];
+        const qh_bytes = blk[34..50];
+
+        for (0..8) |ib| {
+            const qh_w = std.mem.readInt(u16, qh_bytes[ib * 2 ..][0..2], .little);
+            const dl = d * @as(f32, @floatFromInt(2 * @as(u32, (qh_w >> 12) & 7) + 1));
+            const delta: f32 = if ((qh_w & 0x8000) != 0) -iq1s_delta else iq1s_delta;
+            for (0..4) |l| {
+                const sh: u4 = @intCast(3 * l);
+                const idx: usize = @as(usize, qs[ib * 4 + l]) | (@as(usize, (qh_w >> sh) & 7) << 8);
+                const g: [8]i8 = @bitCast(tables.iq1s_grid[idx]);
+                for (0..8) |j| {
+                    dst[out_idx + j] = dl * (@as(f32, @floatFromInt(g[j])) + delta);
+                }
+                out_idx += 8;
+            }
+        }
+    }
+}
+
+fn dotIQ1_S(src: []const u8, x: []const f32) f32 {
+    const nb = x.len / 256;
+    const iq1s_delta: f32 = 0.125;
+    var total: f32 = 0.0;
+    var x_off: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 50 ..][0..50];
+        const d = readF16(blk, 0);
+        const qs = blk[2..34];
+        const qh_bytes = blk[34..50];
+        var bsum: f32 = 0.0;
+
+        for (0..8) |ib| {
+            const qh_w = std.mem.readInt(u16, qh_bytes[ib * 2 ..][0..2], .little);
+            const scale = @as(f32, @floatFromInt(2 * @as(u32, (qh_w >> 12) & 7) + 1));
+            const delta: f32 = if ((qh_w & 0x8000) != 0) -iq1s_delta else iq1s_delta;
+            const vdelta: Vec8 = @splat(delta);
+            var acc: Vec8 = @splat(0.0);
+            for (0..4) |l| {
+                const sh: u4 = @intCast(3 * l);
+                const idx: usize = @as(usize, qs[ib * 4 + l]) | (@as(usize, (qh_w >> sh) & 7) << 8);
+                const g: [8]i8 = @bitCast(tables.iq1s_grid[idx]);
+                var gv: [8]f32 = undefined;
+                inline for (0..8) |j| gv[j] = @floatFromInt(g[j]);
+                acc = @mulAdd(Vec8, @as(Vec8, gv) + vdelta, x[x_off..][0..8].*, acc);
+                x_off += 8;
+            }
+            bsum += scale * @reduce(.Add, acc);
+        }
+        total += d * bsum;
+    }
+    return total;
+}
+
+// ---------- IQ1_M (56 bytes per 256 elements) ----------
+// Layout: qs[32] (32) | qh[16] (16) | scales[8] (8)
+
+fn dequantIQ1_M(src: []const u8, dst: []f32) void {
+    const nb = dst.len / 256;
+    const iq1m_delta: f32 = 0.125;
+    var out_idx: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 56 ..][0..56];
+        const qs = blk[0..32];
+        const qh = blk[32..48];
+        const sc_bytes = blk[48..56];
+        const sc = [4]u16{
+            std.mem.readInt(u16, sc_bytes[0..2], .little),
+            std.mem.readInt(u16, sc_bytes[2..4], .little),
+            std.mem.readInt(u16, sc_bytes[4..6], .little),
+            std.mem.readInt(u16, sc_bytes[6..8], .little),
+        };
+        const d_bits: u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+
+        for (0..8) |ib| {
+            const sc_w = sc[ib >> 1];
+            const sh: u4 = @intCast(6 * (ib & 1));
+            const dl1 = d * @as(f32, @floatFromInt(2 * @as(u32, (sc_w >> sh) & 7) + 1));
+            const dl2 = d * @as(f32, @floatFromInt(2 * @as(u32, (sc_w >> (sh + 3)) & 7) + 1));
+            const qh0: usize = qh[ib * 2];
+            const qh1: usize = qh[ib * 2 + 1];
+            const idxs = [4]usize{
+                @as(usize, qs[ib * 4 + 0]) | ((qh0 << 8) & 0x700),
+                @as(usize, qs[ib * 4 + 1]) | ((qh0 << 4) & 0x700),
+                @as(usize, qs[ib * 4 + 2]) | ((qh1 << 8) & 0x700),
+                @as(usize, qs[ib * 4 + 3]) | ((qh1 << 4) & 0x700),
+            };
+            const deltas = [4]f32{
+                if ((qh0 & 0x08) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh0 & 0x80) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh1 & 0x08) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh1 & 0x80) != 0) -iq1m_delta else iq1m_delta,
+            };
+            for (0..4) |l| {
+                const dl = if (l < 2) dl1 else dl2;
+                const g: [8]i8 = @bitCast(tables.iq1s_grid[idxs[l]]);
+                for (0..8) |j| {
+                    dst[out_idx + j] = dl * (@as(f32, @floatFromInt(g[j])) + deltas[l]);
+                }
+                out_idx += 8;
+            }
+        }
+    }
+}
+
+fn dotIQ1_M(src: []const u8, x: []const f32) f32 {
+    const nb = x.len / 256;
+    const iq1m_delta: f32 = 0.125;
+    var total: f32 = 0.0;
+    var x_off: usize = 0;
+    for (0..nb) |b| {
+        const blk = src[b * 56 ..][0..56];
+        const qs = blk[0..32];
+        const qh = blk[32..48];
+        const sc_bytes = blk[48..56];
+        const sc = [4]u16{
+            std.mem.readInt(u16, sc_bytes[0..2], .little),
+            std.mem.readInt(u16, sc_bytes[2..4], .little),
+            std.mem.readInt(u16, sc_bytes[4..6], .little),
+            std.mem.readInt(u16, sc_bytes[6..8], .little),
+        };
+        const d_bits: u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+        var bsum: f32 = 0.0;
+
+        for (0..8) |ib| {
+            const sc_w = sc[ib >> 1];
+            const sh: u4 = @intCast(6 * (ib & 1));
+            const s1 = @as(f32, @floatFromInt(2 * @as(u32, (sc_w >> sh) & 7) + 1));
+            const s2 = @as(f32, @floatFromInt(2 * @as(u32, (sc_w >> (sh + 3)) & 7) + 1));
+            const qh0: usize = qh[ib * 2];
+            const qh1: usize = qh[ib * 2 + 1];
+            const idxs = [4]usize{
+                @as(usize, qs[ib * 4 + 0]) | ((qh0 << 8) & 0x700),
+                @as(usize, qs[ib * 4 + 1]) | ((qh0 << 4) & 0x700),
+                @as(usize, qs[ib * 4 + 2]) | ((qh1 << 8) & 0x700),
+                @as(usize, qs[ib * 4 + 3]) | ((qh1 << 4) & 0x700),
+            };
+            const deltas = [4]f32{
+                if ((qh0 & 0x08) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh0 & 0x80) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh1 & 0x08) != 0) -iq1m_delta else iq1m_delta,
+                if ((qh1 & 0x80) != 0) -iq1m_delta else iq1m_delta,
+            };
+            var acc1: Vec8 = @splat(0.0);
+            var acc2: Vec8 = @splat(0.0);
+            for (0..4) |l| {
+                const g: [8]i8 = @bitCast(tables.iq1s_grid[idxs[l]]);
+                var gv: [8]f32 = undefined;
+                inline for (0..8) |j| gv[j] = @floatFromInt(g[j]);
+                const vd: Vec8 = @splat(deltas[l]);
+                if (l < 2) {
+                    acc1 = @mulAdd(Vec8, @as(Vec8, gv) + vd, x[x_off..][0..8].*, acc1);
+                } else {
+                    acc2 = @mulAdd(Vec8, @as(Vec8, gv) + vd, x[x_off..][0..8].*, acc2);
+                }
+                x_off += 8;
+            }
+            bsum += s1 * @reduce(.Add, acc1) + s2 * @reduce(.Add, acc2);
+        }
+        total += d * bsum;
+    }
+    return total;
+}
+
 // ---------- Matrix-Vector Multiply (single & parallel) ----------
 
 /// Lightweight persistent thread pool for parallel row-wise matrix-vector multiplies.
@@ -1108,12 +1371,13 @@ pub fn matVec(
     matVecSingle(w_bytes, w_type, cols, rows, x, y);
 }
 
-test "all 15 quant types: vecDotF32 matches dequantizeRow + naive dot" {
+test "all 18 quant types: vecDotF32 matches dequantizeRow + naive dot" {
     const types = [_]GgmlType{
         .f32,     .f16,    .bf16,   .q4_0,
         .q4_1,    .q8_0,   .iq4_nl, .q4_k,
         .q5_k,    .q6_k,   .iq2_xxs, .iq2_xs,
-        .iq2_s,   .iq3_xxs, .iq4_xs,
+        .iq2_s,   .iq3_xxs, .iq3_s, .iq1_s,
+        .iq1_m,   .iq4_xs,
     };
 
     var prng = std.Random.DefaultPrng.init(0x51a7_c0de);
@@ -1153,9 +1417,19 @@ test "all 15 quant types: vecDotF32 matches dequantizeRow + naive dot" {
                         std.mem.writeInt(u16, raw_buf[i * 2 ..][0..2], @intCast(bits >> 16), .little);
                     }
                 },
-                .q4_0, .q8_0, .iq4_nl, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq4_xs => {
+                .q4_0, .q8_0, .iq4_nl, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq4_xs => {
                     for (0..n / bs) |b| {
                         std.mem.writeInt(u16, raw_buf[b * ts ..][0..2], one_f16, .little);
+                    }
+                },
+                .iq1_m => {
+                    for (0..n / bs) |b| {
+                        const sc_off = b * ts + 48;
+                        inline for (0..4) |k| {
+                            const cur = std.mem.readInt(u16, raw_buf[sc_off + k * 2 ..][0..2], .little);
+                            const nib: u16 = (one_f16 >> @intCast(k * 4)) & 0x0F;
+                            std.mem.writeInt(u16, raw_buf[sc_off + k * 2 ..][0..2], (cur & 0x0FFF) | (nib << 12), .little);
+                        }
                     }
                 },
                 .q4_1, .q4_k, .q5_k => {

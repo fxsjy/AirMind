@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Download Qwen4-35B-A3B GGUF shards for AirMind.
 # Usage:
-#   ./scripts/download_models.sh auto   # Auto-pick for host RAM (<=18 GiB: iq2; >=24 GiB: iq4)
-#   ./scripts/download_models.sh iq2    # 2-bit UD-IQ2_XXS (10.6 GiB RAM resident, best for 16 GiB Macs)
-#   ./scripts/download_models.sh iq4    # 4-bit UD-IQ4_XS (19.1 GiB shard 1 + shared shard 2)
-#   ./scripts/download_models.sh all    # Download iq2 + iq4 (hardlinks identical shard 2)
+#   ./scripts/download_models.sh auto   # Auto-pick for host RAM (<=18 GiB: iq2; >=24 GiB: gsq)
+#   ./scripts/download_models.sh gsq    # GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU, 100.2% BF16 recovery, best for >=24 GiB Macs)
+#   ./scripts/download_models.sh iq2    # 2-bit UD-IQ2_XXS (10.3 GiB GPU resident, best for 16 GiB Macs)
+#   ./scripts/download_models.sh iq4    # 4-bit UD-IQ4_XS (18.7 GiB GPU + shared shard 2)
+#   ./scripts/download_models.sh all    # Download gsq + iq2 + iq4 + vision + DFlash2
 # Env:
 #   AIRMIND_DRY_RUN=1                   # Print download plan without downloading
 
@@ -97,6 +98,17 @@ download_iq4() {
   fi
 }
 
+download_gsq() {
+  fetch \
+    "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+    "models/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+    15000000000
+  fetch \
+    "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf" \
+    "models/GSQ-RCO-IQ3_XXS/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf" \
+    21000000000
+}
+
 download_mmproj() {
   fetch \
     "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf" \
@@ -115,14 +127,17 @@ case "$MODE" in
   auto)
     RAM_GIB="$(detect_ram_gib)"
     if (( RAM_GIB <= 18 )); then
-      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing IQ2_XXS (full-resident) + vision mmproj + DFlash2 drafter..."
+      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing UD-IQ2_XXS (full-resident) + vision mmproj + DFlash2 drafter..."
       download_iq2
     else
-      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing 4-bit IQ4_XS + vision mmproj + DFlash2 drafter..."
-      download_iq4
+      echo "[AirMind] Detected ${RAM_GIB} GiB RAM -> installing GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU, 100.2% BF16 recovery) + vision mmproj + DFlash2 drafter..."
+      download_gsq
     fi
     download_mmproj
     download_dflash2
+    ;;
+  gsq)
+    download_gsq
     ;;
   iq2)
     download_iq2
@@ -137,13 +152,14 @@ case "$MODE" in
     download_dflash2
     ;;
   all)
+    download_gsq
     download_iq2
     download_iq4
     download_mmproj
     download_dflash2
     ;;
   *)
-    echo "Usage: $0 {auto|iq2|iq4|mmproj|dflash2|all}"
+    echo "Usage: $0 {auto|gsq|iq2|iq4|mmproj|dflash2|all}"
     exit 1
     ;;
 esac

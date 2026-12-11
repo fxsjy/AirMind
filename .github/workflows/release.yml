@@ -118,13 +118,10 @@ jobs:
 
             def caveats
               <<~EOS
-                Run \`airmind\` (or \`airmind setup\`) to auto-detect your Mac's unified memory
-                and download the recommended Qwen4-35B-A3B model shards into ~/.airmind/models:
-                  - <=18 GiB RAM -> UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj
-                  - >=24 GiB RAM -> UD-IQ4_XS (4-bit, ~30 GiB) + vision mmproj
-
-                Optional mirror override:
-                  HF_ENDPOINT=https://hf-mirror.com airmind setup
+                Run \`airmind\` (CLI agent), \`airmind ui\` (local Web UI), or \`airmind serve\`
+                to auto-detect your Mac's unified memory and download Qwen4-35B-A3B into ~/.airmind/models:
+                  - <=18 GiB RAM -> UD-IQ2_XXS (2-bit, ~21 GiB) + vision mmproj + DFlash2
+                  - >=24 GiB RAM -> GSQ-RCO-IQ3_XXS (3.25 bpw, 14.3 GiB GPU, 100.2% BF16 recovery) + vision mmproj + DFlash2
               EOS
             end
 

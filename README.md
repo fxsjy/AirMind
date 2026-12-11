@@ -33,7 +33,7 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 - **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, 10.3 GiB GPU resident) + vision `mmproj` + `DFlash2`
 - **≥ 24 GiB RAM** → `ISTA-DASLab GSQ-RCO-IQ3_XXS` (3.25 bpw, 14.3 GiB GPU resident, **100.2% BF16 recovery**) + vision `mmproj` + `DFlash2` (existing `UD-IQ4_XS` installs continue working seamlessly with zero re-download)
 
-> Need a mirror or manual selection? Run `HF_ENDPOINT=https://hf-mirror.com airmind setup` or `airmind setup --gsq | --iq4 | --iq2 | --mmproj | --dflash2`.
+> Want manual model selection? Run `airmind setup --gsq | --iq4 | --iq2 | --mmproj | --dflash2`.
 
 ---
 

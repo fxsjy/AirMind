@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 552" role="img" aria-labelledby="title">
+<title id="title">AirMind v0.4.1: wall decode throughput by task</title>
+<rect width="960" height="552" rx="18" fill="#101c2c"/>
+<g font-family="system-ui,sans-serif" fill="#eff6ff">
+<text x="32" y="46" font-size="26" font-weight="700">Decode · wall tokens per second</text>
+<text x="32" y="78" font-size="17" fill="#bbccde">M4 Pro · 48 GiB · GSQ-RCO-IQ3_XXS · three-run medians</text>
+<text x="638" y="46" fill="#a2b6db" font-size="18">■ ee333c3</text>
+<text x="786" y="46" fill="#53e3c0" font-size="18">■ af07a5e</text>
+<text x="32" y="133" font-size="18">Python</text>
+<rect x="205" y="115" width="466" height="14" rx="3" fill="#a2b6db"/>
+<text x="683" y="128" font-size="16" fill="#a2b6db">116.39</text>
+<rect x="205" y="137" width="532" height="14" rx="3" fill="#53e3c0"/>
+<text x="749" y="150" font-size="16" fill="#53e3c0">132.94</text>
+<text x="32" y="195" font-size="18">YAML</text>
+<rect x="205" y="177" width="478" height="14" rx="3" fill="#a2b6db"/>
+<text x="695" y="190" font-size="16" fill="#a2b6db">119.44</text>
+<rect x="205" y="199" width="532" height="14" rx="3" fill="#53e3c0"/>
+<text x="749" y="212" font-size="16" fill="#53e3c0">133.10</text>
+<text x="32" y="257" font-size="18">Chinese</text>
+<rect x="205" y="239" width="308" height="14" rx="3" fill="#a2b6db"/>
+<text x="525" y="252" font-size="16" fill="#a2b6db">76.98</text>
+<rect x="205" y="261" width="334" height="14" rx="3" fill="#53e3c0"/>
+<text x="551" y="274" font-size="16" fill="#53e3c0">83.56</text>
+<text x="32" y="319" font-size="18">CSV</text>
+<rect x="205" y="301" width="234" height="14" rx="3" fill="#a2b6db"/>
+<text x="451" y="314" font-size="16" fill="#a2b6db">58.51</text>
+<rect x="205" y="323" width="567" height="14" rx="3" fill="#53e3c0"/>
+<text x="784" y="336" font-size="16" fill="#53e3c0">141.83</text>
+<text x="32" y="381" font-size="18">Primes</text>
+<rect x="205" y="363" width="259" height="14" rx="3" fill="#a2b6db"/>
+<text x="476" y="376" font-size="16" fill="#a2b6db">64.69</text>
+<rect x="205" y="385" width="603" height="14" rx="3" fill="#53e3c0"/>
+<text x="820" y="398" font-size="16" fill="#53e3c0">150.84</text>
+<text x="32" y="443" font-size="18">Zig copy</text>
+<rect x="205" y="425" width="402" height="14" rx="3" fill="#a2b6db"/>
+<text x="619" y="438" font-size="16" fill="#a2b6db">100.53</text>
+<rect x="205" y="447" width="637" height="14" rx="3" fill="#53e3c0"/>
+<text x="854" y="460" font-size="16" fill="#53e3c0">159.37</text>
+<text x="32" y="505" font-size="18">Python · no spec</text>
+<rect x="205" y="487" width="254" height="14" rx="3" fill="#a2b6db"/>
+<text x="471" y="500" font-size="16" fill="#a2b6db">63.48</text>
+<rect x="205" y="509" width="252" height="14" rx="3" fill="#53e3c0"/>
+<text x="469" y="522" font-size="16" fill="#53e3c0">63.12</text>
+</g></svg>

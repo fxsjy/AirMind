@@ -65,6 +65,8 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           Prebuilt Apple Silicon (\`arm64-macos\`, macOS 14.0+) native binary for **AirMind ${TAG}**.
 
+          See the [versioned benchmarks and compatibility notes](https://github.com/fxsjy/AirMind/blob/${TAG}/README.md#performance).
+
           ### Install via Homebrew
           \`\`\`zsh
           brew install fxsjy/tap/airmind
@@ -72,11 +74,15 @@ jobs:
           \`\`\`
 
           First launch auto-detects unified memory and downloads the optimal Qwen4-35B-A3B model shards (plus vision mmproj and DFlash2 drafter) into \`~/.airmind/models\`:
-          - **<= 18 GiB RAM**: \`UD-IQ2_XXS\` (2-bit, ~21 GiB)
-          - **>= 24 GiB RAM**: \`UD-IQ4_XS\` (4-bit, ~30 GiB)
+          - **<= 18 GiB RAM**: \`UD-IQ2_XXS\` (2-bit)
+          - **>= 24 GiB RAM**: \`GSQ-RCO-IQ3_XXS\` (existing IQ4 installs are reused)
 
           **SHA256 (\`${ASSET}\`)**: \`${SHA}\`
           EOF
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            printf '\n' >> /tmp/release-notes.md
+            cat "docs/releases/${TAG}.md" >> /tmp/release-notes.md
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSET}" "${ASSET}.sha256" --clobber
           else

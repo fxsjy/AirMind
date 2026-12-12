@@ -4,13 +4,17 @@
 
 **Zero-dependency Zig + Apple Metal inference engine, local coding agent, and embedded Web UI for Qwen4-35B-A3B.**
 
-Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single 2.7 MB binary with no Python, no llama.cpp, and no external runtime.
+Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single native binary with no Python, no llama.cpp, and no external runtime.
 
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%2014%2B-000000?logo=apple)](https://github.com/fxsjy/AirMind/releases)
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/)
 [![Release](https://img.shields.io/github/v/release/fxsjy/AirMind?color=2ea44f)](https://github.com/fxsjy/AirMind/releases)
-[![Wiki](https://img.shields.io/badge/Wiki-Performance%20Journey-1d5bff)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)
+[![Wiki](https://img.shields.io/badge/Wiki-Performance%20Journey-1d5bff)](https://github.com/fxsjy/AirMind/wiki/Metal-Performance-041)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+[**v0.4.1 benchmarks**](#performance) · **948 tok/s** 2K prefill · **133 tok/s** Python generation · **159 tok/s** Zig copying
+
+Apple M4 Pro · 48 GiB · GSQ-RCO-IQ3_XXS · DFlash2 · wall-clock medians
 
 <br />
 
@@ -50,11 +54,19 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 
 ## Performance
 
-### Local three-build comparison
+### v0.4.1 on Apple M4 Pro
+
+![Wall throughput in tokens per second, comparing ee333c3 and af07a5e. Exact results follow in the table.](assets/metal-performance.svg)
+
+The largest gains are in predictable sequences. Greedy decoding can use a matching passage from the prompt or generated history instead of running the neural drafter. The target model still verifies every candidate. Without speculation, Python throughput was essentially unchanged.
+
+[How the kernels and drafter changed](https://github.com/fxsjy/AirMind/wiki/Metal-Performance-041) · [Run the benchmark suite](#reproduce-the-benchmarks)
+
+### Three-build comparison
 
 Apple M4 Pro (48 GiB), Zig 0.17.1 ReleaseFast, GSQ-RCO-IQ3_XXS, DFlash2, greedy `chat --no-think`. Medians of three fresh processes per build after a warm-up, rotating build order. The [fixed suite](scripts/bench_suite.py) recorded matching stdout hashes and token counts across all 90 timed runs in these ten cases. Rates are wall-clock tok/s unless labeled GPU. Results are workload-specific, not a model quality assessment.
 
-| Case / metric | `ee333c3` | `09c5165` | This revision |
+| Case / metric | `ee333c3` | `09c5165` | `af07a5e` (v0.4.1 engine) |
 | --- | ---: | ---: | ---: |
 | `startup` first output byte, default context (ms) | 823.42 | 450.06 | 453.41 |
 | `fixed` first output byte, 8192 context (ms) | 601.18 | 443.36 | 453.30 |
@@ -85,7 +97,10 @@ Single runs of the current build using the suite's repeated-text inputs, not cro
 
 The 8K run used the suite's endpoint checks only. The 64K output ended after 21 tokens, so its decode rate is not a steady-state estimate. These tests check execution, not retrieval accuracy. A separate single-round comparison of the locally available `Uncensored-AD-IQ4_XS` variant matched `09c5165` on `python`, `plain`, `copy` and `p2k`. This is not a retest of UD-IQ4_XS or the 16 GiB presets.
 
-### Previously published Qwen4-35B-A3B v0.4.0 results
+<details>
+<summary>Historical results: v0.4.0 hardware matrix and earlier IQ4 chart</summary>
+
+These runs used other prompts, context sizes and model presets. Session restore times are not fresh-process first-byte latency.
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
@@ -100,10 +115,12 @@ The 8K run used the suite's endpoint checks only. The 64K output ended after 21 
 <br />
 
 <div align="center">
-  <img src="assets/decode_progression.png" alt="AirMind Decode Throughput Progression from 46.8 to 114.5 wall / 120.5 GPU tok/s on Apple M4 Pro" width="820" />
+  <img src="assets/decode_progression.png" alt="Historical UD-IQ4_XS decode progression through v0.3.2 from 46.8 to 114.5 wall / 120.5 GPU tok/s on Apple M4 Pro" width="820" />
 </div>
 
-> Full kernel breakdown, 16 GiB `UD-IQ2_XXS` A/B results, reverted experiments, and hardware roofline accounting → **[Performance Optimization Journey (Wiki)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)**
+> The chart’s roofline and output checks refer to the earlier IQ4 experiments, not guarantees for current models. Full kernel breakdown, 16 GiB `UD-IQ2_XXS` A/B results, reverted experiments, and hardware roofline accounting → **[Performance Optimization Journey (Wiki)](https://github.com/fxsjy/AirMind/wiki/Performance-Optimization-Journey)**
+
+</details>
 
 ---
 
@@ -197,6 +214,10 @@ zig build                        # Offline ReleaseFast build
 zig build test                   # Run full unit test suite
 ```
 
+</details>
+
+### Reproduce the benchmarks
+
 To compare startup latency, save a baseline binary before making changes, rebuild, then run:
 
 ```zsh
@@ -215,6 +236,9 @@ python3 scripts/bench_suite.py ./airmind-baseline ./zig-out/bin/airmind \
 ```
 
 The suite warms each binary once, rotates launch order and requires Cool thermal state with Low Power Mode off before and after each process. A power change stops the run; rerun that case after cooling. Use a new CSV filename each time. The CSV contains the measured token counts, first-byte latency, wall/GPU prefill, wall decode, peak process RSS (not total Metal memory), history-draft cycles and SHA-256 of stdout. Cases with differing output or token counts are marked `comparable=False` and excluded from median reporting. The suite exits nonzero after completing the remaining cases. Speculative cases require the local DFlash2 weights. Use `--cases mixed mixed-plain sample p8k p8k-plain` to check output sensitivity; `--cases p8k p32k p64k p128k` selects long synthetic inputs, which can take several minutes and trigger thermal pacing. See `--help` for all cases.
+
+<details>
+<summary>Metal kernel implementation and numerical diagnostics</summary>
 
 For resident models, AirMind primes the independent GGUF weight regions on separate Metal queues during initialization. The first compute encoder waits for those reads to finish. This targets time to first output, not steady-state generation speed; it does not apply to the NVMe expert streaming path.
 

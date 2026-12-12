@@ -108,6 +108,89 @@ static const char *MPP_GEMM_MSL =
     "    }\n"
     "}\n";
 
+static const char *MPP_HC_MSL =
+    "// 256 low-rank channels plus four residual gates. A 16-column tile\n"
+    "// pads only 12 columns instead of 60. Only the low-rank values feed Up.\n"
+    "kernel void k_hc_down_mpp(\n"
+    "    device half *weights [[buffer(0)]],\n"
+    "    device half *xn      [[buffer(1)]],\n"
+    "    device half *lo      [[buffer(2)]],\n"
+    "    device float *inject [[buffer(3)]],\n"
+    "    constant uint &M     [[buffer(4)]],\n"
+    "    uint2 gid [[threadgroup_position_in_grid]]) {\n"
+    "    int m = int(gid.x) * 64, n = int(gid.y) * 16;\n"
+    "    using Matrix = tensor<device half, dextents<int32_t, 2>, tensor_inline>;\n"
+    "    Matrix X(xn, dextents<int32_t, 2>(8192, int(M)));\n"
+    "    Matrix W(weights, dextents<int32_t, 2>(8192, 260));\n"
+    "    constexpr auto desc = matmul2d_descriptor(64, 16, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);\n"
+    "    matmul2d<desc, execution_simdgroups<2>> op;\n"
+    "    auto sx = X.slice(0, m);\n"
+    "    auto sw = W.slice(0, n);\n"
+    "    auto ct = op.get_destination_cooperative_tensor<decltype(sx), decltype(sw), float>();\n"
+    "    op.run(sx, sw, ct);\n"
+    "    #pragma unroll\n"
+    "    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {\n"
+    "        if (!ct.is_valid_element(i)) continue;\n"
+    "        auto idx = ct.get_multidimensional_index(i);\n"
+    "        uint row = m + idx[1], col = n + idx[0];\n"
+    "        if (row >= M || col >= 260) continue;\n"
+    "        float scaled = ct[i] * 0.25f;\n"
+    "        if (col < 256) lo[row * 256 + col] = half(mpp_silu(scaled));\n"
+    "        else inject[row * 4 + col - 256] = scaled;\n"
+    "    }\n"
+    "}\n"
+    "// One 32x32 output tile, with the four HC streams reduced in register order.\n"
+    "kernel void k_hc_up_sum4_mpp(\n"
+    "    device half *weights        [[buffer(0)]],\n"
+    "    device half *lo             [[buffer(1)]],\n"
+    "    device float *cur           [[buffer(2)]],\n"
+    "    device const float *xn      [[buffer(3)]],\n"
+    "    device half *cur_half       [[buffer(4)]],\n"
+    "    constant uint &M            [[buffer(5)]],\n"
+    "#ifdef AIRMIND_CHECK_NUMERICS\n"
+    "    device atomic_uint *numeric [[buffer(30)]],\n"
+    "#endif\n"
+    "    uint2 gid [[threadgroup_position_in_grid]]) {\n"
+    "    int m = int(gid.x) * 32, n = int(gid.y) * 32;\n"
+    "    using Matrix = tensor<device half, dextents<int32_t, 2>, tensor_inline>;\n"
+    "    Matrix X(lo, dextents<int32_t, 2>(256, int(M)));\n"
+    "    Matrix W(weights, dextents<int32_t, 2>(256, 8192));\n"
+    "    constexpr auto desc = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);\n"
+    "    matmul2d<desc, execution_simdgroups<2>> op;\n"
+    "    auto sx = X.slice(0, m);\n"
+    "    auto first = W.slice<dynamic_extent, 32>(0, n);\n"
+    "    auto acc = op.get_destination_cooperative_tensor<decltype(sx), decltype(first), float>();\n"
+    "    #pragma clang loop unroll(disable)\n"
+    "    for (int s = 0; s < 4; ++s) {\n"
+    "        auto sw = W.slice<dynamic_extent, 32>(0, n + s * 2048);\n"
+    "        auto ct = op.get_destination_cooperative_tensor<decltype(sx), decltype(sw), float>();\n"
+    "        op.run(sx, sw, ct);\n"
+    "        #pragma unroll\n"
+    "        for (uint16_t i = 0; i < ct.get_capacity(); ++i) {\n"
+    "            if (!ct.is_valid_element(i)) continue;\n"
+    "            auto idx = ct.get_multidimensional_index(i);\n"
+    "            uint row = m + idx[1], col = n + idx[0];\n"
+    "            if (row >= M) continue;\n"
+    "            float v = 0.25f * xn[row * 8192 + s * 2048 + col] * mpp_sigmoid(ct[i]);\n"
+    "            {\n"
+    "                // Match the FP32 rounding of the old intermediate buffer.\n"
+    "                #pragma clang fp contract(off)\n"
+    "                acc[i] = s == 0 ? v : acc[i] + v;\n"
+    "            }\n"
+    "            if (s == 3) {\n"
+    "                uint dst = row * 2048 + col;\n"
+    "                cur[dst] = acc[i];\n"
+    "                cur_half[dst] = half(acc[i]);\n"
+    "#ifdef AIRMIND_CHECK_NUMERICS\n"
+    "                if (dst == 0) atomic_fetch_add_explicit(numeric + 2 * NUM_HC_PREFILL, 1u, memory_order_relaxed);\n"
+    "                if ((as_type<ushort>(half(acc[i])) & 0x7c00u) == 0x7c00u)\n"
+    "                    atomic_fetch_add_explicit(numeric + 2 * NUM_HC_PREFILL + 1, 1u, memory_order_relaxed);\n"
+    "#endif\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
+
 struct MtlBuf {
     id<MTLBuffer> buffer;
 };
@@ -177,7 +260,7 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
             return NULL;
         }
 
-        // On macOS 26+, compile standalone 70-line MSL 4.0 Apple MPP (`matmul2d`) library for `k_gemm_f16_sgm`!
+        // On macOS 26+, compile the MSL 4.0 Apple MPP kernels separately.
         id<MTLLibrary> mpp_lib = nil;
         if ([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion >= 26) {
             MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
@@ -186,9 +269,12 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
             }
             mpp_opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
             NSError *mpp_err = nil;
-            mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MPP_GEMM_MSL]
-                                        options:mpp_opts
-                                          error:&mpp_err];
+            mpp_opts.preprocessorMacros = opts.preprocessorMacros;
+            NSString *gemm = [NSString stringWithUTF8String:MPP_GEMM_MSL];
+            NSString *full = [gemm stringByAppendingString:[NSString stringWithUTF8String:MPP_HC_MSL]];
+            mpp_lib = [dev newLibraryWithSource:full options:mpp_opts error:&mpp_err];
+            // A compiler without the fused kernel must not lose the original GEMM.
+            if (!mpp_lib) mpp_lib = [dev newLibraryWithSource:gemm options:mpp_opts error:&mpp_err];
         }
 
         MtlCtx *ctx = (MtlCtx *)calloc(1, sizeof(MtlCtx));
@@ -335,7 +421,10 @@ void mtl_buf_free(MtlBuf *buf) {
 MtlPipe *mtl_pipe_create(MtlCtx *ctx, const char *fn_name) {
     @autoreleasepool {
         NSString *ns = [NSString stringWithUTF8String:fn_name];
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:ns];
+        bool optional_hc = strcmp(fn_name, "k_hc_up_sum4_mpp") == 0 || strcmp(fn_name, "k_hc_down_mpp") == 0;
+        id<MTLLibrary> lib = optional_hc ? ctx->mpp_library : ctx->library;
+        id<MTLFunction> fn = [lib newFunctionWithName:ns];
+        if (optional_hc && !fn) return NULL;
         if (!fn) {
             fprintf(stderr, "[metal] Kernel function not found: %s\n", fn_name);
             return NULL;

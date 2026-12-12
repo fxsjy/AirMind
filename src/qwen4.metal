@@ -3650,37 +3650,36 @@ struct BatchGdnRecParams {
 };
 
 // ============================================================================
-// 128-TG (4x SMALLER BARRIERS + ZERO k4[8] SPILL) IN-REGISTER BATCHED GDN RECURRENCE!
-// Splits each V-head across 4 independent TGs (Grid: (32, 4) = 128 TGs, TG: (128, 1, 1))!
-// Each TG owns 32 independent columns -> 128-thread barriers (4x lighter) + 4x better M4 wave balance!
+// Eight 64-thread groups per value head. Each group owns 16 state columns
+// and stages four tokens. Keep four lanes per column and the original FP32
+// reduction order for both forward execution and rollback replay.
 // ============================================================================
 kernel void k_gdn_recurrence_batch(
-    device const float *conv_out   [[buffer(0)]], // [M][conv_dim]
+    device const float *conv_out   [[buffer(0)]],
     device const float *qkvz_all   [[buffer(1)]],
-    device const float *ba_all     [[buffer(2)]], // [M][2 * H_v]
-    device const float *ssm_a      [[buffer(3)]], // [32]
-    device const float *dt_bias    [[buffer(4)]], // [32]
-    device const float *ssm_norm   [[buffer(5)]], // [128]
-    device const float *ssm_in     [[buffer(6)]], // [32 * 128 * 128]
-    device float *ssm_out          [[buffer(7)]], // [32 * 128 * 128]
-    device float *attn_out         [[buffer(8)]], // [M][4096]
+    device const float *ba_all     [[buffer(2)]],
+    device const float *ssm_a      [[buffer(3)]],
+    device const float *dt_bias    [[buffer(4)]],
+    device const float *ssm_norm   [[buffer(5)]],
+    device const float *ssm_in     [[buffer(6)]],
+    device float *ssm_out          [[buffer(7)]],
+    device float *attn_out         [[buffer(8)]],
     constant BatchGdnRecParams &p  [[buffer(9)]],
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sgitg                     [[simdgroup_index_in_threadgroup]]
+    uint lane                      [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float q_sh[8][128]; // 4 KiB (8-token batch -> 8x fewer barriers!)
-    threadgroup float k_sh[8][128]; // 4 KiB
-    threadgroup float v_sh[8][32];  // 1 KiB (coalesced float4 loads for this TG's 32 j-cols!)
-    threadgroup float beta_sh[8];
-    threadgroup float decay_sh[8];
+    threadgroup float q_sh[4][128];
+    threadgroup float k_sh[4][128];
+    threadgroup float v_sh[4][16];
+    threadgroup float beta_sh[4];
+    threadgroup float decay_sh[4];
 
     uint hv = tgid.x;
-    uint j_local = sgitg * 8 + (lane >> 2); // 0..31 inside this TG
-    uint j0 = tgid.y * 32;
-    uint j  = j0 + j_local;                 // 32 columns per TG, 8 cols per SG!
-    uint q  = lane & 3;                     // quarter 0..3 inside same SG!
+    uint j_local = tid / 4;
+    uint j0 = tgid.y * 16;
+    uint j  = j0 + j_local;
+    uint q  = lane % 4;
     uint hk = hv % p.H_k;
     uint val_dim = p.H_v * 128;
     float a_val = ssm_a[hv];
@@ -3694,27 +3693,26 @@ kernel void k_gdn_recurrence_batch(
     for (uint i = 0; i < 8; ++i) sc[i] = in4[i];
 
     uint r0 = q * 32;
-    uint ld_t = tid >> 5;       // 0..3 (loads tokens ld_t and ld_t + 4)
-    uint ld_c4 = tid & 31;      // 0..31 (float4 index along 128 dims)
-    uint v_t = tid >> 3;        // 0..7 for tid < 64
-    uint v_c4 = tid & 7;        // 0..7 (float4 index along 32 j-cols)
+    uint ld_t = tid >> 5;
+    uint ld_c4 = tid & 31;
+    uint v_t = tid / 4;
+    uint v_c4 = tid % 4;
 
-    for (uint m0 = 0; m0 < p.M; m0 += 8) {
-        uint b_len = min(8u, p.M - m0);
+    for (uint m0 = 0; m0 < p.M; m0 += 4) {
+        uint b_len = min(4u, p.M - m0);
 
-        // Coalesced float4 load of up to 8 tokens of Q & K (2 float4s/thread)
-        if (ld_t < b_len) {
-            device const float *cm = conv_out + (m0 + ld_t) * p.conv_dim;
-            ((threadgroup float4 *)q_sh[ld_t])[ld_c4] = ((device const float4 *)(cm + hk * 128))[ld_c4];
-            ((threadgroup float4 *)k_sh[ld_t])[ld_c4] = ((device const float4 *)(cm + p.key_dim + hk * 128))[ld_c4];
+        // Each SIMD group loads two Q/K rows, skipping the partial tail.
+        #pragma unroll
+        for (uint i = 0; i < 4; i += 2) {
+            uint t = ld_t + i;
+            if (t < b_len) {
+                device const float *cm = conv_out + (m0 + t) * p.conv_dim;
+                ((threadgroup float4 *)q_sh[t])[ld_c4] = ((device const float4 *)(cm + hk * 128))[ld_c4];
+                ((threadgroup float4 *)k_sh[t])[ld_c4] = ((device const float4 *)(cm + p.key_dim + hk * 128))[ld_c4];
+            }
         }
-        if (ld_t + 4 < b_len) {
-            device const float *cm = conv_out + (m0 + ld_t + 4) * p.conv_dim;
-            ((threadgroup float4 *)q_sh[ld_t + 4])[ld_c4] = ((device const float4 *)(cm + hk * 128))[ld_c4];
-            ((threadgroup float4 *)k_sh[ld_t + 4])[ld_c4] = ((device const float4 *)(cm + p.key_dim + hk * 128))[ld_c4];
-        }
-        // Coalesced float4 load of V for this TG's 32 j-cols
-        if (tid < 64 && v_t < b_len) {
+
+        if (v_t < b_len) {
             device const float *cm = conv_out + (m0 + v_t) * p.conv_dim;
             ((threadgroup float4 *)v_sh[v_t])[v_c4] = ((device const float4 *)(cm + 2 * p.key_dim + hv * 128 + j0))[v_c4];
         }
@@ -4734,16 +4732,14 @@ kernel void k_qsa_attn_sparse_flash(
     for (uint t0 = 0; t0 < total_sel; t0 += 16) {
         uint tile_len = min(16u, total_sel - t0);
 
-        if (tid < tile_len) {
-            uint si = t0 + tid;
-            sPos[tid] = (si < n_blk_toks)
+        // Resolve the position directly in the KV loaders. One lane per row
+        // publishes it for masking at the existing K/V tile barrier.
+        if (load_k < tile_len) {
+            uint si = t0 + load_k;
+            uint pos = (si < n_blk_toks)
                 ? (my_blks[si / p.kpool] * p.kpool + (si % p.kpool))
                 : (tail_start + (si - n_blk_toks));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (load_k < tile_len) {
-            uint pos = sPos[load_k];
+            if (load_c == 0) sPos[load_k] = pos;
             uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
 
             device const uchar *kp = kv_k + h_off;
@@ -4987,12 +4983,13 @@ kernel void k_qsa_attn_gate_flash(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (h < p.n_head) {
-            bool full_causal = (p0 + tile_len <= p.base_pos + m0) && (m_cnt == 4);
+            bool full_causal = (tile_len == 16 && p0 + 16 <= p.base_pos + m0 && m_cnt == 4);
             if (full_causal) {
                 // Fast branchless interior tile: tile-level online softmax (1 rescale per 16 keys instead of 16!) + 1-cycle exp2!
                 float sc[4][16];
                 float tmax[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-                for (uint tk = 0; tk < tile_len; ++tk) {
+                #pragma clang loop unroll_count(2)
+                for (uint tk = 0; tk < 16; ++tk) {
                     float4 kv0 = float4(*(threadgroup const half4 *)(&sK[tk][d_off]));
                     float4 kv1 = float4(*(threadgroup const half4 *)(&sK[tk][d_off + 4]));
                     #pragma unroll
@@ -5011,7 +5008,8 @@ kernel void k_qsa_attn_gate_flash(
                     sum_exp[lm] *= rescale;
                     max_s[lm] = new_max;
                 }
-                for (uint tk = 0; tk < tile_len; ++tk) {
+                #pragma clang loop unroll_count(2)
+                for (uint tk = 0; tk < 16; ++tk) {
                     float4 vv0 = float4(*(threadgroup const half4 *)(&sV[tk][d_off]));
                     float4 vv1 = float4(*(threadgroup const half4 *)(&sV[tk][d_off + 4]));
                     #pragma unroll
@@ -5860,6 +5858,20 @@ kernel void k_transpose_m4(
     X_T[c] = half4(v0, v1, v2, v3);
 }
 
+// Extract four weights per integer operation. Mask after shifting to remove
+// bits from adjacent bytes before combining the low and high planes.
+inline half4 unpack_q5x4(uchar4 low, uchar4 high, uint group) {
+    uint lo = (as_type<uint>(low) >> ((group & 1) * 4)) & 0x0f0f0f0fu;
+    uint hi = (as_type<uint>(high) >> group) & 0x01010101u;
+    return half4(as_type<uchar4>(lo | (hi << 4)));
+}
+
+inline half4 unpack_q6x4(uchar4 low, uchar4 high, uint group) {
+    uint lo = (as_type<uint>(low) >> ((group >> 1) * 4)) & 0x0f0f0f0fu;
+    uint hi = (as_type<uint>(high) >> (group * 2)) & 0x03030303u;
+    return half4(as_type<uchar4>(lo | (hi << 4))) - 32.0h;
+}
+
 // 2-row/SG Batched K-Quant MatMul for M <= 4: uses half4 X_T (half L1 traffic, 2x native M4 FP16 FMA, FP32 outer accum!)
 // Grid: ((rows + 3) / 4, 1, 1), TG: (64, 1, 1) -> 2 SGs/TG * 2 rows/SG = 4 rows/TG!
 kernel void k_matmul_kquant_m4(
@@ -5935,10 +5947,10 @@ kernel void k_matmul_kquant_m4(
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
                 uchar sh0 = uchar(pair * 2), sh1 = uchar(pair * 2 + 1);
-                half4 qlo0 = half4((qb0 & uchar4(0x0F)) | (((qh0 >> uchar4(sh0)) & uchar4(1)) << uchar4(4)));
-                half4 qhi0 = half4((qb0 >> uchar4(4))   | (((qh0 >> uchar4(sh1)) & uchar4(1)) << uchar4(4)));
-                half4 qlo1 = half4((qb1 & uchar4(0x0F)) | (((qh1 >> uchar4(sh0)) & uchar4(1)) << uchar4(4)));
-                half4 qhi1 = half4((qb1 >> uchar4(4))   | (((qh1 >> uchar4(sh1)) & uchar4(1)) << uchar4(4)));
+                half4 qlo0 = unpack_q5x4(qb0, qh0, sh0);
+                half4 qhi0 = unpack_q5x4(qb0, qh0, sh1);
+                half4 qlo1 = unpack_q5x4(qb1, qh1, sh0);
+                half4 qhi1 = unpack_q5x4(qb1, qh1, sh1);
                 uint kl = x_sb + pair * 64 + l8 * 4;
                 uint kh = kl + 32;
                 half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
@@ -5973,26 +5985,26 @@ kernel void k_matmul_kquant_m4(
                 uchar4 ql0_1 = uchar4(ql1p[l8]), ql1_1 = uchar4(ql1p[8 + l8]), qhb1 = uchar4(qh1p[l8]);
 
                 half4 x0 = X_T[xb + 0], x1 = X_T[xb + 1], x2 = X_T[xb + 2], x3 = X_T[xb + 3];
-                half4 q1_0 = half4(short4((ql0_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q1_1 = half4(short4((ql0_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q1_0 = unpack_q6x4(ql0_0, qhb0, 0);
+                half4 q1_1 = unpack_q6x4(ql0_1, qhb1, 0);
                 ba0 = fma(float4(fma(x0, q1_0.x, fma(x1, q1_0.y, fma(x2, q1_0.z, x3 * q1_0.w)))), float(sc0p[is_off + 0]), ba0);
                 ba1 = fma(float4(fma(x0, q1_1.x, fma(x1, q1_1.y, fma(x2, q1_1.z, x3 * q1_1.w)))), float(sc1p[is_off + 0]), ba1);
 
                 x0 = X_T[xb + 32]; x1 = X_T[xb + 33]; x2 = X_T[xb + 34]; x3 = X_T[xb + 35];
-                half4 q2_0 = half4(short4((ql1_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q2_1 = half4(short4((ql1_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q2_0 = unpack_q6x4(ql1_0, qhb0, 1);
+                half4 q2_1 = unpack_q6x4(ql1_1, qhb1, 1);
                 ba0 = fma(float4(fma(x0, q2_0.x, fma(x1, q2_0.y, fma(x2, q2_0.z, x3 * q2_0.w)))), float(sc0p[is_off + 2]), ba0);
                 ba1 = fma(float4(fma(x0, q2_1.x, fma(x1, q2_1.y, fma(x2, q2_1.z, x3 * q2_1.w)))), float(sc1p[is_off + 2]), ba1);
 
                 x0 = X_T[xb + 64]; x1 = X_T[xb + 65]; x2 = X_T[xb + 66]; x3 = X_T[xb + 67];
-                half4 q3_0 = half4(short4((ql0_0 >> uchar4(4))   | (((qhb0 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q3_1 = half4(short4((ql0_1 >> uchar4(4))   | (((qhb1 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q3_0 = unpack_q6x4(ql0_0, qhb0, 2);
+                half4 q3_1 = unpack_q6x4(ql0_1, qhb1, 2);
                 ba0 = fma(float4(fma(x0, q3_0.x, fma(x1, q3_0.y, fma(x2, q3_0.z, x3 * q3_0.w)))), float(sc0p[is_off + 4]), ba0);
                 ba1 = fma(float4(fma(x0, q3_1.x, fma(x1, q3_1.y, fma(x2, q3_1.z, x3 * q3_1.w)))), float(sc1p[is_off + 4]), ba1);
 
                 x0 = X_T[xb + 96]; x1 = X_T[xb + 97]; x2 = X_T[xb + 98]; x3 = X_T[xb + 99];
-                half4 q4_0 = half4(short4((ql1_0 >> uchar4(4))   | (((qhb0 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q4_1 = half4(short4((ql1_1 >> uchar4(4))   | (((qhb1 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q4_0 = unpack_q6x4(ql1_0, qhb0, 3);
+                half4 q4_1 = unpack_q6x4(ql1_1, qhb1, 3);
                 ba0 = fma(float4(fma(x0, q4_0.x, fma(x1, q4_0.y, fma(x2, q4_0.z, x3 * q4_0.w)))), float(sc0p[is_off + 6]), ba0);
                 ba1 = fma(float4(fma(x0, q4_1.x, fma(x1, q4_1.y, fma(x2, q4_1.z, x3 * q4_1.w)))), float(sc1p[is_off + 6]), ba1);
             }
@@ -6122,26 +6134,26 @@ kernel void k_matmul_hc_combine_m4(
                 uchar4 ql0_1 = uchar4(ql1p[l8]), ql1_1 = uchar4(ql1p[8 + l8]), qhb1 = uchar4(qh1p[l8]);
 
                 half4 x0 = X_T[xb + 0], x1 = X_T[xb + 1], x2 = X_T[xb + 2], x3 = X_T[xb + 3];
-                half4 q1_0 = half4(short4((ql0_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q1_1 = half4(short4((ql0_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q1_0 = unpack_q6x4(ql0_0, qhb0, 0);
+                half4 q1_1 = unpack_q6x4(ql0_1, qhb1, 0);
                 ba0 = fma(float4(fma(x0, q1_0.x, fma(x1, q1_0.y, fma(x2, q1_0.z, x3 * q1_0.w)))), float(sc0p[is_off + 0]), ba0);
                 ba1 = fma(float4(fma(x0, q1_1.x, fma(x1, q1_1.y, fma(x2, q1_1.z, x3 * q1_1.w)))), float(sc1p[is_off + 0]), ba1);
 
                 x0 = X_T[xb + 32]; x1 = X_T[xb + 33]; x2 = X_T[xb + 34]; x3 = X_T[xb + 35];
-                half4 q2_0 = half4(short4((ql1_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q2_1 = half4(short4((ql1_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q2_0 = unpack_q6x4(ql1_0, qhb0, 1);
+                half4 q2_1 = unpack_q6x4(ql1_1, qhb1, 1);
                 ba0 = fma(float4(fma(x0, q2_0.x, fma(x1, q2_0.y, fma(x2, q2_0.z, x3 * q2_0.w)))), float(sc0p[is_off + 2]), ba0);
                 ba1 = fma(float4(fma(x0, q2_1.x, fma(x1, q2_1.y, fma(x2, q2_1.z, x3 * q2_1.w)))), float(sc1p[is_off + 2]), ba1);
 
                 x0 = X_T[xb + 64]; x1 = X_T[xb + 65]; x2 = X_T[xb + 66]; x3 = X_T[xb + 67];
-                half4 q3_0 = half4(short4((ql0_0 >> uchar4(4))   | (((qhb0 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q3_1 = half4(short4((ql0_1 >> uchar4(4))   | (((qhb1 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q3_0 = unpack_q6x4(ql0_0, qhb0, 2);
+                half4 q3_1 = unpack_q6x4(ql0_1, qhb1, 2);
                 ba0 = fma(float4(fma(x0, q3_0.x, fma(x1, q3_0.y, fma(x2, q3_0.z, x3 * q3_0.w)))), float(sc0p[is_off + 4]), ba0);
                 ba1 = fma(float4(fma(x0, q3_1.x, fma(x1, q3_1.y, fma(x2, q3_1.z, x3 * q3_1.w)))), float(sc1p[is_off + 4]), ba1);
 
                 x0 = X_T[xb + 96]; x1 = X_T[xb + 97]; x2 = X_T[xb + 98]; x3 = X_T[xb + 99];
-                half4 q4_0 = half4(short4((ql1_0 >> uchar4(4))   | (((qhb0 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q4_1 = half4(short4((ql1_1 >> uchar4(4))   | (((qhb1 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q4_0 = unpack_q6x4(ql1_0, qhb0, 3);
+                half4 q4_1 = unpack_q6x4(ql1_1, qhb1, 3);
                 ba0 = fma(float4(fma(x0, q4_0.x, fma(x1, q4_0.y, fma(x2, q4_0.z, x3 * q4_0.w)))), float(sc0p[is_off + 6]), ba0);
                 ba1 = fma(float4(fma(x0, q4_1.x, fma(x1, q4_1.y, fma(x2, q4_1.z, x3 * q4_1.w)))), float(sc1p[is_off + 6]), ba1);
             }
@@ -6203,10 +6215,10 @@ kernel void k_matmul_hc_combine_m4(
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
                 uchar s_lo = uchar(pair * 2), s_hi = uchar(pair * 2 + 1);
-                half4 qlo0 = half4((qb0 & uchar4(0x0F)) | (((qh0 >> s_lo) & uchar4(1)) << uchar4(4)));
-                half4 qhi0 = half4((qb0 >> uchar4(4))   | (((qh0 >> s_hi) & uchar4(1)) << uchar4(4)));
-                half4 qlo1 = half4((qb1 & uchar4(0x0F)) | (((qh1 >> s_lo) & uchar4(1)) << uchar4(4)));
-                half4 qhi1 = half4((qb1 >> uchar4(4))   | (((qh1 >> s_hi) & uchar4(1)) << uchar4(4)));
+                half4 qlo0 = unpack_q5x4(qb0, qh0, s_lo);
+                half4 qhi0 = unpack_q5x4(qb0, qh0, s_hi);
+                half4 qlo1 = unpack_q5x4(qb1, qh1, s_lo);
+                half4 qhi1 = unpack_q5x4(qb1, qh1, s_hi);
                 uint kl = x_sb + pair * 64 + l8 * 4;
                 uint kh = kl + 32;
                 half4 x0 = X_T[kl + 0], x1 = X_T[kl + 1], x2 = X_T[kl + 2], x3 = X_T[kl + 3];
@@ -7573,34 +7585,6 @@ struct MoeSgmParams {
     uint exp_bytes;
 };
 
-// Adaptive BM=8 / BM=16 Fused Expert-Grouped Gate+Up+SiLU (FC_TYPE0 = gate_type, FC_TYPE1 = up_type)
-// Pre-gather cur[packed[s] >> 3] FP32 -> contiguous FP16 x_packed[s][n_embd] (aliased in buf_gdn_qkvz!)
-// Eliminates 16x redundant random FP32 gathers & FP32->FP16 casts inside k_moe_gate_up_sgm!
-// Grid: ((n_embd + 511) / 512, M * 8, 1), TG: (128, 1, 1)
-struct MoeGatherXParams {
-    uint n_embd;
-    uint total_slots;
-};
-
-kernel void k_moe_gather_x_f16(
-    device const float *cur       [[buffer(0)]], // [M][n_embd]
-    device const uint *packed     [[buffer(1)]], // [M*8]
-    device half *x_packed         [[buffer(2)]], // [M*8][n_embd]
-    constant MoeGatherXParams &p  [[buffer(3)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_index_in_threadgroup]]
-) {
-    uint s = tgid.y;
-    if (s >= p.total_slots) return;
-    uint tok = packed[s] >> 3;
-    uint d4 = tgid.x * 128 + tid;
-    if (d4 * 4 < p.n_embd) {
-        device const float4 *src = (device const float4 *)(cur + uint64_t(tok) * p.n_embd);
-        device half4 *dst = (device half4 *)(x_packed + uint64_t(s) * p.n_embd);
-        dst[d4] = half4(src[d4]);
-    }
-}
-
 // One 64-column tile: Gate and Up occupy 32 columns each; Down uses all 64.
 // Four SIMD groups split both axes when there are enough pairs of 8-row
 // blocks. Otherwise split only columns so no group computes extra rows.
@@ -7711,10 +7695,10 @@ inline void dispatch_moe_tile(threadgroup float *scratch, device const uchar *w,
 kernel void k_moe_gate_up_sgm(
     device const uchar *W_gate   [[buffer(0)]],
     device const uchar *W_up     [[buffer(1)]],
-    device const half *x_packed  [[buffer(2)]], // [M*8][n_embd] contiguous FP16
+    device const half *x_tokens  [[buffer(2)]], // [M][n_embd] one FP16 row per token
     device const uint *exp_cnt   [[buffer(3)]], // [256] (unused, kept for ABI)
     device const uint *exp_off   [[buffer(4)]], // [256]=total_tiles, [257+t*3]={e, off, cr}
-    device const uint *packed    [[buffer(5)]], // [M*8] (unused, kept for ABI)
+    device const uint *packed    [[buffer(5)]], // [M*8] original token/slot indices
     device half *moe_act_f16     [[buffer(6)]], // [M*8][n_ff] contiguous FP16
     constant QuantTables &tbl    [[buffer(7)]],
     constant MoeGateUpParams &p  [[buffer(8)]],
@@ -7744,8 +7728,10 @@ kernel void k_moe_gate_up_sgm(
                  : (W_gate + uint64_t(e) * p.exp_bytes_g + uint64_t(gn) * p.row_bytes_g))
         : W_gate;
 
-    bool mv = (row_local < cr);
-    device const half *x_row = mv ? (x_packed + uint64_t(off + row_local) * p.n_embd + half16 * 16) : x_packed;
+    // Resolve the token once per row before the K loop. Keep activations
+    // in expert order for Down, without materializing eight input copies.
+    uint token = row_local < cr ? packed[off + row_local] >> 3 : 0;
+    device const half *x_row = x_tokens + uint64_t(token) * p.n_embd + half16 * 16;
     MoeTile tile = {cr, off, n0, p.n_ff, p.n_embd >> 5};
     dispatch_moe_tile<true>(s_buf, w_row, x_row, tbl, is_up ? FC_TYPE1 : FC_TYPE0, row_valid,
                             tile, tid, sgitg, packed, moe_act_f16, nullptr);
@@ -10596,10 +10582,10 @@ kernel void k_dflash2_lm_shortlist_m4(
                 uchar4 qb0 = uchar4(ql0[pair * 8 + l8]);
                 uchar4 qb1 = uchar4(ql1[pair * 8 + l8]);
                 uchar sh0 = uchar(pair * 2), sh1 = uchar(pair * 2 + 1);
-                half4 qlo0 = half4((qb0 & uchar4(0x0F)) | (((qh0 >> uchar4(sh0)) & uchar4(1)) << uchar4(4)));
-                half4 qhi0 = half4((qb0 >> uchar4(4))   | (((qh0 >> uchar4(sh1)) & uchar4(1)) << uchar4(4)));
-                half4 qlo1 = half4((qb1 & uchar4(0x0F)) | (((qh1 >> uchar4(sh0)) & uchar4(1)) << uchar4(4)));
-                half4 qhi1 = half4((qb1 >> uchar4(4))   | (((qh1 >> uchar4(sh1)) & uchar4(1)) << uchar4(4)));
+                half4 qlo0 = unpack_q5x4(qb0, qh0, sh0);
+                half4 qhi0 = unpack_q5x4(qb0, qh0, sh1);
+                half4 qlo1 = unpack_q5x4(qb1, qh1, sh0);
+                half4 qhi1 = unpack_q5x4(qb1, qh1, sh1);
                 uint kl = x_sb + pair * 64 + l8 * 4;
                 uint kh = kl + 32;
 
@@ -10637,17 +10623,17 @@ kernel void k_dflash2_lm_shortlist_m4(
                     ba0 = fma(float4(fma(x0, (Q0).x, fma(x1, (Q0).y, fma(x2, (Q0).z, x3 * (Q0).w)))), float(sc0p[is_off + (SC_IDX)]), ba0); \
                     ba1 = fma(float4(fma(x0, (Q1).x, fma(x1, (Q1).y, fma(x2, (Q1).z, x3 * (Q1).w)))), float(sc1p[is_off + (SC_IDX)]), ba1); \
                 }
-                half4 q1_0 = half4(short4((ql0_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q1_1 = half4(short4((ql0_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(0)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q1_0 = unpack_q6x4(ql0_0, qhb0, 0);
+                half4 q1_1 = unpack_q6x4(ql0_1, qhb1, 0);
                 DF_Q6M4_STEP(xb + 0, q1_0, q1_1, 0);
-                half4 q2_0 = half4(short4((ql1_0 & uchar4(0x0F)) | (((qhb0 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q2_1 = half4(short4((ql1_1 & uchar4(0x0F)) | (((qhb1 >> uchar4(2)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q2_0 = unpack_q6x4(ql1_0, qhb0, 1);
+                half4 q2_1 = unpack_q6x4(ql1_1, qhb1, 1);
                 DF_Q6M4_STEP(xb + 32, q2_0, q2_1, 2);
-                half4 q3_0 = half4(short4((ql0_0 >> uchar4(4))   | (((qhb0 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q3_1 = half4(short4((ql0_1 >> uchar4(4))   | (((qhb1 >> uchar4(4)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q3_0 = unpack_q6x4(ql0_0, qhb0, 2);
+                half4 q3_1 = unpack_q6x4(ql0_1, qhb1, 2);
                 DF_Q6M4_STEP(xb + 64, q3_0, q3_1, 4);
-                half4 q4_0 = half4(short4((ql1_0 >> uchar4(4))   | (((qhb0 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
-                half4 q4_1 = half4(short4((ql1_1 >> uchar4(4))   | (((qhb1 >> uchar4(6)) & uchar4(3)) << uchar4(4))) - short4(32));
+                half4 q4_0 = unpack_q6x4(ql1_0, qhb0, 3);
+                half4 q4_1 = unpack_q6x4(ql1_1, qhb1, 3);
                 DF_Q6M4_STEP(xb + 96, q4_0, q4_1, 6);
                 #undef DF_Q6M4_STEP
             }

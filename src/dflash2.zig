@@ -808,10 +808,18 @@ pub const DFlash2Drafter = struct {
     }
 
     /// Defer committing `n_commit` accepted tokens from the most recent `forwardBatch`
-    /// so their tap ingestion runs fused inside the next `draftBlock` CommandBuffer (0 extra GPU sync!).
+    /// for the next draft or verification command buffer, without an extra GPU sync.
     pub fn queueCommit(self: *DFlash2Drafter, n_commit: usize, start_pos: usize) void {
         self.pending_tap_m = n_commit;
         self.pending_tap_pos = start_pos;
+    }
+
+    /// A history draft skips draftBlock. Consume the previous verified rows
+    /// in the verification command buffer before new taps overwrite staging.
+    pub fn encodePendingTaps(self: *DFlash2Drafter, enc: *anyopaque) void {
+        if (self.pending_tap_m == 0) return;
+        self.encodeIngestTaps(enc, self.pending_tap_m, self.pending_tap_pos);
+        self.pending_tap_m = 0;
     }
 
     const TransParams = extern struct { cols: u32, M: u32 };
@@ -900,11 +908,7 @@ pub const DFlash2Drafter = struct {
 
         const enc = c.mtl_enc_begin(self.ctx);
 
-        // 1. Fuse pending accepted taps from previous verify into DFlash2 FP16 KV ring!
-        if (self.pending_tap_m > 0) {
-            self.encodeIngestTaps(@ptrCast(enc), self.pending_tap_m, self.pending_tap_pos);
-            self.pending_tap_m = 0;
-        }
+        self.encodePendingTaps(@ptrCast(enc));
 
         const n_embd_u: u32 = @intCast(self.n_embd);
         const n_ff_u: u32 = @intCast(self.n_ff);

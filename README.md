@@ -39,16 +39,53 @@ On first launch, `airmind` detects your Mac's unified memory and downloads only 
 
 ## Why AirMind
 
-- **Single 2.7 MB Native Binary**: Written from scratch in Zig + custom Apple Metal shaders covering **18 GGML quant formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`), isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, and Q8_0 KV cache — 1 second to install, ~0.5 second cold start.
+- **Single native binary**: Written from scratch in Zig + custom Apple Metal shaders covering **18 GGML quant formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`), isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, and Q8_0 KV cache.
 - **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML & native SVG bar/line chart rendering, adaptive `Power · Auto / Max` thermal pacing, and safe read-only default with one-click `Write · On`).
 - **Concurrent Multi-Session Streaming (`ui` + `serve`)**: Fair FIFO quantum time-slicing (~250 ms decode slices) + 10 MiB lossless DFlash2 state checkpoints + tool-I/O GPU lock release let multiple browser tabs and parallel Claude Code subagents stream simultaneously (short queries cut in within ~0.2–0.6 s with <3% swap overhead and 0% single-session overhead).
 - **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
 - **Native Vision (`⌘V` / `Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the Web UI or terminal REPL, or send Anthropic `image` / OpenAI `image_url` payloads to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Fast, Long-Context & Lossless by Default**: Auto-tunes context (**24K / 64K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus lossless native Metal **DFlash2** block-diffusion speculative decoding (145K ASCII+CJK shortlist + fused draft kernels, ~35 fewer dispatches/cycle), reaching **~84% of real M4 Pro Prefill roofline (`898–902 tok/s`) and ~91% of Decode roofline (`116–124 tok/s`)**.
+- **Long contexts and speculative decoding**: Auto-tunes context (**24K / 64K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus native Metal **DFlash2** block-diffusion speculative decoding. The target verifies each candidate. See [performance](#performance) for measured speeds and output differences.
 
 ---
 
-## Performance (Qwen4-35B-A3B · `v0.4.0`)
+## Performance
+
+### Local three-build comparison
+
+Apple M4 Pro (48 GiB), Zig 0.17.1 ReleaseFast, GSQ-RCO-IQ3_XXS, DFlash2, greedy `chat --no-think`. Medians of three fresh processes per build after a warm-up, rotating build order. The [fixed suite](scripts/bench_suite.py) recorded matching stdout hashes and token counts across all 90 timed runs in these ten cases. Rates are wall-clock tok/s unless labeled GPU. Results are workload-specific, not a model quality assessment.
+
+| Case / metric | `ee333c3` | `09c5165` | This revision |
+| --- | ---: | ---: | ---: |
+| `startup` first output byte, default context (ms) | 823.42 | 450.06 | 453.41 |
+| `fixed` first output byte, 8192 context (ms) | 601.18 | 443.36 | 453.30 |
+| `p2k` prefill, 2048 input tokens | 746.71 | 901.72 | 948.35 |
+| `p2k` GPU prefill | 842.52 | 923.29 | 971.02 |
+| `python` decode | 116.39 | 130.29 | 132.94 |
+| `chinese` decode | 76.98 | 81.91 | 83.56 |
+| `yaml` decode | 119.44 | 131.33 | 133.10 |
+| `csv` decode | 58.51 | 139.78 | 141.83 |
+| `primes` decode | 64.69 | 149.24 | 150.84 |
+| `copy` decode, repeated Zig declarations | 100.53 | 138.84 | 159.37 |
+| `plain` Python decode, `--no-spec` | 63.48 | 63.67 | 63.12 |
+
+`startup` uses the CLI default (262144 allocated tokens in the original build, 256 for this request in both later builds). All other cases use `-c 8192`. Median peak RSS for `startup` fell from 3925 to 408 MiB, while `fixed` remained near 515 MiB and `p2k` grew from 871 to 1049 MiB with larger prefill chunks. RSS is not the total unified memory required by the model. These are warm-file-cache results, not cold disk startup or server throughput.
+
+**Output compatibility.** In additional single-round checks, `mixed` (Python with Chinese comments) differed from `ee333c3` with speculative decoding, but `mixed-plain` matched. The synthetic 8192-token prompt differed from `ee333c3` both with and without speculation (`p8k`, `p8k-plain`). `09c5165` and this revision agreed on all four cases and the fixed-seed `sample` case. Differing outputs are excluded from the comparison above. Disabling speculation does not reverse changes to sparse attention or prefill chunking.
+
+### Long-context checks and limitations
+
+Single runs of the current build using the suite's repeated-text inputs, not cross-build speed comparisons. The machine started Cool before each case; for 32K and above macOS thermal state was sampled about every two seconds. Warm periods are included here, **not** in the Cool-only medians above. Auto mode remained enabled.
+
+| Input tokens | Wall prefill (tok/s) | GPU prefill (tok/s) | First byte (s) | Output tokens | Decode (tok/s) | Observed state |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 8192 | 902.06 | 910.24 | 9.32 | 128 | 71.66 | Cool at endpoints |
+| 32768 | 840.38 | 901.83 | 39.85 | 89 | 92.13 | Cool |
+| 65536 | 842.70 | 847.47 | 78.06 | 21 | 91.33 | Cool to Warm |
+| 131072 | 822.63 | 826.66 | 159.78 | 128 | 69.91 | Cool to Warm |
+
+The 8K run used the suite's endpoint checks only. The 64K output ended after 21 tokens, so its decode rate is not a steady-state estimate. These tests check execution, not retrieval accuracy. A separate single-round comparison of the locally available `Uncensored-AD-IQ4_XS` variant matched `09c5165` on `python`, `plain`, `copy` and `p2k`. This is not a retest of UD-IQ4_XS or the 16 GiB presets.
+
+### Previously published Qwen4-35B-A3B v0.4.0 results
 
 | Hardware | Model & Context | Prefill | Decode | Repeat Startup |
 | --- | --- | ---: | ---: | ---: |
@@ -168,15 +205,30 @@ python3 scripts/bench_startup.py ./airmind-baseline ./zig-out/bin/airmind --roun
 
 This optional benchmark warms each binary once, alternates fresh processes, checks greedy output byte-for-byte, and reports median time to first output byte, wall/GPU prefill rates, and wall decode rate when available. It does not measure a cold disk cache. Pass `--model <path>` to pin the same weights and `--ctx 4096` to compare kernels with identical KV capacity. Without `--ctx`, compare first-byte latency as well as wall prefill: asynchronous weight preparation can overlap different amounts of initialization. `--check-power` samples macOS thermal state and Low Power Mode before and after each process and rejects a comparison if those readings change. It does not lock GPU clocks. Use `--rest 10` to leave ten seconds between processes.
 
+For a fixed regression suite on macOS (Python 3.9+, no pip packages), pass one or more binaries and the same local model directory. The example compares two builds. To test three, add a third binary before `--model`.
+
+```zsh
+python3 scripts/bench_suite.py ./airmind-baseline ./zig-out/bin/airmind \
+  --model ~/.airmind/models/GSQ-RCO-IQ3_XXS --rounds 3 --rest 1 \
+  --cases startup fixed python chinese yaml csv primes copy plain p2k \
+  --csv results.csv
+```
+
+The suite warms each binary once, rotates launch order and requires Cool thermal state with Low Power Mode off before and after each process. A power change stops the run; rerun that case after cooling. Use a new CSV filename each time. The CSV contains the measured token counts, first-byte latency, wall/GPU prefill, wall decode, peak process RSS (not total Metal memory), history-draft cycles and SHA-256 of stdout. Cases with differing output or token counts are marked `comparable=False` and excluded from median reporting. The suite exits nonzero after completing the remaining cases. Speculative cases require the local DFlash2 weights. Use `--cases mixed mixed-plain sample p8k p8k-plain` to check output sensitivity; `--cases p8k p32k p64k p128k` selects long synthetic inputs, which can take several minutes and trigger thermal pacing. See `--help` for all cases.
+
 For resident models, AirMind primes the independent GGUF weight regions on separate Metal queues during initialization. The first compute encoder waits for those reads to finish. This targets time to first output, not steady-state generation speed; it does not apply to the NVMe expert streaming path.
 
 For prefill, use a long `--prompt` and a small generation budget (e.g. `--tokens 8`). On Macs with at least 48 GiB RAM and sufficient Metal working-set headroom, resident models can process up to 2,048 tokens per chunk. Auto mode caps warm runs at 1,024 and hot runs at 512. Smaller machines and streamed models retain their previous maximum chunk sizes. `chat` does not include the interactive session's thermal sleep time.
 
-During resident-model prefill, the grouped MoE Gate+Up and Down kernels choose an 8–64 row matrix tile in steps of eight for each expert's work. This limits padding to seven rows without dropping routed tokens. Benchmark both code and repetitive text: the mix of tile sizes depends on how the router distributes tokens across experts.
+During resident-model prefill, the grouped MoE Gate+Up and Down kernels choose an 8–64 row matrix tile in steps of eight for each expert's work. This limits padding to seven rows without dropping routed tokens. Gate+Up looks up the original token for each expert slot and reads a single FP16 input row per token, reusing the HC output when available. Only the resulting expert activations are stored in expert order. `--profile` reports full and partial 64-row tiles, peak per-layer expert load and rows routed to experts with at least 128 rows in one layer. Benchmark both code and repetitive text: the mix of tile sizes depends on how the router distributes tokens across experts.
 
 During batched verification, adjacent tokens (0/1, 2/3, …) that select the same expert can share the Gate+Up weight reads. This applies to matching IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or IQ1_M gate and up projections on the resident path. Each token keeps its own router slot and FP32 activation. `--profile` reports adjacent-token routing overlap across **all** formats; this is an upper bound on the matches that can use this optimization, not a bandwidth measurement.
 
+On macOS 26+ with MPP and FP16 scratch, prefill batches of at least 128 tokens can use paired HC kernels for the 2048-wide, four-stream, rank-256 layout. HC Down writes the FP16 input to HC Up directly, keeping the four injection channels in FP32. HC Up sums the gated streams in order and writes both FP32 and FP16 outputs without staging a full weighted tensor. If either kernel is unavailable, both projections use the original path.
+
 For four-token verification with a Q8_0 HC Up projection, HC Down writes the low-rank FP32 activations in `[channel][token]` order. HC Up consumes them directly, without an extra transpose dispatch. The residual injection buffer and other batch sizes keep their token-major layout.
+
+With DFlash2 enabled, greedy decoding can reuse a continuation when the last 24 generated tokens exactly match a span in the latest 4,096 committed tokens, including copied prompt text. If the two most recent complete matches disagree, AirMind uses the neural drafter instead. The target still verifies every candidate. Sampled decoding does not use this shortcut. `chat` reports `History drafts` on stderr when used; the verification time then includes the pending DFlash2 KV updates for those cycles.
 
 DFlash2 uses its normal ASCII/CJK shortlist for general text. During greedy decoding, when the last 16 generated tokens consist only of recognized digits and separators with at least eight digits, the drafter searches the first 8,192 candidates. It proposes two tokens for harder numeric runs and three for predictable ones. The target still verifies over its full vocabulary. Sampling and prompt text do not trigger this shortcut.
 

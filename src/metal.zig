@@ -348,7 +348,6 @@ const BatchShExpParams = extern struct { n_embd: u32, n_ff: u32, row_bytes_g: u3
 const TransParams = extern struct { cols: u32, M: u32 };
 const SgmGemmParams = extern struct { cols: u32, rows: u32, row_bytes: u32, M: u32, extra0: u32, extra1: u32 };
 const MoeGroupParams = extern struct { M: u32, n_expert: u32, k_used: u32 };
-const MoeGatherXParams = extern struct { n_embd: u32, total_slots: u32 };
 const MoeDownGroupParams = extern struct { n_ff: u32, n_embd: u32, row_bytes_d: u32, exp_bytes_d: u32 };
 const MoeSgmParams = extern struct { cols: u32, rows: u32, row_bytes: u32, exp_bytes: u32 };
 const DequantF16Params = extern struct { cols: u32, rows: u32, row_bytes: u32 };
@@ -658,12 +657,13 @@ pub const MetalEngine = struct {
     p_moe_shexp_gu_m4: *c.MtlPipe,
     p_hc_norm_trans_m4: *c.MtlPipe,
     p_f16_matmul_m4: *c.MtlPipe,
-    p_moe_gather_x_f16: *c.MtlPipe,
     p_moe_reduce_hc_grp: *c.MtlPipe,
     p_silu_mul_b: *c.MtlPipe,
     p_hc_sigmoid_mean_b: *c.MtlPipe,
     p_hc_norm_f16_prefill: *c.MtlPipe,
     p_hc_sum4_f16_b: *c.MtlPipe,
+    p_hc_down_mpp: ?*c.MtlPipe,
+    p_hc_up_sum4_mpp: ?*c.MtlPipe,
 
     pub fn init(allocator: Allocator, model: *const gguf.GgufModel, cfg: qwen4.Config, max_ctx: usize, enable_mtp_req: bool, prefill_hint: usize, cache_mb_override: usize) !MetalEngine {
         const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.MetalInitFailed;
@@ -1151,7 +1151,7 @@ pub const MetalEngine = struct {
         else
             try allocZeroed(ctx, 4);
         // GDN and QSA are mutually exclusive in a layer. MoE runs only after
-        // attention and consumes gathered inputs before producing slot outputs.
+        // attention and consumes token inputs before producing slot outputs.
         // Reuse these three buffers on the serial encoder, never the KV, recurrent
         // state or rollback banks. The GDN fields own the allocations.
         const q_dim = cfg.n_head * cfg.head_dim;
@@ -1161,6 +1161,7 @@ pub const MetalEngine = struct {
         errdefer c.mtl_buf_free(conv_scratch);
         const gate_scratch = try allocZeroed(ctx, prefill_cap * @max(val_dim, q_dim) * 4);
         errdefer c.mtl_buf_free(gate_scratch);
+        const use_mpp_hc = use_f16_scratch and cfg.n_embd == 2048 and cfg.hc_mult == 4 and cfg.hc_low_rank == 256;
         var eng: MetalEngine = .{
             .allocator = allocator,
             .ctx = ctx,
@@ -1327,11 +1328,12 @@ pub const MetalEngine = struct {
             .p_moe_shexp_gu_m4 = try makePipe(ctx, "k_moe_shexp_gate_up_m4"),
             .p_hc_norm_trans_m4 = try makePipe(ctx, "k_hc_norm_trans_m4"),
             .p_f16_matmul_m4 = try makePipe(ctx, "k_f16_matmul_m4"),
-            .p_moe_gather_x_f16 = try makePipe(ctx, "k_moe_gather_x_f16"),
             .p_moe_reduce_hc_grp = try makePipe(ctx, "k_moe_reduce_hc_grouped"),
             .p_silu_mul_b = try makePipe(ctx, "k_silu_mul_batch"),
             .p_hc_sigmoid_mean_b = try makePipe(ctx, "k_hc_sigmoid_mean_batch"),
             .p_hc_norm_f16_prefill = try makePipe(ctx, "k_hc_norm_f16_prefill"),
+            .p_hc_down_mpp = if (use_mpp_hc) c.mtl_pipe_create(ctx, "k_hc_down_mpp") else null,
+            .p_hc_up_sum4_mpp = if (use_mpp_hc) c.mtl_pipe_create(ctx, "k_hc_up_sum4_mpp") else null,
             .p_hc_sum4_f16_b = try makePipe(ctx, "k_hc_sum4_f16_batch"),
         };
         eng.precompilePipelines();
@@ -1954,12 +1956,13 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_moe_shexp_gu_m4);
         c.mtl_pipe_free(self.p_hc_norm_trans_m4);
         c.mtl_pipe_free(self.p_f16_matmul_m4);
-        c.mtl_pipe_free(self.p_moe_gather_x_f16);
         c.mtl_pipe_free(self.p_moe_reduce_hc_grp);
         c.mtl_pipe_free(self.p_silu_mul_b);
         c.mtl_pipe_free(self.p_hc_sigmoid_mean_b);
         c.mtl_pipe_free(self.p_hc_norm_f16_prefill);
         c.mtl_pipe_free(self.p_hc_sum4_f16_b);
+        if (self.p_hc_down_mpp) |pipe| c.mtl_pipe_free(pipe);
+        if (self.p_hc_up_sum4_mpp) |pipe| c.mtl_pipe_free(pipe);
 
         c.mtl_buf_free(self.buf_mtp_tok_emb);
         c.mtl_buf_free(self.buf_mtp_eh);
@@ -2069,6 +2072,20 @@ pub const MetalEngine = struct {
         unique_experts: usize = 0,
         adjacent_matches: usize = 0,
         expert_slots: usize = 0,
+        hot_rows: usize = 0,
+        max_expert_rows: usize = 0,
+        full_tiles: usize = 0,
+        partial_tiles: usize = 0,
+
+        fn recordExpertLoads(self: *ProfileBreakdown, counts: []const u32) void {
+            for (counts) |count| {
+                self.expert_slots += count;
+                self.max_expert_rows = @max(self.max_expert_rows, count);
+                if (count >= 128) self.hot_rows += count;
+                self.full_tiles += count / 64;
+                if (count % 64 != 0) self.partial_tiles += 1;
+            }
+        }
     };
 
     pub fn profilePrefill(self: *MetalEngine, tokens: []const u32) !ProfileBreakdown {
@@ -2127,7 +2144,7 @@ pub const MetalEngine = struct {
                     const grp = BatchGdnRecParams{ .S = @intCast(cfg.ssm_state_size), .H_k = @intCast(cfg.ssm_n_k_heads), .H_v = @intCast(cfg.ssm_n_v_heads), .key_dim = key_dim, .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .M = M_u, .write_out = 1, .eps = cfg.rms_eps };
                     const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                     const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
-                    c.mtl_enc_run(e, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
+                    encodeGdnRecurrence(e, self.p_gdn_rec_b, &rbufs, &roffs, grp);
                     self.encodeGdnGate(e, lg, grp, self.buf_gdn_qkvz, 0, self.usesHalfInput(lg.gdn_ssm_out, M_u));
                     pb.gdn_rec_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
                 }
@@ -2156,14 +2173,15 @@ pub const MetalEngine = struct {
                     pb.qsa_attn_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
                 }
             }
-            {
+            const half_ready = hc: {
                 const e = c.mtl_enc_begin(self.ctx);
-                self.encodeHcMixSgm(e, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u);
+                const ready = self.encodeHcMixSgmAt(e, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u, 0);
                 pb.hc_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
+                break :hc ready;
+            };
             {
                 const e = c.mtl_enc_begin(self.ctx);
-                self.encodeSgmGemmOpt(e, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
+                self.encodeSgmGemmOpt(e, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
                 const mtp = MoeTopkParams{ .n_expert = @intCast(cfg.n_expert), .n_expert_used = @intCast(cfg.n_expert_used), .n_embd = n_embd_u };
                 const bufs = [_]*c.MtlBuf{ self.buf_moe_router, self.buf_f32, self.buf_cur, self.buf_moe_top_idx, self.buf_moe_top_w, self.buf_moe_sh_gate };
                 const offs = [_]u64{ 0, lg.moe_gate_inp_shexp, 0, 0, 0, 0 };
@@ -2173,25 +2191,13 @@ pub const MetalEngine = struct {
                 const goffs = [_]u64{ 0, 0, 0, 0 };
                 c.mtl_enc_run(e, self.p_moe_group_experts, &gbufs, &goffs, 4, &gp, @sizeOf(MoeGroupParams), 1, 1, 1, 256, 1, 1);
                 pb.moe_router_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
+                // This readback is only in --profile, after the existing timing fence.
+                const counts: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_moe_exp_cnt)));
+                pb.recordExpertLoads(counts[0..cfg.n_expert]);
             }
             {
                 const e = c.mtl_enc_begin(self.ctx);
-                const gxp = MoeGatherXParams{ .n_embd = n_embd_u, .total_slots = M_u * @as(u32, @intCast(cfg.n_expert_used)) };
-                const gxbufs = [_]*c.MtlBuf{ self.buf_cur, self.buf_moe_packed, self.buf_gdn_qkvz };
-                const gxoffs = [_]u64{ 0, 0, 0 };
-                c.mtl_enc_run(e, self.p_moe_gather_x_f16, &gxbufs, &gxoffs, 3, &gxp, @sizeOf(MoeGatherXParams), (n_embd_u + 511) / 512, gxp.total_slots, 1, 128, 1, 1);
-
-                const mgup = MoeGateUpParams{
-                    .n_embd = n_embd_u, .n_ff = @intCast(cfg.n_ff_exp),
-                    .row_bytes_g = lg.moe_gate_exps.row_bytes, .row_bytes_u = lg.moe_up_exps.row_bytes,
-                    .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes,
-                    .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type),
-                };
-                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
-                const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
-                const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_gdn_qkvz, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
-                const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, max_tiles, 1, 128, 1, 1);
+                self.encodeRoutedGateUp(e, lg, M_u, half_ready);
                 pb.moe_gate_up_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
             }
             {
@@ -2206,8 +2212,8 @@ pub const MetalEngine = struct {
             }
             {
                 const e = c.mtl_enc_begin(self.ctx);
-                self.encodeSgmGemmOpt(e, lg.moe_gate_shexp, self.buf_cur, 0, self.buf_moe_sh_act, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
-                self.encodeSgmGemmOpt(e, lg.moe_up_shexp, self.buf_cur, 0, self.buf_moe_sh_up, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
+                self.encodeSgmGemmOpt(e, lg.moe_gate_shexp, self.buf_cur, 0, self.buf_moe_sh_act, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
+                self.encodeSgmGemmOpt(e, lg.moe_up_shexp, self.buf_cur, 0, self.buf_moe_sh_up, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
                 const smp = SiluMulParams{ .n_ff = @intCast(cfg.n_ff_shexp), .M = M_u };
                 const bufs = [_]*c.MtlBuf{ self.buf_moe_sh_act, self.buf_moe_sh_up };
                 const offs = [_]u64{ 0, 0 };
@@ -3349,7 +3355,7 @@ pub const MetalEngine = struct {
             const grp = BatchGdnRecParams{ .S = @intCast(cfg.ssm_state_size), .H_k = @intCast(cfg.ssm_n_k_heads), .H_v = @intCast(cfg.ssm_n_v_heads), .key_dim = key_dim, .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .M = M_u, .write_out = 1, .eps = cfg.rms_eps };
             const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, ssm_src, ssm_dst, self.buf_gdn_attn_out };
             const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
-            c.mtl_enc_run(enc, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
+            encodeGdnRecurrence(enc, self.p_gdn_rec_b, &rbufs, &roffs, grp);
             if (state_only) return;
             self.encodeGdnGate(enc, lg, grp, self.buf_gdn_qkvz, 0, self.usesHalfInput(lg.gdn_ssm_out, M_u));
 
@@ -3403,16 +3409,41 @@ pub const MetalEngine = struct {
         self.encodePrefillFfn(enc_ptr, gpu_s_acc, il, output_rows, residual_offset);
     }
 
+    fn encodeRoutedGateUp(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LayerGpu, M_u: u32, half_ready: bool) void {
+        const cfg = &self.cfg;
+        const n_embd_u: u32 = @intCast(cfg.n_embd);
+        // Small batches may not have FP16 GEMM scratch. Convert each token
+        // once into the idle projection buffer before it becomes Down output.
+        const input = if (half_ready) self.buf_x_f16 else self.buf_gdn_qkvz;
+        if (!half_ready) {
+            const cp = F32ToF16Params{ .count4 = M_u * n_embd_u / 4 };
+            const cast_bufs = [_]*c.MtlBuf{ self.buf_cur, input };
+            const cast_offs = [_]u64{ 0, 0 };
+            c.mtl_enc_run(enc, self.p_f32_to_f16, &cast_bufs, &cast_offs, 2, &cp, @sizeOf(F32ToF16Params), (cp.count4 + 255) / 256, 1, 1, 256, 1, 1);
+        }
+        const mgup = MoeGateUpParams{
+            .n_embd = n_embd_u, .n_ff = @intCast(cfg.n_ff_exp),
+            .row_bytes_g = lg.moe_gate_exps.row_bytes, .row_bytes_u = lg.moe_up_exps.row_bytes,
+            .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes,
+            .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type),
+        };
+        const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
+        const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
+        const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, input, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
+        const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
+        c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, max_tiles, 1, 128, 1, 1);
+    }
+
     fn encodePrefillFfn(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, M_u: u32, residual_offset: u64) void {
         const enc = enc_ptr.*;
         const cfg = &self.cfg;
         const lg = &self.layers[il];
         const n_embd_u: u32 = @intCast(cfg.n_embd);
         // FFN HC mix via hardware simdgroup_matrix!
-        self.encodeHcMixSgmAt(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u, residual_offset);
+        const half_ready = self.encodeHcMixSgmAt(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u, residual_offset);
 
         // MoE Router via hardware simdgroup_matrix!
-        self.encodeSgmGemmOpt(enc, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
+        self.encodeSgmGemmOpt(enc, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
 
         {
             const mtp = MoeTopkParams{ .n_expert = @intCast(cfg.n_expert), .n_expert_used = @intCast(cfg.n_expert_used), .n_embd = n_embd_u };
@@ -3430,8 +3461,10 @@ pub const MetalEngine = struct {
                 const offs = [_]u64{ 0, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_moe_group_experts, &bufs, &offs, 4, &gp, @sizeOf(MoeGroupParams), 1, 1, 1, 256, 1, 1);
             }
-            self.encodeSgmGemmOpt(enc, lg.moe_gate_shexp, self.buf_cur, 0, self.buf_moe_sh_act, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
-            self.encodeSgmGemmOpt(enc, lg.moe_up_shexp, self.buf_cur, 0, self.buf_moe_sh_up, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
+            // Shared Down reuses buf_x_f16, so consume the router input first.
+            self.encodeRoutedGateUp(enc, lg, M_u, half_ready);
+            self.encodeSgmGemmOpt(enc, lg.moe_gate_shexp, self.buf_cur, 0, self.buf_moe_sh_act, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
+            self.encodeSgmGemmOpt(enc, lg.moe_up_shexp, self.buf_cur, 0, self.buf_moe_sh_up, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, half_ready);
             {
                 const smp = SiluMulParams{ .n_ff = @intCast(cfg.n_ff_shexp), .M = M_u };
                 const bufs = [_]*c.MtlBuf{ self.buf_moe_sh_act, self.buf_moe_sh_up };
@@ -3439,25 +3472,6 @@ pub const MetalEngine = struct {
                 c.mtl_enc_run(enc, self.p_silu_mul_b, &bufs, &offs, 2, &smp, @sizeOf(SiluMulParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 255) / 256, M_u, 1, 256, 1, 1);
             }
             self.encodeSgmGemm(enc, lg.moe_down_shexp, self.buf_moe_sh_act, 0, self.buf_moe_sh_down, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
-
-            {
-                const gxp = MoeGatherXParams{ .n_embd = n_embd_u, .total_slots = M_u * @as(u32, @intCast(cfg.n_expert_used)) };
-                const gxbufs = [_]*c.MtlBuf{ self.buf_cur, self.buf_moe_packed, self.buf_gdn_qkvz };
-                const gxoffs = [_]u64{ 0, 0, 0 };
-                c.mtl_enc_run(enc, self.p_moe_gather_x_f16, &gxbufs, &gxoffs, 3, &gxp, @sizeOf(MoeGatherXParams), (n_embd_u + 511) / 512, gxp.total_slots, 1, 128, 1, 1);
-
-                const mgup = MoeGateUpParams{
-                    .n_embd = n_embd_u, .n_ff = @intCast(cfg.n_ff_exp),
-                    .row_bytes_g = lg.moe_gate_exps.row_bytes, .row_bytes_u = lg.moe_up_exps.row_bytes,
-                    .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes,
-                    .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type),
-                };
-                const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
-                const pipe = self.getSpecPipe(PipeKind.moe_gate_up_sgm, mgup.type_g, mgup.type_u);
-                const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_gdn_qkvz, self.buf_moe_exp_cnt, self.buf_moe_exp_off, self.buf_moe_packed, self.buf_moe_act, self.buf_tables };
-                const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, pipe, &bufs, &offs, 8, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 31) / 32, max_tiles, 1, 128, 1, 1);
-            }
 
             {
                 const max_tiles: u32 = @min(M_u * @as(u32, @intCast(cfg.n_expert_used)), @as(u32, @intCast(cfg.n_expert)) + (M_u * @as(u32, @intCast(cfg.n_expert_used))) / 64);
@@ -3669,11 +3683,34 @@ pub const MetalEngine = struct {
         return w.ggml_type == .f16 or w.ggml_type == .q8_0 or @as(usize, w.rows) * w.cols * 2 <= self.buf_w_f16_bytes;
     }
 
+    fn encodeGdnRecurrence(enc: *c.MtlEnc, pipe: *c.MtlPipe, bufs: *const [9]*c.MtlBuf, offsets: *const [9]u64, params: BatchGdnRecParams) void {
+        // Four lanes per column, 16 columns per group, 128 columns per head.
+        c.mtl_enc_run(enc, pipe, bufs, offsets, 9, &params, @sizeOf(BatchGdnRecParams), params.H_v, 8, 1, 64, 1, 1);
+    }
+
     fn encodeGdnGate(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LayerGpu, grp: BatchGdnRecParams, qkvz: *c.MtlBuf, offset: u64, to_half: bool) void {
         const gp = GdnGateParams{ .heads = grp.H_v, .conv_dim = grp.conv_dim, .qkvz_stride = grp.qkvz_stride, .eps = grp.eps, .to_half = @intFromBool(to_half) };
         const bufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, qkvz, self.buf_f32, self.buf_x_f16 };
         const offs = [_]u64{ 0, offset, lg.gdn_ssm_norm, 0 };
         c.mtl_enc_run(enc, self.p_gdn_norm_gate_b, &bufs, &offs, 4, &gp, @sizeOf(GdnGateParams), grp.H_v, grp.M, 1, 128, 1, 1);
+    }
+
+    // Use the native F16 view or dequantize once into GEMM scratch.
+    fn encodeHalfWeights(self: *MetalEngine, enc: *c.MtlEnc, w: GpuTensor) struct { buf: *c.MtlBuf, offset: u64 } {
+        if (w.ggml_type == .f16) return .{ .buf = w.buf, .offset = w.offset };
+        const gt = @intFromEnum(w.ggml_type);
+        const dp = DequantF16Params{ .cols = w.cols, .rows = w.rows, .row_bytes = w.row_bytes };
+        const dpipe = self.getSpecPipe(PipeKind.dequant_f16, gt, 0);
+        const dbufs = [_]*c.MtlBuf{ w.buf, self.buf_w_f16, self.buf_tables };
+        const doffs = [_]u64{ w.offset, 0, 0 };
+        const n_h16: u32 = w.cols >> 4;
+        if (n_h16 >= 128) {
+            c.mtl_enc_run(enc, dpipe, &dbufs, &doffs, 3, &dp, @sizeOf(DequantF16Params), (n_h16 + 127) / 128, w.rows, 1, 128, 1, 1);
+        } else {
+            const rows_per_tg: u32 = 128 / n_h16;
+            c.mtl_enc_run(enc, dpipe, &dbufs, &doffs, 3, &dp, @sizeOf(DequantF16Params), 1, (w.rows + rows_per_tg - 1) / rows_per_tg, 1, 128, 1, 1);
+        }
+        return .{ .buf = self.buf_w_f16, .offset = 0 };
     }
 
     fn encodeSgmGemmOpt(
@@ -3719,25 +3756,7 @@ pub const MetalEngine = struct {
             return;
         }
         if (half_input) {
-            // 1. Dequantize W ONCE into private FP16 buffer (SKIPPED if W is already native FP16, e.g. repacked MoE routers!)
-            var w_src_buf = self.buf_w_f16;
-            var w_src_off: u64 = 0;
-            if (gt == 1) {
-                w_src_buf = w.buf;
-                w_src_off = w.offset;
-            } else {
-                const dp = DequantF16Params{ .cols = w.cols, .rows = w.rows, .row_bytes = w.row_bytes };
-                const dpipe = self.getSpecPipe(PipeKind.dequant_f16, gt, 0);
-                const dbufs = [_]*c.MtlBuf{ w.buf, self.buf_w_f16, self.buf_tables };
-                const doffs = [_]u64{ w.offset, 0, 0 };
-                const n_h16: u32 = w.cols >> 4;
-                if (n_h16 >= 128) {
-                    c.mtl_enc_run(enc, dpipe, &dbufs, &doffs, 3, &dp, @sizeOf(DequantF16Params), (n_h16 + 127) / 128, w.rows, 1, 128, 1, 1);
-                } else {
-                    const rows_per_tg: u32 = 128 / n_h16;
-                    c.mtl_enc_run(enc, dpipe, &dbufs, &doffs, 3, &dp, @sizeOf(DequantF16Params), 1, (w.rows + rows_per_tg - 1) / rows_per_tg, 1, 128, 1, 1);
-                }
-            }
+            const weights = self.encodeHalfWeights(enc, w);
 
             // 2. Convert X[M, K] FP32 -> FP16 once (skipped if buf_x_f16 already holds X!)
             if (!x_f16_ready) {
@@ -3750,8 +3769,8 @@ pub const MetalEngine = struct {
 
             // 3. Padded 4-SG BM=64xBN=64 FP16 simdgroup_matrix (or Apple MPP matmul2d on macOS 26+) GEMM!
             const gpipe = self.getSpecPipe(PipeKind.gemm_f16_sgm, 0, epilogue);
-            const gbufs = [_]*c.MtlBuf{ w_src_buf, self.buf_x_f16, y_buf, aux_buf };
-            const goffs = [_]u64{ w_src_off, 0, y_off, aux_off };
+            const gbufs = [_]*c.MtlBuf{ weights.buf, self.buf_x_f16, y_buf, aux_buf };
+            const goffs = [_]u64{ weights.offset, 0, y_off, aux_off };
             c.mtl_enc_run(enc, gpipe, &gbufs, &goffs, 4, &p, @sizeOf(SgmGemmParams), (M + 63) / 64, (w.rows + 63) / 64, 1, 128, 1, 1);
             return;
         }
@@ -3781,10 +3800,10 @@ pub const MetalEngine = struct {
     }
 
     fn encodeHcMixSgm(self: *MetalEngine, enc: *c.MtlEnc, norm_off: u64, down_w: GpuTensor, up_w: GpuTensor, M: u32) void {
-        self.encodeHcMixSgmAt(enc, norm_off, down_w, up_w, M, 0);
+        _ = self.encodeHcMixSgmAt(enc, norm_off, down_w, up_w, M, 0);
     }
 
-    fn encodeHcMixSgmAt(self: *MetalEngine, enc: *c.MtlEnc, norm_off: u64, down_w: GpuTensor, up_w: GpuTensor, M: u32, residual_offset: u64) void {
+    fn encodeHcMixSgmAt(self: *MetalEngine, enc: *c.MtlEnc, norm_off: u64, down_w: GpuTensor, up_w: GpuTensor, M: u32, residual_offset: u64) bool {
         const n_embd: u32 = @intCast(self.cfg.n_embd);
         const hc_mult: u32 = @intCast(self.cfg.hc_mult);
         const hc_lr: u32 = @intCast(self.cfg.hc_low_rank);
@@ -3799,6 +3818,22 @@ pub const MetalEngine = struct {
             const noffs = [_]u64{ residual_offset, norm_off, 0, 0 };
             c.mtl_enc_run(enc, self.p_hc_norm_f16_prefill, &nbufs, &noffs, 4, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
 
+            // These kernels share a half low-rank buffer. Select them together:
+            // the generic path below stores float and converts before Up.
+            if (self.p_hc_down_mpp != null and self.p_hc_up_sum4_mpp != null and
+                down_w.cols == 8192 and down_w.rows == 260 and up_w.cols == 256 and up_w.rows == 8192)
+            {
+                const down = self.encodeHalfWeights(enc, down_w);
+                const db = [_]*c.MtlBuf{ down.buf, self.buf_x_f16, self.buf_hc_lo, self.buf_hc_inject };
+                const doff = [_]u64{ down.offset, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_hc_down_mpp.?, &db, &doff, 4, &M, @sizeOf(u32), (M + 63) / 64, 17, 1, 64, 1, 1);
+                const up = self.encodeHalfWeights(enc, up_w);
+                const ub = [_]*c.MtlBuf{ up.buf, self.buf_hc_lo, self.buf_cur, self.buf_xn_hc, self.buf_x_f16 };
+                const uoff = [_]u64{ up.offset, 0, 0, 0, 0 };
+                c.mtl_enc_run(enc, self.p_hc_up_sum4_mpp.?, &ub, &uoff, 5, &M, @sizeOf(u32), (M + 31) / 32, n_embd / 32, 1, 64, 1, 1);
+                return true;
+            }
+
             // 2. HC down: reads buf_x_f16 directly (already populated by k_hc_norm_f16_prefill!)
             self.encodeSgmGemmOpt(enc, down_w, self.buf_xn_hc, 0, self.buf_hc_lo, 0, self.buf_hc_inject, 0, M, 2, hc_lr, hc_mult, true);
 
@@ -3810,7 +3845,7 @@ pub const MetalEngine = struct {
             const mbufs = [_]*c.MtlBuf{ self.buf_moe_slot_down, self.buf_cur, self.buf_x_f16 };
             const moffs = [_]u64{ 0, 0, 0 };
             c.mtl_enc_run(enc, self.p_hc_sum4_f16_b, &mbufs, &moffs, 3, &mp, @sizeOf(HcMeanParams), (n_embd + 255) / 256, M, 1, 256, 1, 1);
-            return;
+            return true;
         }
 
         const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
@@ -3827,6 +3862,7 @@ pub const MetalEngine = struct {
         const mbufs = [_]*c.MtlBuf{ self.buf_moe_slot_down, self.buf_xn_hc, self.buf_cur };
         const moffs = [_]u64{ 0, 0, 0 };
         c.mtl_enc_run(enc, self.p_hc_sigmoid_mean_b, &mbufs, &moffs, 3, &mp, @sizeOf(HcMeanParams), (n_embd + 255) / 256, M, 1, 256, 1, 1);
+        return false;
     }
 
     const LogitsMode = enum { none, last_only, all };
@@ -3905,6 +3941,9 @@ pub const MetalEngine = struct {
         }
 
         var enc = c.mtl_enc_begin(self.ctx);
+        if (logits_mode == .all) {
+            if (self.dflash2) |*df| df.encodePendingTaps(@ptrCast(enc));
+        }
         var gpu_s: f64 = 0.0;
         const M_u: u32 = @intCast(M);
         const n_embd_u: u32 = @intCast(n_embd);
@@ -4001,7 +4040,7 @@ pub const MetalEngine = struct {
                 };
                 const rbufs = [_]*c.MtlBuf{ self.buf_save_gdn_conv_out, self.buf_save_gdn_qkvz, self.buf_save_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                 const roffs = [_]u64{ save_conv_off, save_qkvz_off, save_ba_off, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
-                c.mtl_enc_run(enc, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
+                encodeGdnRecurrence(enc, self.p_gdn_rec_b, &rbufs, &roffs, grp);
                 self.encodeGdnGate(enc, lg, grp, self.buf_save_gdn_qkvz, save_qkvz_off, false);
                 if (profiling) self.endProfileSection(&enc, &pb.gdn_rec_ms);
 
@@ -4353,7 +4392,7 @@ pub const MetalEngine = struct {
                 };
                 const rbufs = [_]*c.MtlBuf{ self.buf_save_gdn_conv_out, self.buf_save_gdn_qkvz, self.buf_save_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                 const roffs = [_]u64{ save_conv_off, save_qkvz_off, save_ba_off, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
-                c.mtl_enc_run(enc, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
+                encodeGdnRecurrence(enc, self.p_gdn_rec_b, &rbufs, &roffs, grp);
             }
         }
         const dt = c.mtl_enc_commit_and_wait(enc);
@@ -4563,11 +4602,40 @@ pub const MetalEngine = struct {
         return if (accepted_ema >= threshold) 3 else 2;
     }
 
-    pub fn draftAdaptive(self: *MetalEngine, anchor: u32, out: []u32, generated: usize, accepted_ema: f32, greedy: bool) !struct { count: usize, gpu_seconds: f64 } {
+    // Only match a long suffix emitted in this turn, but allow the source
+    // to be a copied prompt fragment. Never inspect rejected speculative rows.
+    fn historyDraft(history: []const u32, anchor: u32, generated: usize, out: []u32) bool {
+        const span = 24;
+        const recent = history[history.len -| 4096 ..];
+        if (generated < span or out.len == 0 or recent.len < span + out.len) return false;
+        const suffix = recent[recent.len - (span - 1) ..];
+        var end = recent.len - out.len;
+        var match: ?[]const u32 = null;
+        while (end >= span) {
+            const i = std.mem.lastIndexOfScalar(u32, recent[0..end], anchor) orelse break;
+            if (i < span - 1) break;
+            end = i;
+            if (!std.mem.eql(u32, recent[i - (span - 1) .. i], suffix)) continue;
+            const continuation = recent[i + 1 ..][0..out.len];
+            // A conflicting second occurrence is a reason to ask DFlash2 instead.
+            if (match) |prev| {
+                if (!std.mem.eql(u32, prev, continuation)) return false;
+                break;
+            }
+            match = continuation;
+        }
+        @memcpy(out, match orelse return false);
+        return true;
+    }
+
+    pub fn draftAdaptive(self: *MetalEngine, anchor: u32, out: []u32, generated: usize, accepted_ema: f32, greedy: bool) !struct { count: usize, gpu_seconds: f64, from_history: bool = false } {
         const compact = greedy and self.mtp_shortlist_ids.len > numeric_vocab and
             numericRun(&self.draft_bytes, self.tok_history[0..self.pos], anchor, generated);
         const small = self.exp_cache == null and self.total_gpu_bytes < 14 * 1024 * 1024 * 1024;
         const count = @min(draftWidth(compact, small, accepted_ema), out.len);
+        if (greedy and historyDraft(self.tok_history[0..self.pos], anchor, generated, out[0..count])) {
+            return .{ .count = count, .gpu_seconds = 0, .from_history = true };
+        }
         // The first 65,536 shortlist entries are the contiguous vocabulary prefix.
         const limit = if (compact) numeric_vocab else self.mtp_shortlist_ids.len;
         const dt = try self.draftWithLimit(anchor, out[0..count], limit);
@@ -5226,6 +5294,34 @@ fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *Tens
     return error.OutOfBounds;
 }
 
+test "history draft checks the anchor, complete continuation and conflicting matches" {
+    var seq: [24]u32 = undefined;
+    for (&seq, 0..) |*id, i| id.* = @intCast(100 + i);
+    const tail = seq[0..23].*;
+    const src = seq ++ [_]u32{ 20, 30, 40 };
+    const history = src ++ tail;
+    var draft: [3]u32 = @splat(0);
+    try std.testing.expect(!MetalEngine.historyDraft(&history, 123, 23, &draft));
+    try std.testing.expect(!MetalEngine.historyDraft(&history, 124, 24, &draft));
+    try std.testing.expect(MetalEngine.historyDraft(&history, 123, 24, &draft));
+    try std.testing.expectEqualSlices(u32, &.{ 20, 30, 40 }, &draft);
+    const conflict = src ++ seq ++ [_]u32{ 20, 30, 41 } ++ tail;
+    try std.testing.expect(!MetalEngine.historyDraft(&conflict, 123, 24, &draft));
+    try std.testing.expect(MetalEngine.historyDraft(&conflict, 123, 24, draft[0..2]));
+    const far = src ++ @as([4096]u32, @splat(0)) ++ tail;
+    try std.testing.expect(!MetalEngine.historyDraft(&far, 123, 24, &draft));
+}
+
+test "history draft supports overlapping periodic copies and respects output budget" {
+    const history: [27]u32 = @splat(7);
+    var draft: [3]u32 = @splat(0);
+    try std.testing.expect(!MetalEngine.historyDraft(history[0..26], 7, 27, &draft));
+    try std.testing.expect(MetalEngine.historyDraft(history[0..26], 7, 27, draft[0..2]));
+    try std.testing.expectEqualSlices(u32, &.{ 7, 7, 0 }, &draft);
+    try std.testing.expect(MetalEngine.historyDraft(&history, 7, 28, &draft));
+    try std.testing.expectEqualSlices(u32, &.{ 7, 7, 7 }, &draft);
+}
+
 test "DFlash2 numeric shortcut excludes prompts and leaves on nonnumeric tokens" {
     var kinds: [256]MetalEngine.DraftByte = @splat(.other);
     kinds[0] = MetalEngine.classifyDraftByte("5");
@@ -5285,6 +5381,152 @@ test "Metal weight priming drains on first compute and on early teardown" {
         _ = c.mtl_enc_commit_and_wait(enc);
         const values: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(result)));
         for (0..count * 4) |i| try std.testing.expectEqual(@as(f16, @floatFromInt(i / 4 + 1)), values[i]);
+    }
+}
+
+test "Metal packed Q5_K and Q6_K match CPU rows in projection, HC and shortlist" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const rows = 5; // Exercise an unpaired final row and a partial threadgroup.
+    const cols = 256;
+    const sizes = [_]usize{ rows * 210, cols * 4 * 2, rows * 4 * 4, @sizeOf(QuantTablesC), rows * 16 * 4, 16 * 4, rows * 4, rows * 4 * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |bytes, i| {
+        bufs[i] = try allocZeroed(ctx, bytes);
+        allocated += 1;
+    }
+    const w: [*]u8 = @ptrCast(c.mtl_buf_contents(bufs[0]));
+    const x: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[1])));
+    const ids: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[6])));
+    const out: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    const res: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const draft: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[7])));
+    for (0..rows) |r| ids[r] = @intCast(rows - 1 - r);
+    // Integer activations and unit scales keep dot products exact, including
+    // the half-precision partial sums, so bit-plane errors cannot hide in a tolerance.
+    for (0..cols * 4) |i| x[i] = @as(f16, @floatFromInt((i * 13 + i / 11) % 5)) - 2;
+    for ([_]gguf.GgmlType{ .q5_k, .q6_k }) |gt| {
+        const typ = @intFromEnum(gt);
+        const rb: u32 = @intCast(gt.byteSize(cols));
+        const proj = c.mtl_pipe_create_spec(ctx, "k_matmul_kquant_m4", typ, 0) orelse return error.MetalPipelineFailed;
+        defer c.mtl_pipe_free(proj);
+        const hc = c.mtl_pipe_create_spec(ctx, "k_matmul_hc_combine_m4", typ, 0) orelse return error.MetalPipelineFailed;
+        defer c.mtl_pipe_free(hc);
+        const lm = c.mtl_pipe_create_spec(ctx, "k_dflash2_lm_shortlist_m4", typ, 1) orelse return error.MetalPipelineFailed;
+        defer c.mtl_pipe_free(lm);
+        for (0..rows) |r| {
+            const row = w[r * rb ..][0..rb];
+            for (row, 0..) |*v, i| v.* = @truncate(71 * i + 53 * r + i / 7);
+            if (gt == .q5_k) {
+                @memcpy(row[0..4], &[_]u8{ 0, 0x3c, 0, 0x3c });
+            } else {
+                @memcpy(row[208..210], &[_]u8{ 0, 0x3c });
+            }
+        }
+        @memset(res[0 .. rows * 16], 0); // Zero injection gives 2 * sigmoid(0) = 1.
+        const mat = BatchMatParams{ .cols = cols, .rows = rows, .row_bytes = rb, .ggml_type = typ, .M = 4 };
+        const sp = [_]u32{ cols, rows, rb, 4 };
+        const hb = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[4], bufs[5], bufs[3] };
+        const sb = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[7], bufs[6], bufs[3] };
+        const off: [5]u64 = @splat(0);
+        const enc = c.mtl_enc_begin(ctx);
+        c.mtl_enc_run(enc, proj, &bufs, &off, 4, &mat, @sizeOf(BatchMatParams), 2, 1, 1, 64, 1, 1);
+        c.mtl_enc_run(enc, hc, &hb, &off, 5, &mat, @sizeOf(BatchMatParams), 2, 1, 1, 64, 1, 1);
+        c.mtl_enc_run(enc, lm, &sb, &off, 5, &sp, @sizeOf(@TypeOf(sp)), 2, 1, 1, 64, 1, 1);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..rows) |r| {
+            var deq: [cols]f32 = undefined;
+            quant.dequantizeRow(gt, w[r * rb ..][0..rb], &deq);
+            for (0..4) |m| {
+                var expected: f32 = 0;
+                for (deq, 0..) |v, i| expected += v * x[i * 4 + m];
+                try std.testing.expectEqual(expected, out[m * rows + r]);
+                try std.testing.expectEqual(expected, draft[m * rows + rows - 1 - r]);
+                for (0..4) |stream| try std.testing.expectEqual(expected, res[(m * 4 + stream) * rows + r]);
+            }
+        }
+    }
+}
+
+test "MPP HC Down preserves low-rank rounding and all four injection channels" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const down = c.mtl_pipe_create(ctx, "k_hc_down_mpp") orelse return error.SkipZigTest;
+    defer c.mtl_pipe_free(down);
+    const gemm = c.mtl_pipe_create_spec(ctx, "k_gemm_f16_sgm", 0, 2) orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(gemm);
+    const m: u32 = 129;
+    const sizes = [_]usize{ 260 * 8192 * 2, m * 8192 * 2, m * 256 * 2, m * 4 * 4, m * 256 * 4, m * 4 * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+        if (i < 2) {
+            const data: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[i])));
+            for (0..size / 2) |j| data[j] = @floatCast((@as(f32, @floatFromInt(j % (137 + i * 2))) - 68) / 257);
+        }
+    }
+    const gp = SgmGemmParams{ .cols = 8192, .rows = 260, .row_bytes = 16384, .M = m, .extra0 = 256, .extra1 = 4 };
+    const gb = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[4], bufs[5] };
+    const off: [4]u64 = @splat(0);
+    const enc = c.mtl_enc_begin(ctx);
+    c.mtl_enc_run(enc, gemm, &gb, &off, 4, &gp, @sizeOf(SgmGemmParams), (m + 63) / 64, 5, 1, 128, 1, 1);
+    c.mtl_enc_run(enc, down, &bufs, &off, 4, &m, @sizeOf(u32), (m + 63) / 64, 17, 1, 64, 1, 1);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    const ref: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const lo: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    for (0..m * 256) |i| try std.testing.expectEqual(@as(f16, @floatCast(ref[i])), lo[i]);
+    const expected: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    const inject: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    try std.testing.expect(!std.mem.allEqual(f32, expected[0 .. m * 4], 0));
+    try std.testing.expectEqualSlices(f32, expected[0 .. m * 4], inject[0 .. m * 4]);
+}
+
+test "MPP HC Up matches separate weighted output and sum including a partial tile" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const fused = c.mtl_pipe_create(ctx, "k_hc_up_sum4_mpp") orelse return error.SkipZigTest;
+    defer c.mtl_pipe_free(fused);
+    const gemm = c.mtl_pipe_create_spec(ctx, "k_gemm_f16_sgm", 0, 3) orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(gemm);
+    const sum = try makePipe(ctx, "k_hc_sum4_f16_batch");
+    defer c.mtl_pipe_free(sum);
+    const m: u32 = 129;
+    const count = m * 2048;
+    const sizes = [_]usize{ 8192 * 256 * 2, m * 256 * 2, count * 4, count * 16, count * 2, count * 16, count * 4, count * 2 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+    }
+    // Non-integral products expose accidental contraction across stream sums.
+    for (0..2) |i| {
+        const data: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[i])));
+        for (0..sizes[i] / 2) |j| data[j] = @floatCast((@as(f32, @floatFromInt(j % 137)) - 68) / 257);
+    }
+    const xn: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    for (0..count * 4) |j| xn[j] = (@as(f32, @floatFromInt(j % 243)) - 121) / 87;
+    const gp = SgmGemmParams{ .cols = 256, .rows = 8192, .row_bytes = 512, .M = m, .extra0 = 0, .extra1 = 0 };
+    const sp = HcMeanParams{ .n_embd = 2048, .M = m };
+    const gb = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[5], bufs[3] };
+    const sb = [_]*c.MtlBuf{ bufs[5], bufs[6], bufs[7] };
+    const off: [5]u64 = @splat(0);
+    const enc = c.mtl_enc_begin(ctx);
+    c.mtl_enc_run(enc, gemm, &gb, &off, 4, &gp, @sizeOf(SgmGemmParams), (m + 63) / 64, 128, 1, 128, 1, 1);
+    c.mtl_enc_run(enc, sum, &sb, &off, 3, &sp, @sizeOf(HcMeanParams), 8, m, 1, 256, 1, 1);
+    c.mtl_enc_run(enc, fused, &bufs, &off, 5, &m, @sizeOf(u32), (m + 31) / 32, 64, 1, 64, 1, 1);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    for ([_]usize{ 2, 4 }, 6..) |actual, expected| {
+        const ref: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[expected]));
+        const got: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[actual]));
+        try std.testing.expect(!std.mem.allEqual(u8, ref[0..sizes[actual]], 0));
+        try std.testing.expectEqualSlices(u8, ref[0..sizes[actual]], got[0..sizes[actual]]);
     }
 }
 
@@ -5419,6 +5661,17 @@ test "Metal MoE router ties and paired IQ3_S projections match unpaired tokens" 
     try std.testing.expectEqualSlices(f32, ref[0..outputs], batch[0..outputs]);
 }
 
+test "MoE prefill profile counts full and partial tiles per layer and expert" {
+    var stats = MetalEngine.ProfileBreakdown{};
+    stats.recordExpertLoads(&.{ 0, 1, 64, 127 });
+    stats.recordExpertLoads(&.{ 128, 129, 0, 0 });
+    try std.testing.expectEqual(449, stats.expert_slots);
+    try std.testing.expectEqual(257, stats.hot_rows);
+    try std.testing.expectEqual(129, stats.max_expert_rows);
+    try std.testing.expectEqual(6, stats.full_tiles);
+    try std.testing.expectEqual(3, stats.partial_tiles);
+}
+
 test "Metal grouped MoE covers every tile height, partial columns and reversed Down slots" {
     const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
     defer c.mtl_deinit(ctx);
@@ -5482,7 +5735,9 @@ test "Metal grouped MoE covers every tile height, partial columns and reversed D
         for (first..first + e + 1) |i| {
             for (0..width) |j| {
                 const g = @as(f32, x[i * inner]) * @as(f32, @floatFromInt(j + 1)) + @as(f32, @floatFromInt(e + 1)) / 32;
-                const expected = g / (1 + @exp(-g)) * (g + 0.03125);
+                const token = slots[i] >> 3;
+                const gate_val = @as(f32, x[token * inner]) * @as(f32, @floatFromInt(j + 1)) + @as(f32, @floatFromInt(e + 1)) / 32;
+                const expected = gate_val / (1 + @exp(-gate_val)) * (gate_val + 0.03125);
                 try std.testing.expectApproxEqRel(expected, @as(f32, act[i * width + j]), 0.001);
                 try std.testing.expectEqual(g, y[(rows - i - 1) * width + j]);
             }
@@ -5623,6 +5878,106 @@ test "Metal QSA prefill and decode select the newest tied blocks in the same ord
             _ = c.mtl_enc_commit_and_wait(enc);
             try std.testing.expectEqual(k, n.*);
             try std.testing.expectEqualSlices(u32, &expected, out[0..k]);
+        }
+    }
+}
+
+test "Metal GDN recurrence covers every column across four-token tiles and replay" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const pipe = try makePipe(ctx, "k_gdn_recurrence_batch");
+    defer c.mtl_pipe_free(pipe);
+    const n = 9;
+    const dim = 128;
+    const width = 2 * dim;
+    const stride = 2 * dim + width;
+    const sizes = [_]usize{ n * stride, 1, n * 4, 2, 2, dim, width * dim, width * dim, n * width };
+    var bufs: [9]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |count, i| {
+        bufs[i] = try allocZeroed(ctx, count * 4);
+        allocated += 1;
+    }
+    const conv: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[0])));
+    const state: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[7])));
+    const out: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[8])));
+    // With Q = K = unit vectors, beta = 1/2 and decay = 1, the active
+    // state coordinate follows a simple moving average for every V column.
+    for (0..n) |m| {
+        conv[m * stride + 97] = 1;
+        conv[m * stride + dim + 97] = 1;
+        for (0..width) |j| conv[m * stride + 2 * dim + j] = @floatFromInt(j + m + 1);
+    }
+    for ([_]u32{ 1, 0 }) |write| {
+        @memset(state[0 .. width * dim], -1);
+        @memset(out[0 .. n * width], -1);
+        const params = BatchGdnRecParams{ .S = dim, .H_k = 1, .H_v = 2, .key_dim = dim, .conv_dim = stride, .qkvz_stride = stride, .M = n, .write_out = write, .eps = 0 };
+        const offsets: [9]u64 = @splat(0);
+        const enc = c.mtl_enc_begin(ctx);
+        MetalEngine.encodeGdnRecurrence(enc, pipe, &bufs, &offsets, params);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..width) |j| {
+            var value: f32 = 0;
+            for (0..n) |m| {
+                value = (value + conv[m * stride + 2 * dim + j]) * 0.5;
+                const expected = if (write == 1) value / @sqrt(@as(f32, dim)) else -1;
+                try std.testing.expectApproxEqAbs(expected, out[m * width + j], 0.00001);
+            }
+            try std.testing.expectEqual(value, state[j * dim + 97]);
+        }
+    }
+}
+
+test "Metal prefill attention keeps full tiles and partial sparse tails causal" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const dense = try makePipe(ctx, "k_qsa_attn_gate_flash");
+    defer c.mtl_pipe_free(dense);
+    const sparse = try makePipe(ctx, "k_qsa_attn_sparse_flash");
+    defer c.mtl_pipe_free(sparse);
+    const n = 7;
+    const base = 20;
+    const width = 8 * 256;
+    const kv = (base + n) * 272;
+    const sizes = [_]usize{ n * width * 4, n * width * 4, kv, kv, 2 * 6 * 4, 2 * 4, n * width * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+    }
+    // Zero queries give equal weights; V[t] = t, gate = 1/2.
+    const v: [*]u8 = @ptrCast(c.mtl_buf_contents(bufs[3]));
+    for (0..base + n) |t| {
+        v[t * 272 + 1] = 0x3c;
+        v[t * 272 + 16] = @intCast(t);
+    }
+    const blocks: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const counts: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    // Reverse selected blocks and skip the oldest block in the second group.
+    counts[0] = 6;
+    counts[1] = 5;
+    for (0..12) |i| blocks[i] = @intCast(5 - i % 6);
+    const output: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[6])));
+    const off: [7]u64 = @splat(0);
+    for ([_]bool{ false, true }) |use_sparse| {
+        @memset(output[0 .. n * width], -1);
+        const enc = c.mtl_enc_begin(ctx);
+        if (use_sparse) {
+            const params = QsaSparseFlashParams{ .n_head = 8, .n_head_kv = 1, .head_dim = 256, .base_pos = base, .M = n, .kpool = 4, .max_sel_blks = 6 };
+            c.mtl_enc_run(enc, sparse, &bufs, &off, 7, &params, @sizeOf(QsaSparseFlashParams), 1, 2, 1, 256, 1, 1);
+        } else {
+            const params = QsaFlashParams{ .n_head = 8, .n_head_kv = 1, .head_dim = 256, .base_pos = base, .M = n };
+            const db = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[2], bufs[3], bufs[6] };
+            c.mtl_enc_run(enc, dense, &db, &off, 5, &params, @sizeOf(QsaFlashParams), 1, 2, 1, 256, 1, 1);
+        }
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..n) |m| {
+            const first: usize = if (use_sparse and m >= 4) 4 else 0;
+            const expected = @as(f32, @floatFromInt(first + base + m)) / 4;
+            for (0..8) |h| try std.testing.expectApproxEqAbs(expected, output[m * width + h * 256], 0.00001);
         }
     }
 }

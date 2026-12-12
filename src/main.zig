@@ -999,13 +999,13 @@ pub fn main(init: std.process.Init) !u8 {
                     \\  MoE Gate+Up (40x) : {d:6.2} ms
                     \\  MoE ShExp GU (40x): {d:6.2} ms
                     \\  MoE Down+HC (40x) : {d:6.2} ms
-                    \\  LM Head (q5_k)    : {d:6.2} ms
+                    \\  LM Head ({s})    : {d:6.2} ms
                     \\  PLE Proj (1x)     : {d:6.2} ms
                     \\
                 , .{
                     tot1, 1000.0 / tot1,
                     pb1.hc_ms, pb1.gdn_proj_ms, pb1.gdn_rec_ms, pb1.qsa_proj_ms, pb1.qsa_attn_ms,
-                    pb1.moe_router_ms, pb1.moe_gate_up_ms, pb1.moe_shexp_ms, pb1.moe_down_ms, pb1.lm_head_ms, pb1.ple_ms,
+                    pb1.moe_router_ms, pb1.moe_gate_up_ms, pb1.moe_shexp_ms, pb1.moe_down_ms, @tagName(eng.output.ggml_type), pb1.lm_head_ms, pb1.ple_ms,
                 });
                 const tot4 = pb4.hc_ms + pb4.gdn_proj_ms + pb4.gdn_rec_ms + pb4.qsa_proj_ms + pb4.qsa_attn_ms +
                     pb4.moe_router_ms + pb4.moe_gate_up_ms + pb4.moe_shexp_ms + pb4.moe_down_ms + pb4.lm_head_ms + pb4.ple_ms;
@@ -1054,6 +1054,9 @@ pub fn main(init: std.process.Init) !u8 {
                     pb.hc_ms, pb.gdn_proj_ms, pb.gdn_rec_ms, pb.qsa_proj_ms, pb.qsa_attn_ms,
                     pb.moe_router_ms, pb.moe_gate_up_ms, pb.moe_shexp_ms, pb.moe_down_ms,
                 });
+                std.debug.print("  MoE prefill: {d}/{d} rows in experts with >=128 rows, peak {d}; 64-row tiles: {d} full, {d} partial\n", .{
+                    pb.hot_rows, pb.expert_slots, pb.max_expert_rows, pb.full_tiles, pb.partial_tiles,
+                });
                 return 0;
             }
 
@@ -1063,6 +1066,7 @@ pub fn main(init: std.process.Init) !u8 {
             var gpu_verify_s: f64 = 0.0;
             var gpu_rollback_s: f64 = 0.0;
             var spec_cycles: usize = 0;
+            var history_cycles: usize = 0;
             var spec_drafted: usize = 0;
             var spec_accepted: usize = 0;
             var tok_bytes: std.ArrayList(u8) = .empty;
@@ -1091,6 +1095,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (use_spec and eng.hasDFlash2() and max_d >= 2) {
                     const draft = try eng.draftAdaptive(cur_tok, draft_buf[1 .. 1 + max_d], gen_count, dflash_al_ema, greedy);
                     n_draft = draft.count;
+                    if (draft.from_history) history_cycles += 1;
                     gpu_draft_s += draft.gpu_seconds;
                     gpu_dec_s += draft.gpu_seconds;
                     used_dflash = true;
@@ -1221,6 +1226,9 @@ pub fn main(init: std.process.Init) !u8 {
                     gpu_rollback_s,
                 },
             );
+            if (history_cycles > 0) {
+                std.debug.print("[airmind-metal] History drafts: {d}/{d} cycles\n", .{ history_cycles, spec_cycles });
+            }
             if (eng.exp_cache) |ec| {
                 std.debug.print(
                     "[airmind-cache] Expert LRU hits={d}, misses={d} (hit_rate={d:.1}%), NVMe read={d:.1} MiB\n",

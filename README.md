@@ -99,6 +99,44 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 <details>
+<summary>Connect Pi coding agent (recommended lightweight CLI)</summary>
+
+[Pi](https://pi.dev) keeps its system prompt compact, which makes it a much faster fit for local 35B models than heavier cloud-oriented harnesses. Add an `airmind` provider to `~/.pi/agent/models.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "airmind": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "airmind",
+      "models": [
+        {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (AirMind Local)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 262144,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}
+```
+
+Then start Pi pointing at your local server (or pick the model inside `/model`):
+
+```sh
+pi --provider airmind --model qwen4-35b-a3b
+```
+
+*(Adjust `contextWindow` to `24576` on 16 GiB Macs or `65536` on 24–32 GiB Macs to match `airmind serve`'s default window.)*
+
+</details>
+
+<details>
 <summary>Connect Claude Code via Anthropic /v1/messages</summary>
 
 ```sh

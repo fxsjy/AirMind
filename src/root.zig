@@ -24,5 +24,6 @@ test {
     if (builtin.os.tag == .macos) {
         _ = metal;
         _ = vision;
+        _ = dflash2;
     }
 }

@@ -1,7 +1,7 @@
 //! Native Qwen4-35B-A3B DFlash2 Block-Diffusion Speculative Drafter on Apple Silicon Metal GPU.
 //! - Zero external dependencies: zero-copy mmap of `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (411 MiB).
 //! - 5 causal GQA layers with dynamic grouped causal convolutions (k=2, g=16) + 2048 sliding-window KV ring (10 MiB FP16).
-//! - Reuses target model's embedding table, LM Head (with 90K frequency shortlist), and Rank-256 Top-16 Candidate Selector.
+//! - Reuses target model's embedding table, LM Head (with a frequency shortlist), and Rank-256 Top-16 Candidate Selector.
 
 const std = @import("std");
 const gguf = @import("gguf.zig");
@@ -16,6 +16,8 @@ const c = struct {
     pub const MtlPipe = opaque {};
     pub const MtlEnc = opaque {};
 
+    pub extern "c" fn mtl_init(msl_source: [*]const u8, msl_len: usize) ?*MtlCtx;
+    pub extern "c" fn mtl_deinit(ctx: *MtlCtx) void;
     pub extern "c" fn mtl_pipe_create(ctx: *MtlCtx, fn_name: [*:0]const u8) ?*MtlPipe;
     pub extern "c" fn mtl_pipe_create_spec(ctx: *MtlCtx, fn_name: [*:0]const u8, fc0: u32, fc1: u32) ?*MtlPipe;
     pub extern "c" fn mtl_pipe_free(pipe: *MtlPipe) void;
@@ -103,11 +105,12 @@ const DFlashSgmParams = extern struct {
 
 const DFLASH_INGEST_CHUNK: usize = 256;
 
-const DFlashMatParams = extern struct {
+pub const DFlashMatParams = extern struct {
     cols: u32,
     rows: u32,
     row_bytes: u32,
     M: u32,
+    is_target: u32 = 0, // Shared Q8 kernels distinguish verification from drafting in diagnostics.
 };
 
 const DFlashNormParams = extern struct {
@@ -829,6 +832,17 @@ pub const DFlash2Drafter = struct {
         c.mtl_enc_run(enc, pipe, &bufs, &offs, 3, &mp, @sizeOf(DFlashMatParams), (rows + 3) / 4, 1, 1, 64, 1, 1);
     }
 
+    fn encodeTop16(self: *const DFlash2Drafter, enc: *c.MtlEnc, short_buf: *c.MtlBuf, n_out_logits: u32, n_pred_u: u32, use_short: bool) void {
+        const t16p = DFlashTop16Params{ .n_logits = n_out_logits, .use_shortlist = @intFromBool(use_short) };
+        const s1_bufs = [_]*c.MtlBuf{ self.buf_draft_logits, self.buf_part_ids, self.buf_part_vals };
+        const s1_offs = [_]u64{ 0, 0, 0 };
+        c.mtl_enc_run(enc, self.p_top16_s1, &s1_bufs, &s1_offs, 3, &t16p, @sizeOf(DFlashTop16Params), 64, n_pred_u, 1, 256, 1, 1);
+
+        const s2_bufs = [_]*c.MtlBuf{ self.buf_part_ids, self.buf_part_vals, short_buf, self.buf_top16_ids, self.buf_top16_vals };
+        const s2_offs = [_]u64{ 0, 0, 0, 0, 0 };
+        c.mtl_enc_run(enc, self.p_top16_s2, &s2_bufs, &s2_offs, 5, &t16p, @sizeOf(DFlashTop16Params), n_pred_u, 1, 1, 32, 1, 1);
+    }
+
     /// Run one full DFlash2 parallel block draft (1 anchor + 7 MASK tokens -> 7 proposed token IDs).
     /// Returns GPU execution time in seconds.
     pub fn draftBlock(
@@ -839,7 +853,7 @@ pub const DFlash2Drafter = struct {
         tok_embd_type: gguf.GgmlType,
         tok_embd_bytes: []const u8,
         tok_embd_row_bytes: usize,
-        // Target LM Head & optional 90K frequency shortlist
+        // Target LM Head & optional frequency shortlist
         raw_lm_buf: *anyopaque,
         lm_off: u64,
         lm_type: u32,
@@ -1060,7 +1074,7 @@ pub const DFlash2Drafter = struct {
         self.encodeTranspose(enc, self.buf_xn, pred_x_off, n_embd_u, n_pred_u);
         self.encodeQ8FromTrans(enc, self.off_sel_hidden, self.buf_sel_h, n_embd_u, @intCast(self.selector_rank), embd_rb, n_pred_u);
 
-        // 5. Shared target LM Head on positions 1..n_pred (using 90K shortlist when available!) + 2-stage parallel Top-16
+        // 5. Shared target LM Head on positions 1..n_pred (using the supplied shortlist when available) + 2-stage parallel Top-16
         const n_out_logits: u32 = if (use_short != 0) n_shortlist else lm_n_vocab;
         const lm_buf: *c.MtlBuf = @ptrCast(raw_lm_buf);
         const tables_buf: *c.MtlBuf = @ptrCast(raw_tables_buf);
@@ -1077,14 +1091,7 @@ pub const DFlash2Drafter = struct {
             const loffs = [_]u64{ lm_off, if (use_lm_fast) 0 else pred_x_off, 0, 0, 0 };
             c.mtl_enc_run(enc, lm_pipe, &lbufs, &loffs, 5, &lmp, @sizeOf(DFlashShortlistMatParams), (n_out_logits + 3) / 4, 1, 1, 64, 1, 1);
 
-            const t16p = DFlashTop16Params{ .n_logits = n_out_logits, .use_shortlist = use_short };
-            const s1_bufs = [_]*c.MtlBuf{ self.buf_draft_logits, self.buf_part_ids, self.buf_part_vals };
-            const s1_offs = [_]u64{ 0, 0, 0 };
-            c.mtl_enc_run(enc, self.p_top16_s1, &s1_bufs, &s1_offs, 3, &t16p, @sizeOf(DFlashTop16Params), 64, n_pred_u, 1, 256, 1, 1);
-
-            const s2_bufs = [_]*c.MtlBuf{ self.buf_part_ids, self.buf_part_vals, short_buf, self.buf_top16_ids, self.buf_top16_vals };
-            const s2_offs = [_]u64{ 0, 0, 0, 0, 0 };
-            c.mtl_enc_run(enc, self.p_top16_s2, &s2_bufs, &s2_offs, 5, &t16p, @sizeOf(DFlashTop16Params), n_pred_u, 1, 1, 256, 1, 1);
+            self.encodeTop16(enc, short_buf, n_out_logits, n_pred_u, use_short != 0);
         }
 
         const gpu_s = c.mtl_enc_commit_and_wait(enc);
@@ -1135,3 +1142,113 @@ pub const DFlash2Drafter = struct {
         return gpu_s;
     }
 };
+
+test "DFlash2 Q8 recomputes overflowing half dots without changing finite lanes" {
+    const source = @embedFile("qwen4.metal");
+    const ctx = c.mtl_init(source.ptr, source.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    var df: DFlash2Drafter = undefined;
+    df.p_q8_m4 = c.mtl_pipe_create(ctx, "k_dflash2_q8_m4") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(df.p_q8_m4);
+    df.p_q8_m8 = c.mtl_pipe_create(ctx, "k_dflash2_q8_m8") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(df.p_q8_m8);
+    df.w_buf = c.mtl_buf_alloc_shared(ctx, 3 * 34) orelse return error.OutOfMemory;
+    defer c.mtl_buf_free(df.w_buf);
+    df.buf_x_trans = c.mtl_buf_alloc_shared(ctx, 32 * 8 * 2) orelse return error.OutOfMemory;
+    defer c.mtl_buf_free(df.buf_x_trans);
+    const result = c.mtl_buf_alloc_shared(ctx, 3 * 8 * 4) orelse return error.OutOfMemory;
+    defer c.mtl_buf_free(result);
+    const w: [*]i8 = @ptrCast(c.mtl_buf_contents(df.w_buf));
+    const x: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(df.buf_x_trans)));
+    const y: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(result)));
+    const weights = [_]i8{ 1, -1, 2 };
+    for (weights, 0..) |weight, r| {
+        const scale: *f16 = @ptrCast(@alignCast(w + r * 34));
+        scale.* = 1.0 / 128.0;
+        @memset(w[r * 34 + 2 ..][0..32], weight);
+    }
+    for ([_]u32{ 3, 4, 5, 8 }) |m| {
+        const stride: usize = if (m <= 4) 4 else 8;
+        @memset(x[0 .. 32 * stride], 0);
+        for (0..m) |lane| {
+            switch (lane % 4) {
+                0, 1 => for (0..8) |i| {
+                    x[i * stride + lane] = if (lane % 4 == 0) 16384 else -16384;
+                },
+                2 => {
+                    // FP16 rounds 2048 + 1 to 2048 before cancellation. A
+                    // whole-vector FP32 fallback would incorrectly keep the 1.
+                    x[3 * stride + lane] = 2048;
+                    x[2 * stride + lane] = 1;
+                    x[stride + lane] = -2048;
+                },
+                else => x[7 * stride + lane] = 64,
+            }
+        }
+        // Padding must not affect live outputs or diagnostic event counts.
+        for (m..stride) |lane| x[16 * stride + lane] = std.math.inf(f16);
+        const enc = c.mtl_enc_begin(ctx);
+        df.encodeQ8FromTrans(enc, 0, result, 32, 3, 34, m);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        const expected = [_]f32{ 1024, -1024, 0, 0.5 };
+        for (0..m) |lane| {
+            for (weights, 0..) |weight, r| {
+                try std.testing.expectEqual(expected[lane % 4] * @as(f32, @floatFromInt(weight)), y[lane * 3 + r]);
+            }
+        }
+    }
+}
+
+test "DFlash2 two-stage top 16 handles same-lane collisions, ties and shortlist remapping" {
+    const source = @embedFile("qwen4.metal");
+    const ctx = c.mtl_init(source.ptr, source.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    var df: DFlash2Drafter = undefined;
+    df.p_top16_s1 = c.mtl_pipe_create(ctx, "k_dflash2_top16_s1") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(df.p_top16_s1);
+    df.p_top16_s2 = c.mtl_pipe_create(ctx, "k_dflash2_top16_s2") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(df.p_top16_s2);
+    const vocab = 248320;
+    const k = DFLASH_TOP_K;
+    const sizes = [_]usize{ 2 * vocab, 2 * 64 * k, 2 * 64 * k, 2 * k, 2 * k, vocab };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |len, i| {
+        bufs[i] = c.mtl_buf_alloc_shared(ctx, len * 4) orelse return error.OutOfMemory;
+        allocated += 1;
+    }
+    df.buf_draft_logits = bufs[0];
+    df.buf_part_ids = bufs[1];
+    df.buf_part_vals = bufs[2];
+    df.buf_top16_ids = bufs[3];
+    df.buf_top16_vals = bufs[4];
+    const logits: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[0])));
+    const ids: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    const values: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const mapping: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    for (0..vocab) |i| mapping[i] = @intCast(vocab - 1 - i);
+    for ([_]u32{ vocab, 145113, 8192 }) |len| {
+        const slice = (len + 63) / 64;
+        const remap = len != vocab;
+        @memset(logits[0 .. 2 * len], -10);
+        for (0..k) |i| {
+            // All 16 full-vocabulary winners land in the same thread of slice 0.
+            const idx = if (remap) len - 1 - i else i * 256;
+            logits[idx] = @floatFromInt(k - i);
+            // One equal winner per slice: preserve the original reduction's tie order.
+            logits[len + i * slice] = 2;
+        }
+        const enc = c.mtl_enc_begin(ctx);
+        df.encodeTop16(enc, bufs[5], len, 2, remap);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..k) |i| {
+            const idx = if (remap) len - 1 - i else i * 256;
+            const tie = @as(usize, @bitReverse(@as(u4, @intCast(i)))) * slice;
+            try std.testing.expectEqual(@as(f32, @floatFromInt(k - i)), values[i]);
+            try std.testing.expectEqual(@as(u32, @intCast(if (remap) mapping[idx] else idx)), ids[i]);
+            try std.testing.expectEqual(@as(f32, 2), values[k + i]);
+            try std.testing.expectEqual(@as(u32, @intCast(if (remap) mapping[tie] else tie)), ids[k + i]);
+        }
+    }
+}

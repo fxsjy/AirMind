@@ -579,6 +579,14 @@ fn rejectInvalidArg(cmd: []const u8, arg: []const u8) u8 {
     return 2;
 }
 
+// Single-shot Metal commands know the complete prompt and output budget before
+// allocating KV/indexer buffers. Leave room for the profiler's four-token verify.
+fn singleTurnCapacity(limit: usize, prompt_len: usize, output_budget: usize, profile: bool) usize {
+    const needed = prompt_len +| (if (profile) @as(usize, 4) else output_budget);
+    if (needed >= limit) return limit;
+    return @min(limit, (needed +| 255) & ~@as(usize, 255));
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
@@ -743,6 +751,7 @@ pub fn main(init: std.process.Init) !u8 {
         var prompt: []const u8 = "Hello";
         var max_tokens: usize = host_prof.default_max_tokens_chat;
         var max_ctx: usize = host_prof.default_ctx;
+        var explicit_ctx = false;
         var n_threads: usize = host_prof.p_cores;
         var temp: f32 = 0.0;
         var top_k: usize = 20;
@@ -775,6 +784,7 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, a, "-c")) {
                 const v = requireArgValue(args, &i, a) orelse return 2;
                 max_ctx = parseIntFlag(usize, a, v) orelse return 2;
+                explicit_ctx = true;
             } else if (std.mem.eql(u8, a, "-t")) {
                 const v = requireArgValue(args, &i, a) orelse return 2;
                 n_threads = parseIntFlag(usize, a, v) orelse return 2;
@@ -878,6 +888,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
 
         if (builtin.os.tag == .macos and use_gpu) {
+            if (!explicit_ctx) max_ctx = singleTurnCapacity(max_ctx, prompt_ids.len, max_tokens, profile_gpu);
             const dflash2_path = if (use_spec) airmind.dflash2.findDefaultModelPath(gpa) else null;
             defer if (dflash2_path) |p| gpa.free(p);
             // Skip loading blk.40 MTP (~305-550 MiB) when DFlash2 is present so 16 GiB Macs never double-pay!
@@ -887,7 +898,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (turbo_mode and eng.exp_cache != null) {
                 eng.setTurboMode(true);
             }
-            try eng.initMtpShortlist(&tok);
+            if (eng.exp_cache == null and (enable_mtp or dflash2_path != null)) try eng.initMtpShortlist(&tok);
             if (dflash2_path) |df_path| {
                 if (eng.exp_cache == null) {
                     eng.loadDFlash2(io, df_path) catch |err| {
@@ -904,16 +915,15 @@ pub fn main(init: std.process.Init) !u8 {
             const greedy = (temp <= 0.0);
             const t0 = Io.Clock.awake.now(io);
 
-            // High-throughput hardware simdgroup_matrix Batched Prefill (chunks up to 1024 tokens!)
+            // Hardware simdgroup_matrix batched prefill, capped by memory and thermal state.
             // For ultra-short prompts (<= 8 tokens), use FP32 M<=4 forwardBatch.
             var first_next_id: u32 = 0;
             var last_logits: []const f32 = &.{};
             var gpu_prefill_s: f64 = 0.0;
             {
-                const max_chunk = if (prompt_ids.len <= 8) airmind.metal.MAX_BATCH else eng.maxPrefillChunk();
                 var p_off: usize = 0;
                 while (p_off < prompt_ids.len) {
-                    const chunk = @min(max_chunk, prompt_ids.len - p_off);
+                    const chunk = eng.nextPrefillChunk(prompt_ids.len - p_off);
                     const is_last_chunk = (p_off + chunk == prompt_ids.len);
                     if (chunk == 1) {
                         const st = try eng.forwardToken(prompt_ids[p_off], is_last_chunk, is_last_chunk and greedy);
@@ -968,6 +978,13 @@ pub fn main(init: std.process.Init) !u8 {
             if (debug_logits) printTop5Logits(&tok, last_logits, gpa);
 
             if (profile_gpu) {
+                if (eng.exp_cache != null or max_ctx -| eng.pos < 4) {
+                    std.debug.print("--profile requires resident weights and four free context slots.\n", .{});
+                    return 2;
+                }
+                var verify_tokens: [4]u32 = @splat(first_next_id);
+                if (eng.hasDFlash2()) _ = try eng.draftDFlash2(first_next_id, verify_tokens[1..]);
+                const pb4 = try eng.profileBatch4(verify_tokens);
                 const pb1 = try eng.profileOneToken(first_next_id);
                 const tot1 = pb1.hc_ms + pb1.gdn_proj_ms + pb1.gdn_rec_ms + pb1.qsa_proj_ms + pb1.qsa_attn_ms +
                     pb1.moe_router_ms + pb1.moe_gate_up_ms + pb1.moe_shexp_ms + pb1.moe_down_ms + pb1.lm_head_ms + pb1.ple_ms;
@@ -990,11 +1007,10 @@ pub fn main(init: std.process.Init) !u8 {
                     pb1.hc_ms, pb1.gdn_proj_ms, pb1.gdn_rec_ms, pb1.qsa_proj_ms, pb1.qsa_attn_ms,
                     pb1.moe_router_ms, pb1.moe_gate_up_ms, pb1.moe_shexp_ms, pb1.moe_down_ms, pb1.lm_head_ms, pb1.ple_ms,
                 });
-                const pb4 = try eng.profileBatch4();
                 const tot4 = pb4.hc_ms + pb4.gdn_proj_ms + pb4.gdn_rec_ms + pb4.qsa_proj_ms + pb4.qsa_attn_ms +
                     pb4.moe_router_ms + pb4.moe_gate_up_ms + pb4.moe_shexp_ms + pb4.moe_down_ms + pb4.lm_head_ms + pb4.ple_ms;
                 std.debug.print(
-                    \\[airmind-metal] GPU Speculative Verify (M=4) Breakdown (total {d:.2} ms):
+                    \\[airmind-metal] GPU Speculative Verify (M=4) isolated stages (sum {d:.2} ms):
                     \\  HC Mix (81x)      : {d:6.2} ms
                     \\  GDN Proj (30x)    : {d:6.2} ms
                     \\  GDN Rec+Conv (30x): {d:6.2} ms
@@ -1004,13 +1020,18 @@ pub fn main(init: std.process.Init) !u8 {
                     \\  MoE Gate+Up (40x) : {d:6.2} ms
                     \\  MoE ShExp GU (40x): {d:6.2} ms
                     \\  MoE Down+HC (40x) : {d:6.2} ms
-                    \\  LM Head (M=4)     : {d:6.2} ms
+                    \\  PLE               : {d:6.2} ms
+                    \\  LM Head + Argmax  : {d:6.2} ms
                     \\
                 , .{
                     tot4,
                     pb4.hc_ms, pb4.gdn_proj_ms, pb4.gdn_rec_ms, pb4.qsa_proj_ms, pb4.qsa_attn_ms,
-                    pb4.moe_router_ms, pb4.moe_gate_up_ms, pb4.moe_shexp_ms, pb4.moe_down_ms, pb4.lm_head_ms,
+                    pb4.moe_router_ms, pb4.moe_gate_up_ms, pb4.moe_shexp_ms, pb4.moe_down_ms, pb4.ple_ms, pb4.lm_head_ms,
                 });
+                std.debug.print("  MoE distinct layer/expert pairs: {d}/{d} slots ({s})\n", .{
+                    pb4.unique_experts, pb4.expert_slots, if (eng.hasDFlash2()) "DFlash2 draft" else "repeated token",
+                });
+                std.debug.print("  MoE adjacent-token matches: {d}/{d} possible (all formats)\n", .{ pb4.adjacent_matches, pb4.expert_slots / 2 });
                 const M_prof = @min(prompt_ids.len, eng.maxPrefillChunk());
                 const pb = try eng.profilePrefill(prompt_ids[0..M_prof]);
                 const tot = pb.hc_ms + pb.gdn_proj_ms + pb.gdn_rec_ms + pb.qsa_proj_ms + pb.qsa_attn_ms +
@@ -1068,15 +1089,10 @@ pub fn main(init: std.process.Init) !u8 {
                 var used_ngram = false;
                 var used_dflash = false;
                 if (use_spec and eng.hasDFlash2() and max_d >= 2) {
-                    // Sweet spot on Apple Silicon unified memory (Qwen4 256-expert MoE):
-                    // `w=3 (M=4)` keeps unique MoE experts ~22/layer (~28ms verify) + ~2.5ms causal B=4 DFlash2 draft -> 85-100+ tok/s!
-                    // Drops to `w=2 (M=3, 25ms)` on low-acceptance creative prose to prevent regression.
-                    const w3_thresh: f32 = if (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024) 2.2 else 1.5;
-                    const target_w: usize = if (dflash_al_ema >= w3_thresh) 3 else 2;
-                    n_draft = @min(max_d, target_w);
-                    const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
-                    gpu_draft_s += dt_df;
-                    gpu_dec_s += dt_df;
+                    const draft = try eng.draftAdaptive(cur_tok, draft_buf[1 .. 1 + max_d], gen_count, dflash_al_ema, greedy);
+                    n_draft = draft.count;
+                    gpu_draft_s += draft.gpu_seconds;
+                    gpu_dec_s += draft.gpu_seconds;
                     used_dflash = true;
                 } else if (use_spec and max_d > 0 and (greedy or (mtp_k > 0 and eng.mtp != null))) {
                     // Hybrid strong N-gram (min 3-gram when MTP is active so noisy 2-grams don't preempt blk.40!) + Confidence-gated Adaptive blk.40 MTP (k=1..3)!
@@ -1117,12 +1133,9 @@ pub fn main(init: std.process.Init) !u8 {
                         next_after_batch = br.argmax_ids[n_match];
                     } else {
                         // Exact distribution-preserving Leviathan verification on GPU batch logits[0..M]!
-                        const all_logits: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
-                        const nv = cfg.n_vocab;
                         var rejected = false;
                         while (n_match < n_draft) : (n_match += 1) {
-                            const row_logits = all_logits[n_match * nv .. (n_match + 1) * nv];
-                            const vr = try samp.verifyDraftWithHistory(gpa, row_logits, &.{}, draft_buf[1 + n_match]);
+                            const vr = samp.verifyDraftRow(eng.batchLogits(n_match), &.{}, draft_buf[1 + n_match]);
                             if (!vr.accepted) {
                                 next_after_batch = vr.token;
                                 rejected = true;
@@ -1130,8 +1143,7 @@ pub fn main(init: std.process.Init) !u8 {
                             }
                         }
                         if (!rejected) {
-                            const bonus_logits = all_logits[n_draft * nv .. (n_draft + 1) * nv];
-                            next_after_batch = try samp.sample(gpa, bonus_logits);
+                            next_after_batch = samp.sampleRow(eng.batchLogits(n_draft), &.{});
                         }
                     }
                     spec_accepted += n_match;
@@ -1689,6 +1701,14 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
     , .{AIRMIND_VERSION});
+}
+
+test "single-turn capacity includes the prompt, output and profiling budget without exceeding the host limit" {
+    try std.testing.expectEqual(256, singleTurnCapacity(262144, 39, 200, false));
+    try std.testing.expectEqual(512, singleTurnCapacity(262144, 253, 1, true));
+    try std.testing.expectEqual(256, singleTurnCapacity(262144, 252, 4, false));
+    try std.testing.expectEqual(4096, singleTurnCapacity(4096, 4090, 100, false));
+    try std.testing.expectEqual(24576, singleTurnCapacity(24576, 39, std.math.maxInt(usize), false));
 }
 
 test "collectShardsFromDir sorts .gguf files, skips auxiliary mmproj/dflash2, and rejects incomplete .aria2 directories" {

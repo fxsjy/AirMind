@@ -7,6 +7,7 @@ const qwen4 = @import("qwen4.zig");
 const expert_cache = @import("expert_cache.zig");
 const dflash2_mod = @import("dflash2.zig");
 const tokenizer = @import("tokenizer.zig");
+const LogitRow = @import("sampler.zig").LogitRow;
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
@@ -29,7 +30,10 @@ fn getPhysicalRamBytes() usize {
 /// - 16 GiB physical M4 Macs (~12.0 GiB working_set) run 10.33 GiB `UD-IQ2_XXS` full-resident;
 /// - 16 GiB VMs (~10.67 GiB working_set) safely fall back to Streaming GPU LRU instead of OOMing.
 fn computeSafeResidentLimit(working_set: usize, kv_idx_bytes: usize, prefill_cap: usize) usize {
-    const scratch_est: usize = if (prefill_cap >= 1024) 380 * 1024 * 1024 else 220 * 1024 * 1024;
+    // The second 1K of activations, grouped expert slots and DFlash taps
+    // needs additional working-set headroom. Never trade residency for it.
+    const scratch_mib: usize = if (prefill_cap > 1024) 896 else if (prefill_cap >= 1024) 380 else 220;
+    const scratch_est = scratch_mib * 1024 * 1024;
     const safety_margin: usize = 350 * 1024 * 1024;
     const overhead: usize = kv_idx_bytes + scratch_est + safety_margin;
     return if (working_set > overhead) working_set - overhead else 0;
@@ -49,6 +53,7 @@ const c = struct {
 
     pub extern fn mtl_buf_alloc_shared(ctx: *MtlCtx, len: usize) ?*MtlBuf;
     pub extern fn mtl_buf_alloc_private(ctx: *MtlCtx, len: usize) ?*MtlBuf;
+    pub extern fn mtl_prime_weights(ctx: *MtlCtx, buffers: [*]const *MtlBuf, count: usize) void;
     pub extern fn mtl_buf_wrap_nocopy(ctx: *MtlCtx, page_aligned_ptr: *anyopaque, page_aligned_len: usize) ?*MtlBuf;
     pub extern fn mtl_buf_contents(buf: *MtlBuf) *anyopaque;
     pub extern fn mtl_buf_free(buf: *MtlBuf) void;
@@ -146,9 +151,9 @@ pub fn thermalStateLabel(st: u8) []const u8 {
 /// Proportional Apple Silicon thermal governor (`sleep = gpu_ms * rest_ratio`):
 /// - `max`: 100% duty (0ms sleep), full-throttle benchmarks.
 /// - `auto`:
-///   * Nominal (cool): 0ms overhead, 1024-tok prefill, full speed!
+///   * Nominal (cool): 0ms overhead, up to 2048-tok prefill, full speed!
 ///   * Fair (warm): keeps foreground Decode at 100% full speed (0ms sleep!) while lightly smoothing
-///     50W Tensor-core Prefill spikes (512-tok chunks + 0.20x rest -> ~520 tok/s).
+///     Prefill spikes (at most 1024 tokens per chunk + 0.20x rest).
 ///   * Serious (hot) / Critical: gently paces both prefill and decode to protect lap/fan comfort.
 ///   * Note: macOS Low Power Mode ALREADY cuts GPU V^2*f in hardware (~55% less heat at ~75-85 tok/s),
 ///     so we do NOT double-throttle it with extra software sleep while cool/warm!
@@ -192,7 +197,7 @@ const QsaIdxPoolParams = extern struct { idx_dim: u32, kpool: u32, rope_dim: u32
 const QsaIdxQPrepParams = extern struct { idx_heads: u32, idx_dim: u32, rope_dim: u32, base_pos: u32, eps: f32 };
 const QsaIdxSelectParams = extern struct { idx_dim: u32, kpool: u32, base_pos: u32, M: u32, group_size: u32, max_sel_blks: u32, scores_stride: u32 };
 const QsaSparseFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, base_pos: u32, M: u32, kpool: u32, max_sel_blks: u32 };
-const QsaSparseSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32, kpool: u32 };
+const QsaSparseSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32, kpool: u32, sel_stride: u32 };
 
 /// Q8_0 packed KV cache bytes per token per QSA layer:
 /// Each head stores [half scales[head_dim/32]] (16 B) + [int8 qs[head_dim]] (256 B) = 272 B (16-byte aligned).
@@ -332,11 +337,12 @@ const LayerGpu = struct {
 };
 
 const BatchMatParams = extern struct { cols: u32, rows: u32, row_bytes: u32, ggml_type: u32, M: u32 };
-const BatchHcDownParams = extern struct { hc_dim: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, has_inject: u32, M: u32 };
+const BatchHcDownParams = extern struct { hc_dim: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, has_inject: u32, M: u32, up_type: u32 };
 const BatchHcUpParams = extern struct { n_embd: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, M: u32 };
 const BatchPleConvParams = extern struct { hc_dim: u32, kern: u32, dil: u32, hist_len: u32, M: u32, update_res: u32 };
 const BatchGdnConvParams = extern struct { conv_dim: u32, qkvz_stride: u32, kern: u32, M: u32, write_out: u32 };
 const BatchL2Params = extern struct { head_dim: u32, conv_dim: u32, eps: f32 };
+const GdnGateParams = extern struct { heads: u32, conv_dim: u32, qkvz_stride: u32, eps: f32, to_half: u32 };
 const BatchGdnRecParams = extern struct { S: u32, H_k: u32, H_v: u32, key_dim: u32, conv_dim: u32, qkvz_stride: u32, M: u32, write_out: u32, eps: f32 };
 const BatchShExpParams = extern struct { n_embd: u32, n_ff: u32, row_bytes_g: u32, row_bytes_u: u32, M: u32 };
 const TransParams = extern struct { cols: u32, M: u32 };
@@ -352,7 +358,21 @@ const SiluMulParams = extern struct { n_ff: u32, M: u32 };
 const HcMeanParams = extern struct { n_embd: u32, M: u32 };
 
 pub const MAX_BATCH: usize = 8; // Speculative verify max batch (M <= 8 for DFlash2 / MTP)
-pub const PREFILL_CHUNK: usize = 1024; // Large chunk amortizes MoE 256-expert weight reads on 24GB/48GB+ Macs!
+pub const PREFILL_CHUNK: usize = 2048; // 256 threads x 64 slots / 8 experts in k_moe_group_experts.
+
+// Drop whole 64-row GEMM tiles only. Keep at least 128 rows on the large
+// path so the final token uses the same precision, tile and epilogue.
+fn finalOutputStart(rows: u32) u32 {
+    return (rows -| 128) / 64 * 64;
+}
+
+fn prefillCapacity(hint: usize, ram: usize, working_set: usize, kv_bytes: usize, weights: usize, force_stream: bool) usize {
+    const requested = std.math.clamp(hint, MAX_BATCH, PREFILL_CHUNK);
+    if (requested <= 1024) return requested;
+    if (force_stream or ram < 48 * 1024 * 1024 * 1024) return 1024;
+    if (weights > computeSafeResidentLimit(working_set, kv_bytes, requested)) return 1024;
+    return requested;
+}
 
 const PipeKey = struct {
     kind: u8,
@@ -509,6 +529,7 @@ pub const MetalEngine = struct {
     buf_mtp_kv_v: *c.MtlBuf,
     buf_mtp_shortlist: ?*c.MtlBuf = null,
     mtp_shortlist_ids: []u32 = &.{},
+    draft_bytes: [256]DraftByte = @splat(.other),
     p_mtp_shortlist: ?*c.MtlPipe = null,
     dflash2: ?dflash2_mod.DFlash2Drafter = null,
     buf_x_trans: *c.MtlBuf,
@@ -541,13 +562,13 @@ pub const MetalEngine = struct {
     buf_save_gdn_conv_out: *c.MtlBuf,
     buf_save_gdn_ba: *c.MtlBuf,
 
-    buf_qsa_qfull: *c.MtlBuf,
+    buf_qsa_qfull: *c.MtlBuf, // Non-owning alias of conv_scratch.
     buf_qsa_q: *c.MtlBuf,
-    buf_qsa_gate: *c.MtlBuf,
+    buf_qsa_gate: *c.MtlBuf, // Non-owning alias of gate_scratch.
     buf_qsa_k: *c.MtlBuf,
     buf_qsa_v: *c.MtlBuf,
     buf_qsa_out: *c.MtlBuf,
-    buf_qsa_split: *c.MtlBuf, // FlashDecoding Split-K scratch: [n_head][QSA_MAX_SPLITS][2 + head_dim] f32 (~264 KiB)
+    buf_qsa_split: *c.MtlBuf, // FlashDecoding Split-K scratch: [MAX_BATCH][n_head][QSA_MAX_SPLITS][2 + head_dim] f32
     buf_kv_k: *c.MtlBuf,
     buf_kv_v: *c.MtlBuf,
     // Native Qwen4 QSA Lightning Indexer caches & scratch
@@ -574,7 +595,7 @@ pub const MetalEngine = struct {
     buf_moe_exp_cnt: *c.MtlBuf,
     buf_moe_exp_off: *c.MtlBuf,
     buf_moe_packed: *c.MtlBuf,
-    buf_moe_slot_down: *c.MtlBuf,
+    buf_moe_slot_down: *c.MtlBuf, // Non-owning alias of projection_scratch.
     buf_hc_gate: *c.MtlBuf,
     buf_w_f16: *c.MtlBuf,
     buf_x_f16: *c.MtlBuf,
@@ -675,14 +696,14 @@ pub const MetalEngine = struct {
         }
 
         const phys_ram = getPhysicalRamBytes();
-        const prefill_cap_est: usize = @min(PREFILL_CHUNK, @max(MAX_BATCH, prefill_hint));
         const kv_est_bytes: usize = cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg) * 2;
         const idx_est_bytes: usize = if (cfg.idx_top_k > 0 and cfg.idx_head_dim == 128 and cfg.idx_n_head == 4)
             (cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 +
                 cfg.n_qsa_layers * ((max_ctx + @max(1, cfg.idx_kpool) - 1) / @max(1, cfg.idx_kpool)) * cfg.idx_head_dim * 2)
         else
             0;
-        const safe_resident_limit = computeSafeResidentLimit(working_set, kv_est_bytes + idx_est_bytes, prefill_cap_est);
+        const prefill_cap = prefillCapacity(prefill_hint, phys_ram, working_set, kv_est_bytes + idx_est_bytes, total_trunk_bytes, cache_mb_override > 0);
+        const safe_resident_limit = computeSafeResidentLimit(working_set, kv_est_bytes + idx_est_bytes, prefill_cap);
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
         const enable_mtp = enable_mtp_req and !stream_mode;
 
@@ -760,6 +781,11 @@ pub const MetalEngine = struct {
                 n_regions += 1;
                 total_gpu_bytes += (pe - ps);
             }
+
+            // Overlap first-use Metal residency with pipeline and buffer initialization.
+            var weights: [regions.len]*c.MtlBuf = undefined;
+            for (regions[0..n_regions], 0..) |region, i| weights[i] = region.?.buf;
+            c.mtl_prime_weights(ctx, &weights, n_regions);
 
             const clr: []const u8 = if (std.c.isatty(2) != 0) "\r\x1b[K" else "";
             std.debug.print("{s}[airmind-metal] Device: {s} | mapped {d} non-overlapping regions = {d:.1} MiB (working_set={d} MiB)\n", .{
@@ -1096,7 +1122,6 @@ pub const MetalEngine = struct {
         const kv_dim = cfg.n_head_kv * cfg.head_dim;
         const ple_hist_len = if (cfg.ple_layer != null) (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size else 1;
 
-        const prefill_cap: usize = @min(PREFILL_CHUNK, @max(MAX_BATCH, prefill_hint));
         var has_qsa_indexer = (cfg.n_qsa_layers > 0 and cfg.idx_top_k > 0 and cfg.idx_kpool > 0 and cfg.idx_head_dim == 128 and cfg.idx_n_head == 4);
         if (has_qsa_indexer) {
             for (layers) |lg| {
@@ -1125,6 +1150,17 @@ pub const MetalEngine = struct {
             (c.mtl_buf_alloc_private(ctx, x_f16_bytes) orelse return error.MetalBufferAllocFailed)
         else
             try allocZeroed(ctx, 4);
+        // GDN and QSA are mutually exclusive in a layer. MoE runs only after
+        // attention and consumes gathered inputs before producing slot outputs.
+        // Reuse these three buffers on the serial encoder, never the KV, recurrent
+        // state or rollback banks. The GDN fields own the allocations.
+        const q_dim = cfg.n_head * cfg.head_dim;
+        const projection_scratch = try allocZeroed(ctx, prefill_cap * @max(conv_dim + val_dim, 8 * cfg.n_embd) * 4);
+        errdefer c.mtl_buf_free(projection_scratch);
+        const conv_scratch = try allocZeroed(ctx, prefill_cap * @max(conv_dim, 2 * q_dim, hc_dim) * 4);
+        errdefer c.mtl_buf_free(conv_scratch);
+        const gate_scratch = try allocZeroed(ctx, prefill_cap * @max(val_dim, q_dim) * 4);
+        errdefer c.mtl_buf_free(gate_scratch);
         var eng: MetalEngine = .{
             .allocator = allocator,
             .ctx = ctx,
@@ -1184,10 +1220,10 @@ pub const MetalEngine = struct {
                 try allocZeroed(ctx, ple_hist_len * hc_dim * 4),
             },
 
-            .buf_gdn_qkvz = try allocZeroed(ctx, prefill_cap * (conv_dim + val_dim) * 4),
+            .buf_gdn_qkvz = projection_scratch,
             .buf_gdn_ba = try allocZeroed(ctx, prefill_cap * 2 * cfg.ssm_n_v_heads * 4),
-            .buf_gdn_conv_out = try allocZeroed(ctx, prefill_cap * conv_dim * 4),
-            .buf_gdn_attn_out = try allocZeroed(ctx, prefill_cap * val_dim * 4),
+            .buf_gdn_conv_out = conv_scratch,
+            .buf_gdn_attn_out = gate_scratch,
             .buf_gdn_conv_hist = .{
                 try allocZeroed(ctx, cfg.n_recr_layers * (cfg.ssm_conv_kernel - 1) * conv_dim * 4),
                 try allocZeroed(ctx, cfg.n_recr_layers * (cfg.ssm_conv_kernel - 1) * conv_dim * 4),
@@ -1200,13 +1236,13 @@ pub const MetalEngine = struct {
             .buf_save_gdn_conv_out = try allocZeroed(ctx, cfg.n_recr_layers * MAX_BATCH * conv_dim * 4),
             .buf_save_gdn_ba = try allocZeroed(ctx, cfg.n_recr_layers * MAX_BATCH * 2 * cfg.ssm_n_v_heads * 4),
 
-            .buf_qsa_qfull = try allocZeroed(ctx, prefill_cap * 2 * cfg.n_head * cfg.head_dim * 4),
+            .buf_qsa_qfull = conv_scratch,
             .buf_qsa_q = try allocZeroed(ctx, prefill_cap * cfg.n_head * cfg.head_dim * 4),
-            .buf_qsa_gate = try allocZeroed(ctx, prefill_cap * cfg.n_head * cfg.head_dim * 4),
+            .buf_qsa_gate = gate_scratch,
             .buf_qsa_k = try allocZeroed(ctx, prefill_cap * kv_dim * 4),
             .buf_qsa_v = try allocZeroed(ctx, prefill_cap * kv_dim * 4),
             .buf_qsa_out = try allocZeroed(ctx, prefill_cap * cfg.n_head * cfg.head_dim * 4),
-            .buf_qsa_split = try allocZeroed(ctx, cfg.n_head * QSA_MAX_SPLITS * (2 + cfg.head_dim) * 4),
+            .buf_qsa_split = try allocZeroed(ctx, MAX_BATCH * cfg.n_head * QSA_MAX_SPLITS * (2 + cfg.head_dim) * 4),
             .buf_kv_k = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
             .buf_kv_v = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
             .buf_idx_k_raw = try allocZeroed(ctx, if (has_qsa_indexer) cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 else 4),
@@ -1232,7 +1268,7 @@ pub const MetalEngine = struct {
             .buf_moe_exp_cnt = try allocZeroed(ctx, 256 * 4),
             .buf_moe_exp_off = try allocZeroed(ctx, (256 + 1 + 3 * (256 + (prefill_cap * 8 + 63) / 64 + 16)) * 4),
             .buf_moe_packed = try allocZeroed(ctx, prefill_cap * 8 * 4),
-            .buf_moe_slot_down = try allocZeroed(ctx, prefill_cap * 8 * cfg.n_embd * 4),
+            .buf_moe_slot_down = projection_scratch,
             .buf_hc_gate = try allocZeroed(ctx, 4), // aliased to buf_moe_slot_down during HC mix!
             .buf_w_f16 = buf_w_f16,
             .buf_x_f16 = buf_x_f16,
@@ -1333,6 +1369,10 @@ pub const MetalEngine = struct {
         w.tg_x = 64;
     }
 
+    fn usesDedupMoe(lg: *const LayerGpu) bool {
+        return lg.moe_gate_exps.ggml_type == .iq4_xs and lg.moe_up_exps.ggml_type == .iq4_xs;
+    }
+
     fn precompilePipelines(self: *MetalEngine) void {
         self.hc_head_down.pipe = self.getSpecPipe(PipeKind.hc_down, @intFromEnum(self.hc_head_down.ggml_type), 0);
         self.hc_head_down.pipe_b = self.getSpecPipe(PipeKind.hc_down_b, @intFromEnum(self.hc_head_down.ggml_type), 4);
@@ -1373,8 +1413,10 @@ pub const MetalEngine = struct {
             lg.p_moe_gate_up_b = self.getSpecPipe(PipeKind.moe_gate_up_b, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
             lg.p_moe_shexp_gate_up_b = self.getSpecPipe(PipeKind.moe_shexp_gate_up_b, @intFromEnum(lg.moe_gate_shexp.ggml_type), @intFromEnum(lg.moe_up_shexp.ggml_type));
             lg.p_moe_down_b = self.getSpecPipe(PipeKind.moe_down_b, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
-            _ = self.getSpecPipe(PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
-            _ = self.getSpecPipe(PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
+            if (self.exp_cache == null and usesDedupMoe(lg)) {
+                _ = self.getSpecPipe(PipeKind.moe_gate_up_dedup_m4, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
+                _ = self.getSpecPipe(PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
+            }
             if (self.exp_cache != null) {
                 lg.p_moe_gate_up_cached = self.getSpecPipe(PipeKind.moe_gate_up_cached, @intFromEnum(lg.moe_gate_exps.ggml_type), @intFromEnum(lg.moe_up_exps.ggml_type));
                 lg.p_moe_down_cached = self.getSpecPipe(PipeKind.moe_down_cached, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
@@ -1505,6 +1547,14 @@ pub const MetalEngine = struct {
         const pipe = c.mtl_pipe_create_spec(self.ctx, name, fc0, fc1) orelse @panic("Metal specialized pipeline failed");
         self.spec_pipes.put(self.allocator, key, pipe) catch @panic("OOM spec_pipes");
         return pipe;
+    }
+
+    /// One-shot CLI and prefix-cache loads do not use the session sleep loop.
+    /// Recheck before each large dispatch so warm devices retain the old limit.
+    pub fn nextPrefillChunk(self: *const MetalEngine, remaining: usize) usize {
+        const chunk = @min(self.prefill_cap, remaining);
+        if (chunk <= 512) return chunk;
+        return @min(chunk, computeThermalPacing(.auto, thermalState(), isLowPowerMode()).prefill_chunk_cap);
     }
 
     pub fn maxPrefillChunk(self: *const MetalEngine) usize {
@@ -1925,7 +1975,6 @@ pub const MetalEngine = struct {
         c.mtl_buf_free(self.buf_moe_exp_cnt);
         c.mtl_buf_free(self.buf_moe_exp_off);
         c.mtl_buf_free(self.buf_moe_packed);
-        c.mtl_buf_free(self.buf_moe_slot_down);
         c.mtl_buf_free(self.buf_hc_gate);
         c.mtl_buf_free(self.buf_w_f16);
         c.mtl_buf_free(self.buf_x_f16);
@@ -1953,9 +2002,7 @@ pub const MetalEngine = struct {
         c.mtl_buf_free(self.buf_save_gdn_qkvz);
         c.mtl_buf_free(self.buf_save_gdn_conv_out);
         c.mtl_buf_free(self.buf_save_gdn_ba);
-        c.mtl_buf_free(self.buf_qsa_qfull);
         c.mtl_buf_free(self.buf_qsa_q);
-        c.mtl_buf_free(self.buf_qsa_gate);
         c.mtl_buf_free(self.buf_qsa_k);
         c.mtl_buf_free(self.buf_qsa_v);
         c.mtl_buf_free(self.buf_qsa_out);
@@ -2019,6 +2066,9 @@ pub const MetalEngine = struct {
         moe_down_ms: f64 = 0,
         lm_head_ms: f64 = 0,
         ple_ms: f64 = 0,
+        unique_experts: usize = 0,
+        adjacent_matches: usize = 0,
+        expert_slots: usize = 0,
     };
 
     pub fn profilePrefill(self: *MetalEngine, tokens: []const u32) !ProfileBreakdown {
@@ -2078,14 +2128,12 @@ pub const MetalEngine = struct {
                     const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                     const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
                     c.mtl_enc_run(e, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
-                    const nbufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, self.buf_gdn_qkvz, self.buf_f32 };
-                    const noffs = [_]u64{ 0, 0, lg.gdn_ssm_norm };
-                    c.mtl_enc_run(e, self.p_gdn_norm_gate_b, &nbufs, &noffs, 3, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), M_u, 1, 128, 1, 1);
+                    self.encodeGdnGate(e, lg, grp, self.buf_gdn_qkvz, 0, self.usesHalfInput(lg.gdn_ssm_out, M_u));
                     pb.gdn_rec_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
                 }
                 {
                     const e = c.mtl_enc_begin(self.ctx);
-                    self.encodeSgmGemm(e, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
+                    self.encodeSgmGemmOpt(e, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0, true);
                     pb.gdn_proj_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
                 }
             } else {
@@ -2176,126 +2224,17 @@ pub const MetalEngine = struct {
         return pb;
     }
 
-    pub fn profileBatch4(self: *MetalEngine) !ProfileBreakdown {
-        const cfg = &self.cfg;
-        var pb = ProfileBreakdown{};
-        const M_u: u32 = 4;
-        const n_embd_u: u32 = @intCast(cfg.n_embd);
-        const hc_mult_u: u32 = @intCast(cfg.hc_mult);
-        const hc_dim_u: u32 = n_embd_u * hc_mult_u;
-        const key_dim: u32 = @intCast(cfg.ssm_state_size * cfg.ssm_n_k_heads);
-        const val_dim: u32 = @intCast(cfg.ssm_state_size * cfg.ssm_n_v_heads);
-        const conv_dim: u32 = key_dim * 2 + val_dim;
-        const qkvz_stride: u32 = conv_dim + val_dim;
-        const src_bank = self.bank;
-        const dst_bank = self.bank ^ 1;
+    fn endProfileSection(self: *MetalEngine, enc: **c.MtlEnc, ms: *f64) void {
+        ms.* += c.mtl_enc_commit_and_wait(enc.*) * 1000.0;
+        enc.* = c.mtl_enc_begin(self.ctx);
+    }
 
-        for (self.layers, 0..) |*lg, il| {
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                self.encodeHcMixBatch(e, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, true, M_u);
-                pb.hc_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-            if (lg.is_recr) {
-                const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
-                const conv_hist_off = recr_idx * (cfg.ssm_conv_kernel - 1) * conv_dim * 4;
-                const ssm_state_off = recr_idx * cfg.ssm_n_v_heads * cfg.ssm_state_size * cfg.ssm_state_size * 4;
-                const save_qkvz_off = recr_idx * MAX_BATCH * qkvz_stride * 4;
-                const save_conv_off = recr_idx * MAX_BATCH * conv_dim * 4;
-                const save_ba_off = recr_idx * MAX_BATCH * 2 * cfg.ssm_n_v_heads * 4;
-                {
-                    const e = c.mtl_enc_begin(self.ctx);
-                    self.encodeMatMulBatch(e, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_save_gdn_qkvz, save_qkvz_off, M_u);
-                    self.encodeMatMulBatch(e, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_save_gdn_ba, save_ba_off, M_u);
-                    pb.gdn_proj_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-                }
-                {
-                    const e = c.mtl_enc_begin(self.ctx);
-                    const gcp = BatchGdnConvParams{ .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .kern = @intCast(cfg.ssm_conv_kernel), .M = M_u, .write_out = 1 };
-                    const cbufs = [_]*c.MtlBuf{ self.buf_save_gdn_qkvz, self.buf_f32, self.buf_gdn_conv_hist[src_bank], self.buf_gdn_conv_hist[dst_bank], self.buf_save_gdn_conv_out };
-                    const coffs = [_]u64{ save_qkvz_off, lg.gdn_conv1d, conv_hist_off, conv_hist_off, save_conv_off };
-                    c.mtl_enc_run(e, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, 1, 1, 256, 1, 1);
-                    const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = conv_dim, .eps = cfg.rms_eps };
-                    const l2b = [_]*c.MtlBuf{self.buf_save_gdn_conv_out};
-                    const l2o = [_]u64{save_conv_off};
-                    c.mtl_enc_run(e, self.p_gdn_l2norm_qk_b, &l2b, &l2o, 1, &l2p, @sizeOf(BatchL2Params), @intCast(2 * cfg.ssm_n_k_heads), M_u, 1, 128, 1, 1);
-                    const grp = BatchGdnRecParams{ .S = @intCast(cfg.ssm_state_size), .H_k = @intCast(cfg.ssm_n_k_heads), .H_v = @intCast(cfg.ssm_n_v_heads), .key_dim = key_dim, .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .M = M_u, .write_out = 1, .eps = cfg.rms_eps };
-                    const rbufs = [_]*c.MtlBuf{ self.buf_save_gdn_conv_out, self.buf_save_gdn_qkvz, self.buf_save_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
-                    const roffs = [_]u64{ save_conv_off, save_qkvz_off, save_ba_off, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
-                    c.mtl_enc_run(e, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
-                    const nbufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, self.buf_save_gdn_qkvz, self.buf_f32 };
-                    const noffs = [_]u64{ 0, save_qkvz_off, lg.gdn_ssm_norm };
-                    c.mtl_enc_run(e, self.p_gdn_norm_gate_b, &nbufs, &noffs, 3, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), M_u, 1, 128, 1, 1);
-                    pb.gdn_rec_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-                }
-                {
-                    const e = c.mtl_enc_begin(self.ctx);
-                    self.encodeMatMulHcCombineBatch(e, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, M_u);
-                    pb.gdn_proj_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-                }
-            } else {
-                const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
-                const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
-                {
-                    const e = c.mtl_enc_begin(self.ctx);
-                    self.encodeMatMulBatch(e, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
-                    self.encodeMatMulBatch(e, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, M_u);
-                    self.encodeMatMulBatch(e, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, M_u);
-                    self.encodeMatMulHcCombineBatch(e, lg.qsa_wo, self.buf_qsa_out, 0, M_u);
-                    pb.qsa_proj_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-                }
-                _ = kv_layer_off;
-            }
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                self.encodeHcMixBatch(e, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, true, M_u);
-                pb.hc_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                self.encodeMatMulBatch(e, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, M_u);
-                const mtp = MoeTopkParams{ .n_expert = @intCast(cfg.n_expert), .n_expert_used = @intCast(cfg.n_expert_used), .n_embd = n_embd_u };
-                const bufs = [_]*c.MtlBuf{ self.buf_moe_router, self.buf_f32, self.buf_cur, self.buf_moe_top_idx, self.buf_moe_top_w, self.buf_moe_sh_gate };
-                const offs = [_]u64{ 0, lg.moe_gate_inp_shexp, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, self.p_moe_top8_b, &bufs, &offs, 6, &mtp, @sizeOf(MoeTopkParams), 1, M_u, 1, 256, 1, 1);
-                pb.moe_router_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                const mgup = MoeGateUpParams{ .n_embd = n_embd_u, .n_ff = @intCast(cfg.n_ff_exp), .row_bytes_g = lg.moe_gate_exps.row_bytes, .row_bytes_u = lg.moe_up_exps.row_bytes, .exp_bytes_g = lg.moe_gate_exps.exp_bytes, .exp_bytes_u = lg.moe_up_exps.exp_bytes, .type_g = @intFromEnum(lg.moe_gate_exps.ggml_type), .type_u = @intFromEnum(lg.moe_up_exps.ggml_type) };
-                const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_cur, self.buf_moe_top_idx, self.buf_moe_act, self.buf_tables };
-                const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, lg.p_moe_gate_up_b.?, &bufs, &offs, 6, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, @intCast(cfg.n_expert_used), M_u, 64, 1, 1);
-                pb.moe_gate_up_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                const sbp = BatchShExpParams{ .n_embd = n_embd_u, .n_ff = @intCast(cfg.n_ff_shexp), .row_bytes_g = lg.moe_gate_shexp.row_bytes, .row_bytes_u = lg.moe_up_shexp.row_bytes, .M = M_u };
-                const bufs = [_]*c.MtlBuf{ lg.moe_gate_shexp.buf, lg.moe_up_shexp.buf, self.buf_cur, self.buf_moe_sh_act, self.buf_tables };
-                const offs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
-                c.mtl_enc_run(e, lg.p_moe_shexp_gate_up_b.?, &bufs, &offs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
-                pb.moe_shexp_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-            {
-                const e = c.mtl_enc_begin(self.ctx);
-                const mdp = MoeDownParams{ .n_ff = @intCast(cfg.n_ff_exp), .n_embd = n_embd_u, .row_bytes_d = lg.moe_down_exps.row_bytes, .exp_bytes_d = lg.moe_down_exps.exp_bytes, .type_d = @intFromEnum(lg.moe_down_exps.ggml_type), .row_bytes_sh = lg.moe_down_shexp.row_bytes, .type_sh = @intFromEnum(lg.moe_down_shexp.ggml_type) };
-                const bufs = [_]*c.MtlBuf{ lg.moe_down_exps.buf, lg.moe_down_shexp.buf, self.buf_moe_act, self.buf_moe_sh_act, self.buf_moe_top_idx, self.buf_moe_top_w, self.buf_moe_sh_gate, self.buf_hc_inject, self.buf_res_hc, self.buf_tables };
-                const offs = [_]u64{ lg.moe_down_exps.offset, lg.moe_down_shexp.offset, 0, 0, 0, 0, 0, 0, 0, 0 };
-                c.mtl_enc_run(e, lg.p_moe_down_b.?, &bufs, &offs, 10, &mdp, @sizeOf(MoeDownParams), (n_embd_u + 7) / 8, M_u, 1, 64, 1, 1);
-                pb.moe_down_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-            }
-        }
-        {
-            const e = c.mtl_enc_begin(self.ctx);
-            self.encodeHcMixBatch(e, self.hc_head_norm, self.hc_head_down, self.hc_head_up, false, M_u);
-            pb.hc_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-        }
-        {
-            const e = c.mtl_enc_begin(self.ctx);
-            self.encodeMatMulBatch(e, self.output, self.buf_cur, 0, self.buf_logits, 0, M_u);
-            pb.lm_head_ms += c.mtl_enc_commit_and_wait(e) * 1000.0;
-        }
-        _ = hc_dim_u;
+    /// Use the real verification kernels, but time each stage in isolation.
+    /// Streaming uses its own asynchronous command buffers and cannot be split this way.
+    pub fn profileBatch4(self: *MetalEngine, tokens: [4]u32) !ProfileBreakdown {
+        if (self.exp_cache != null) return error.StreamingProfileUnsupported;
+        var pb = ProfileBreakdown{};
+        _ = try self.forwardBatchImpl(&tokens, .all, &pb);
         return pb;
     }
 
@@ -2639,21 +2578,7 @@ pub const MetalEngine = struct {
     fn encodeQsaAttnSingle(self: *MetalEngine, enc: *c.MtlEnc, kv_k_buf: *c.MtlBuf, kv_v_buf: *c.MtlBuf, kv_layer_off: u64, seq_len: usize) void {
         const cfg = &self.cfg;
         if (seq_len >= 512) {
-            const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (seq_len + 255) / 256));
-            const sp = QsaSplitParams{
-                .n_head = @intCast(cfg.n_head),
-                .n_head_kv = @intCast(cfg.n_head_kv),
-                .head_dim = @intCast(cfg.head_dim),
-                .seq_len = @intCast(seq_len),
-                .n_splits = n_splits,
-            };
-            const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, kv_k_buf, kv_v_buf, self.buf_qsa_split };
-            const soffs = [_]u64{ 0, kv_layer_off, kv_layer_off, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_attn_splitk, &sbufs, &soffs, 4, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
-
-            const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
-            const roffs = [_]u64{ 0, 0, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
+            self.encodeQsaSplit(enc, kv_k_buf, kv_v_buf, kv_layer_off, seq_len, 1, false);
         } else {
             const qap = QsaAttnParams{
                 .n_head = @intCast(cfg.n_head),
@@ -2667,31 +2592,40 @@ pub const MetalEngine = struct {
         }
     }
 
-    fn encodeQsaAttnSingleSparse(self: *MetalEngine, enc: *c.MtlEnc, kv_k_buf: *c.MtlBuf, kv_v_buf: *c.MtlBuf, kv_layer_off: u64, seq_len: usize) void {
+    /// Grid Z indexes independent causal queries. The merge sees a flat [query, head]
+    /// axis, so every output reads only its own partials, in the original split order.
+    fn encodeQsaSplit(self: *MetalEngine, enc: *c.MtlEnc, kv_k_buf: *c.MtlBuf, kv_v_buf: *c.MtlBuf, kv_layer_off: u64, first_len: usize, count: u32, sparse: bool) void {
         const cfg = &self.cfg;
-        const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (cfg.idx_top_k + 255) / 256));
-        const ssp = QsaSparseSplitParams{
-            .n_head = @intCast(cfg.n_head),
-            .n_head_kv = @intCast(cfg.n_head_kv),
-            .head_dim = @intCast(cfg.head_dim),
-            .seq_len = @intCast(seq_len),
-            .n_splits = n_splits,
-            .kpool = @intCast(cfg.idx_kpool),
-        };
-        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_split };
-        const soffs = [_]u64{ 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
-        c.mtl_enc_run(enc, self.p_qsa_attn_sparse_splitk, &sbufs, &soffs, 6, &ssp, @sizeOf(QsaSparseSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
-
+        std.debug.assert(count > 0 and count <= MAX_BATCH);
+        const limit = if (sparse) cfg.idx_top_k else first_len + count - 1;
         const sp = QsaSplitParams{
             .n_head = @intCast(cfg.n_head),
             .n_head_kv = @intCast(cfg.n_head_kv),
             .head_dim = @intCast(cfg.head_dim),
-            .seq_len = @intCast(seq_len),
-            .n_splits = n_splits,
+            .seq_len = @intCast(first_len),
+            .n_splits = @intCast(@min(QSA_MAX_SPLITS, (limit + 255) / 256)),
         };
+        if (sparse) {
+            const ssp = QsaSparseSplitParams{
+                .n_head = sp.n_head,
+                .n_head_kv = sp.n_head_kv,
+                .head_dim = sp.head_dim,
+                .seq_len = sp.seq_len,
+                .n_splits = sp.n_splits,
+                .kpool = @intCast(cfg.idx_kpool),
+                .sel_stride = @intCast(self.idx_max_sel_blks),
+            };
+            const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_split };
+            const soffs = [_]u64{ 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
+            c.mtl_enc_run(enc, self.p_qsa_attn_sparse_splitk, &sbufs, &soffs, 6, &ssp, @sizeOf(QsaSparseSplitParams), sp.n_head, sp.n_splits, count, 32, 1, 1);
+        } else {
+            const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, kv_k_buf, kv_v_buf, self.buf_qsa_split };
+            const soffs = [_]u64{ 0, kv_layer_off, kv_layer_off, 0 };
+            c.mtl_enc_run(enc, self.p_qsa_attn_splitk, &sbufs, &soffs, 4, &sp, @sizeOf(QsaSplitParams), sp.n_head, sp.n_splits, count, 32, 1, 1);
+        }
         const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
         const roffs = [_]u64{ 0, 0, 0 };
-        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
+        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), sp.n_head * count, 1, 1, 32, 1, 1);
     }
 
     fn encodeSingleLayerToken(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, pos: usize) void {
@@ -2707,7 +2641,7 @@ pub const MetalEngine = struct {
 
         if (lg.has_ple) {
             const b_pk = self.buf_moe_slot_down;
-            const b_pg = self.buf_gdn_qkvz;
+            const b_pg = self.buf_xn_hc; // Distinct from b_pk until PLE convolution finishes.
             const b_pn = self.buf_qsa_qfull;
             self.encodeMatVec(enc, lg.ple_key, self.buf_ple_emb, 0, b_pk, 0);
             self.encodeMatVec(enc, lg.ple_value, self.buf_ple_emb, 0, self.buf_ple_val, 0);
@@ -2832,7 +2766,7 @@ pub const MetalEngine = struct {
             c.mtl_enc_dispatch(enc, @intCast(cfg.n_head + cfg.n_head_kv), 1, 1, 256, 1, 1);
 
             if (use_sparse) {
-                self.encodeQsaAttnSingleSparse(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1);
+                self.encodeQsaSplit(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1, 1, true);
             } else {
                 self.encodeQsaAttnSingle(enc, kv_k_buf, kv_v_buf, kv_layer_off, pos + 1);
             }
@@ -3094,7 +3028,7 @@ pub const MetalEngine = struct {
     /// Reads all weights ONCE across M tokens, writes updated recurrent state to `bank ^ 1`
     /// (leaving `bank` untouched for instant zero-copy rollback!).
     /// Caller MUST call either `commitBatch(M)` (0 ms) or `rollbackBatch(n_accept)` (~0.5 ms)!
-    /// High-throughput Apple M4 `simdgroup_matrix` Prefill chunk (1 <= M <= PREFILL_CHUNK = 64)!
+    /// High-throughput Apple M4 `simdgroup_matrix` Prefill chunk (1 <= M <= PREFILL_CHUNK)!
     /// Uses hardware 8x8 matrix multiply units for ALL dense layers + Expert-Grouped MoE
     /// (reading each active MoE expert ONCE per chunk instead of per token!).
     /// Automatically commits recurrent state (`bank ^= 1; pos += M`).
@@ -3339,6 +3273,8 @@ pub const MetalEngine = struct {
         M_u: u32,
         src_bank: u1,
         dst_bank: u1,
+        ingest_dflash: bool,
+        compute_last_logits: bool,
     ) void {
         const enc = enc_ptr.*;
         const cfg = &self.cfg;
@@ -3351,9 +3287,16 @@ pub const MetalEngine = struct {
         const conv_dim: u32 = key_dim * 2 + val_dim;
         const qkvz_stride: u32 = conv_dim + val_dim;
 
+        // All rows must update the recurrent or KV state, but the final FFN
+        // is token-local. Native MTP also consumes the other trunk rows.
+        const terminal = il + 1 == self.layers.len and self.mtp == null and self.exp_cache == null;
+        const state_only = terminal and !compute_last_logits;
+        const start = if (terminal) finalOutputStart(M_u) else 0;
+        const residual_offset = @as(u64, start) * hc_dim_u * 4;
+        const output_rows = M_u - start;
         if (lg.has_ple) {
             const b_pk = self.buf_moe_slot_down;
-            const b_pg = self.buf_gdn_qkvz;
+            const b_pg = self.buf_xn_hc; // Distinct from b_pk until PLE convolution finishes.
             const b_pn = self.buf_qsa_qfull;
             self.encodeSgmGemm(enc, lg.ple_key, self.buf_ple_emb, 0, b_pk, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
             self.encodeSgmGemm(enc, lg.ple_value, self.buf_ple_emb, 0, self.buf_ple_val, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0);
@@ -3372,9 +3315,12 @@ pub const MetalEngine = struct {
 
         // Attention HC mix via hardware simdgroup_matrix!
         self.encodeHcMixSgm(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, M_u);
-        if (self.dflash2) |*df| {
-            if (df.tapIndexForLayer(il)) |ti| {
-                df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), M_u);
+        // Earlier chunks fall outside the draft KV window; their taps are never consumed.
+        if (ingest_dflash) {
+            if (self.dflash2) |*df| {
+                if (df.tapIndexForLayer(il)) |ti| {
+                    df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), M_u);
+                }
             }
         }
 
@@ -3404,11 +3350,10 @@ pub const MetalEngine = struct {
             const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, ssm_src, ssm_dst, self.buf_gdn_attn_out };
             const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
             c.mtl_enc_run(enc, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
-            const nbufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, self.buf_gdn_qkvz, self.buf_f32 };
-            const noffs = [_]u64{ 0, 0, lg.gdn_ssm_norm };
-            c.mtl_enc_run(enc, self.p_gdn_norm_gate_b, &nbufs, &noffs, 3, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), M_u, 1, 128, 1, 1);
+            if (state_only) return;
+            self.encodeGdnGate(enc, lg, grp, self.buf_gdn_qkvz, 0, self.usesHalfInput(lg.gdn_ssm_out, M_u));
 
-            self.encodeSgmGemm(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
+            self.encodeSgmGemmOpt(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0, true);
         } else {
             const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
             const kv_k_buf = self.buf_kv_k;
@@ -3416,42 +3361,55 @@ pub const MetalEngine = struct {
             const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
             self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, true, true);
-            const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, true, true);
+            const use_sparse = !state_only and self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, true, true);
 
-            self.encodeSgmGemmOpt(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
+            if (!state_only) self.encodeSgmGemmOpt(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
 
-            const qpp = QsaPrepParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .rope_dim = @intCast(cfg.rope_dim), .pos = @intCast(base_pos), .max_ctx = @intCast(self.max_ctx), .eps = cfg.rms_eps };
+            const qpp = QsaPrepParams{ .n_head = if (state_only) 0 else @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .rope_dim = @intCast(cfg.rope_dim), .pos = @intCast(base_pos), .max_ctx = @intCast(self.max_ctx), .eps = cfg.rms_eps };
             const qbufs = [_]*c.MtlBuf{ self.buf_qsa_qfull, self.buf_qsa_k, self.buf_qsa_v, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf };
             const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
-            c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), qpp.n_head + qpp.n_head_kv, M_u, 1, 256, 1, 1);
 
+            if (state_only) return;
+            // KV and pooled index keys cover every token. Only queries in the
+            // output suffix need attention, with their original absolute positions.
+            const q_offset = @as(u64, start) * cfg.n_head * cfg.head_dim * 4;
+            const group_offset = @as(u64, start / 4) * @sizeOf(u32);
             if (use_sparse) {
                 const sfp = QsaSparseFlashParams{
                     .n_head = @intCast(cfg.n_head),
                     .n_head_kv = @intCast(cfg.n_head_kv),
                     .head_dim = @intCast(cfg.head_dim),
-                    .base_pos = @intCast(base_pos),
-                    .M = M_u,
+                    .base_pos = @intCast(base_pos + start),
+                    .M = output_rows,
                     .kpool = @intCast(cfg.idx_kpool),
                     .max_sel_blks = @intCast(self.idx_max_sel_blks),
                 };
                 const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_out };
-                const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0, 0, 0 };
-                c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                const aoffs = [_]u64{ q_offset, q_offset, kv_layer_off, kv_layer_off, group_offset * self.idx_max_sel_blks, group_offset, 0 };
+                c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (output_rows + 3) / 4, 1, 256, 1, 1);
             } else {
-                const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos), .M = M_u };
+                const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos + start), .M = output_rows };
                 const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_qsa_out };
-                const aoffs = [_]u64{ 0, 0, kv_layer_off, kv_layer_off, 0 };
-                c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
+                const aoffs = [_]u64{ q_offset, q_offset, kv_layer_off, kv_layer_off, 0 };
+                c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (output_rows + 3) / 4, 1, 256, 1, 1);
             }
 
-            self.encodeSgmGemm(enc, lg.qsa_wo, self.buf_qsa_out, 0, self.buf_res_hc, 0, self.buf_hc_inject, 0, M_u, 1, 0, 0);
+            self.encodeSgmGemm(enc, lg.qsa_wo, self.buf_qsa_out, 0, self.buf_res_hc, residual_offset, self.buf_hc_inject, @as(u64, start) * hc_mult_u * 4, output_rows, 1, 0, 0);
         }
 
+        self.encodePrefillFfn(enc_ptr, gpu_s_acc, il, output_rows, residual_offset);
+    }
+
+    fn encodePrefillFfn(self: *MetalEngine, enc_ptr: **c.MtlEnc, gpu_s_acc: *f64, il: usize, M_u: u32, residual_offset: u64) void {
+        const enc = enc_ptr.*;
+        const cfg = &self.cfg;
+        const lg = &self.layers[il];
+        const n_embd_u: u32 = @intCast(cfg.n_embd);
         // FFN HC mix via hardware simdgroup_matrix!
-        self.encodeHcMixSgm(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u);
+        self.encodeHcMixSgmAt(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, M_u, residual_offset);
 
         // MoE Router via hardware simdgroup_matrix!
         self.encodeSgmGemmOpt(enc, lg.moe_gate_inp, self.buf_cur, 0, self.buf_moe_router, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
@@ -3513,7 +3471,7 @@ pub const MetalEngine = struct {
             {
                 const mrp = MoeReduceParams{ .n_embd = n_embd_u, .M = M_u };
                 const bufs = [_]*c.MtlBuf{ self.buf_moe_slot_down, self.buf_moe_sh_down, self.buf_moe_top_w, self.buf_moe_sh_gate, self.buf_hc_inject, self.buf_res_hc };
-                const offs = [_]u64{ 0, 0, 0, 0, 0, 0 };
+                const offs = [_]u64{ 0, 0, 0, 0, 0, residual_offset };
                 c.mtl_enc_run(enc, self.p_moe_reduce_hc_grp, &bufs, &offs, 6, &mrp, @sizeOf(MoeReduceParams), (n_embd_u + 255) / 256, M_u, 1, 256, 1, 1);
             }
         }
@@ -3659,7 +3617,7 @@ pub const MetalEngine = struct {
         const hc_mult_u: u32 = @intCast(hc_mult);
         const hc_dim_u: u32 = @intCast(hc_dim);
 
-        for (0..self.layers.len) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, base_pos, M_u, src_bank, dst_bank);
+        for (0..self.layers.len) |il| self.encodeSingleLayerPrefill(&enc, &gpu_s, il, base_pos, M_u, src_bank, dst_bank, ingest_dflash, compute_last_logits);
 
         // Only compute LM Head + Argmax on the LAST token (index M-1) of the final chunk!
         if (compute_last_logits) {
@@ -3703,6 +3661,21 @@ pub const MetalEngine = struct {
         return .{ .argmax_id = if (compute_last_logits) argmax_ptr.* else 0, .gpu_seconds = gpu_s };
     }
 
+    // The projection will read the cached half input iff the full GEMM path
+    // fits. Short batches and streaming models still need the FP32 output.
+    fn usesHalfInput(self: *const MetalEngine, w: GpuTensor, M: u32) bool {
+        if (M < 128 or (w.cols & 31) != 0) return false;
+        if (@as(usize, M) * w.cols * 2 > self.buf_x_f16_bytes) return false;
+        return w.ggml_type == .f16 or w.ggml_type == .q8_0 or @as(usize, w.rows) * w.cols * 2 <= self.buf_w_f16_bytes;
+    }
+
+    fn encodeGdnGate(self: *MetalEngine, enc: *c.MtlEnc, lg: *const LayerGpu, grp: BatchGdnRecParams, qkvz: *c.MtlBuf, offset: u64, to_half: bool) void {
+        const gp = GdnGateParams{ .heads = grp.H_v, .conv_dim = grp.conv_dim, .qkvz_stride = grp.qkvz_stride, .eps = grp.eps, .to_half = @intFromBool(to_half) };
+        const bufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, qkvz, self.buf_f32, self.buf_x_f16 };
+        const offs = [_]u64{ 0, offset, lg.gdn_ssm_norm, 0 };
+        c.mtl_enc_run(enc, self.p_gdn_norm_gate_b, &bufs, &offs, 4, &gp, @sizeOf(GdnGateParams), grp.H_v, grp.M, 1, 128, 1, 1);
+    }
+
     fn encodeSgmGemmOpt(
         self: *MetalEngine,
         enc: *c.MtlEnc,
@@ -3729,9 +3702,9 @@ pub const MetalEngine = struct {
             .extra1 = extra1,
         };
         const w_f16_need: usize = @as(usize, w.rows) * @as(usize, w.cols) * 2;
-        const x_f16_need: usize = @as(usize, M) * @as(usize, w.cols) * 2;
+        const half_input = self.usesHalfInput(w, M);
         // Fused on-the-fly dequant BM=64xBN=64 SGM GEMM for Q8_0 when buf_w_f16 is too small (e.g., 16 GiB Macs):
-        if (M >= 128 and gt == 8 and w_f16_need > self.buf_w_f16_bytes and x_f16_need <= self.buf_x_f16_bytes and (w.cols & 31) == 0) {
+        if (half_input and gt == 8 and w_f16_need > self.buf_w_f16_bytes) {
             if (!x_f16_ready) {
                 const cnt4: u32 = (M * w.cols) >> 2;
                 const cp = F32ToF16Params{ .count4 = cnt4 };
@@ -3745,7 +3718,7 @@ pub const MetalEngine = struct {
             c.mtl_enc_run(enc, pipe, &bufs, &offs, 5, &p, @sizeOf(SgmGemmParams), (M + 63) / 64, (w.rows + 63) / 64, 1, 128, 1, 1);
             return;
         }
-        if (M >= 128 and (gt == 1 or w_f16_need <= self.buf_w_f16_bytes) and x_f16_need <= self.buf_x_f16_bytes and (w.cols & 31) == 0) {
+        if (half_input) {
             // 1. Dequantize W ONCE into private FP16 buffer (SKIPPED if W is already native FP16, e.g. repacked MoE routers!)
             var w_src_buf = self.buf_w_f16;
             var w_src_off: u64 = 0;
@@ -3808,6 +3781,10 @@ pub const MetalEngine = struct {
     }
 
     fn encodeHcMixSgm(self: *MetalEngine, enc: *c.MtlEnc, norm_off: u64, down_w: GpuTensor, up_w: GpuTensor, M: u32) void {
+        self.encodeHcMixSgmAt(enc, norm_off, down_w, up_w, M, 0);
+    }
+
+    fn encodeHcMixSgmAt(self: *MetalEngine, enc: *c.MtlEnc, norm_off: u64, down_w: GpuTensor, up_w: GpuTensor, M: u32, residual_offset: u64) void {
         const n_embd: u32 = @intCast(self.cfg.n_embd);
         const hc_mult: u32 = @intCast(self.cfg.hc_mult);
         const hc_lr: u32 = @intCast(self.cfg.hc_low_rank);
@@ -3819,7 +3796,7 @@ pub const MetalEngine = struct {
             // 1. Single-pass res_hc -> FP32 buf_xn_hc (exact!) + FP16 buf_x_f16 (ready for hc_down!)
             const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
             const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc, self.buf_x_f16 };
-            const noffs = [_]u64{ 0, norm_off, 0, 0 };
+            const noffs = [_]u64{ residual_offset, norm_off, 0, 0 };
             c.mtl_enc_run(enc, self.p_hc_norm_f16_prefill, &nbufs, &noffs, 4, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
 
             // 2. HC down: reads buf_x_f16 directly (already populated by k_hc_norm_f16_prefill!)
@@ -3838,7 +3815,7 @@ pub const MetalEngine = struct {
 
         const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
         const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc };
-        const noffs = [_]u64{ 0, norm_off, 0 };
+        const noffs = [_]u64{ residual_offset, norm_off, 0 };
         c.mtl_enc_run(enc, self.p_hc_norm_b, &nbufs, &noffs, 3, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
 
         // HC down + inject + silu via hardware simdgroup_matrix (epilogue = 2)!
@@ -3852,11 +3829,15 @@ pub const MetalEngine = struct {
         c.mtl_enc_run(enc, self.p_hc_sigmoid_mean_b, &mbufs, &moffs, 3, &mp, @sizeOf(HcMeanParams), (n_embd + 255) / 256, M, 1, 256, 1, 1);
     }
 
-    pub fn forwardBatch(
-        self: *MetalEngine,
-        tokens: []const u32,
-        logits_mode: enum { none, last_only, all },
-    ) !BatchResult {
+    const LogitsMode = enum { none, last_only, all };
+
+    pub fn forwardBatch(self: *MetalEngine, tokens: []const u32, logits_mode: LogitsMode) !BatchResult {
+        return self.forwardBatchImpl(tokens, logits_mode, null);
+    }
+
+    fn forwardBatchImpl(self: *MetalEngine, tokens: []const u32, logits_mode: LogitsMode, pb: anytype) !BatchResult {
+        // Passing literal null compiles out all timing boundaries in normal inference.
+        const profiling = @TypeOf(pb) != @TypeOf(null);
         const M = tokens.len;
         std.debug.assert(M >= 1 and M <= MAX_BATCH);
         const cfg = &self.cfg;
@@ -3966,6 +3947,7 @@ pub const MetalEngine = struct {
                 const cbufs = [_]*c.MtlBuf{ b_pg, b_pn, self.buf_f32, self.buf_ple_conv_hist[src_bank], self.buf_ple_conv_hist[dst_bank], self.buf_res_hc };
                 const coffs = [_]u64{ 0, 0, lg.ple_conv1d, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_ple_conv_add_b, &cbufs, &coffs, 6, &pcp, @sizeOf(BatchPleConvParams), (hc_dim_u + 255) / 256, 1, 1, 256, 1, 1);
+                if (profiling) self.endProfileSection(&enc, &pb.ple_ms);
             }
 
             self.encodeHcMixBatch(enc, lg.hc_attn_norm, lg.hc_attn_down_inject, lg.hc_attn_up, true, M_u);
@@ -3974,6 +3956,7 @@ pub const MetalEngine = struct {
                     df.encodeCaptureTap(@ptrCast(enc), ti, @ptrCast(self.buf_cur), M_u);
                 }
             }
+            if (profiling) self.endProfileSection(&enc, &pb.hc_ms);
 
             if (lg.is_recr) {
                 const recr_idx: u64 = @intCast(cfg.recr_idx_of_layer[il]);
@@ -3987,6 +3970,7 @@ pub const MetalEngine = struct {
                 self.encodeMatMulBatch(enc, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_save_gdn_qkvz, save_qkvz_off, M_u);
                 const gdn_t_ok = (M_u <= 4 and (@intFromEnum(lg.gdn_qkv_gate.ggml_type) == 13 or @intFromEnum(lg.gdn_qkv_gate.ggml_type) == 12 or @intFromEnum(lg.gdn_qkv_gate.ggml_type) == 8));
                 self.encodeMatMulBatchOpt(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_save_gdn_ba, save_ba_off, M_u, gdn_t_ok);
+                if (profiling) self.endProfileSection(&enc, &pb.gdn_proj_ms);
 
                 const gcp = BatchGdnConvParams{
                     .conv_dim = conv_dim,
@@ -4018,11 +4002,11 @@ pub const MetalEngine = struct {
                 const rbufs = [_]*c.MtlBuf{ self.buf_save_gdn_conv_out, self.buf_save_gdn_qkvz, self.buf_save_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                 const roffs = [_]u64{ save_conv_off, save_qkvz_off, save_ba_off, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
                 c.mtl_enc_run(enc, self.p_gdn_rec_b, &rbufs, &roffs, 9, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), 4, 1, 128, 1, 1);
-                const nbufs = [_]*c.MtlBuf{ self.buf_gdn_attn_out, self.buf_save_gdn_qkvz, self.buf_f32 };
-                const noffs = [_]u64{ 0, save_qkvz_off, lg.gdn_ssm_norm };
-                c.mtl_enc_run(enc, self.p_gdn_norm_gate_b, &nbufs, &noffs, 3, &grp, @sizeOf(BatchGdnRecParams), @intCast(cfg.ssm_n_v_heads), M_u, 1, 128, 1, 1);
+                self.encodeGdnGate(enc, lg, grp, self.buf_save_gdn_qkvz, save_qkvz_off, false);
+                if (profiling) self.endProfileSection(&enc, &pb.gdn_rec_ms);
 
                 self.encodeMatMulHcCombineBatch(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, M_u);
+                if (profiling) self.endProfileSection(&enc, &pb.gdn_proj_ms);
             } else {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
                 const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
@@ -4031,11 +4015,13 @@ pub const MetalEngine = struct {
                 // group_size=1 so each speculative token m=0..M-1 selects its OWN strictly causal Top-512 blocks
                 // (never leaking future draft tokens into earlier tokens' block selection!)
                 const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 1, false, false);
+                if (profiling) self.endProfileSection(&enc, &pb.qsa_attn_ms);
 
                 self.encodeMatMulBatch(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
                 const qsa_t_ok = (M_u <= 8 and @intFromEnum(lg.qsa_wq.ggml_type) == 8);
                 self.encodeMatMulBatchOpt(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, M_u, qsa_t_ok);
                 self.encodeMatMulBatchOpt(enc, lg.qsa_wv, self.buf_cur, 0, self.buf_qsa_v, 0, M_u, qsa_t_ok);
+                if (profiling) self.endProfileSection(&enc, &pb.qsa_proj_ms);
 
                 const qpp = QsaPrepParams{
                     .n_head = @intCast(cfg.n_head),
@@ -4050,60 +4036,8 @@ pub const MetalEngine = struct {
                 const qoffs = [_]u64{ 0, 0, 0, lg.qsa_q_norm, lg.qsa_k_norm, self.rope_inv_freq_off, 0, 0, kv_layer_off, kv_layer_off };
                 c.mtl_enc_run(enc, self.p_qsa_qk_norm_rope_kv_b, &qbufs, &qoffs, 10, &qpp, @sizeOf(QsaPrepParams), @intCast(cfg.n_head + cfg.n_head_kv), M_u, 1, 256, 1, 1);
 
-                if (use_sparse) {
-                    const q_stride: u64 = @intCast(cfg.n_head * cfg.head_dim * 4);
-                    const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (cfg.idx_top_k + 255) / 256));
-                    for (0..M) |m| {
-                        const q_off = @as(u64, @intCast(m)) * q_stride;
-                        const grp: u64 = @intCast(m);
-                        const sel_off = grp * @as(u64, @intCast(self.idx_max_sel_blks)) * 4;
-                        const cnt_off = grp * 4;
-                        const seq_len_m: u32 = @intCast(base_pos + m + 1);
-                        const ssp = QsaSparseSplitParams{
-                            .n_head = @intCast(cfg.n_head),
-                            .n_head_kv = @intCast(cfg.n_head_kv),
-                            .head_dim = @intCast(cfg.head_dim),
-                            .seq_len = seq_len_m,
-                            .n_splits = n_splits,
-                            .kpool = @intCast(cfg.idx_kpool),
-                        };
-                        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_kv_k, self.buf_kv_v, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_split };
-                        const soffs = [_]u64{ q_off, kv_layer_off, kv_layer_off, sel_off, cnt_off, 0 };
-                        c.mtl_enc_run(enc, self.p_qsa_attn_sparse_splitk, &sbufs, &soffs, 6, &ssp, @sizeOf(QsaSparseSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
-
-                        const sp = QsaSplitParams{
-                            .n_head = @intCast(cfg.n_head),
-                            .n_head_kv = @intCast(cfg.n_head_kv),
-                            .head_dim = @intCast(cfg.head_dim),
-                            .seq_len = seq_len_m,
-                            .n_splits = n_splits,
-                        };
-                        const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
-                        const roffs = [_]u64{ 0, q_off, q_off };
-                        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
-                    }
-                } else if (base_pos >= 256) {
-                    // FlashDecoding Split-K for M<=8 verify at ctx>=256: launches 128-256 concurrent warps instead of 2 TGs!
-                    const q_stride: u64 = @intCast(cfg.n_head * cfg.head_dim * 4);
-                    for (0..M) |m| {
-                        const q_off = @as(u64, @intCast(m)) * q_stride;
-                        const seq_len_m = base_pos + m + 1;
-                        const n_splits: u32 = @intCast(@min(QSA_MAX_SPLITS, (seq_len_m + 255) / 256));
-                        const sp = QsaSplitParams{
-                            .n_head = @intCast(cfg.n_head),
-                            .n_head_kv = @intCast(cfg.n_head_kv),
-                            .head_dim = @intCast(cfg.head_dim),
-                            .seq_len = @intCast(seq_len_m),
-                            .n_splits = n_splits,
-                        };
-                        const sbufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_kv_k, self.buf_kv_v, self.buf_qsa_split };
-                        const soffs = [_]u64{ q_off, kv_layer_off, kv_layer_off, 0 };
-                        c.mtl_enc_run(enc, self.p_qsa_attn_splitk, &sbufs, &soffs, 4, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), n_splits, 1, 32, 1, 1);
-
-                        const rbufs = [_]*c.MtlBuf{ self.buf_qsa_split, self.buf_qsa_gate, self.buf_qsa_out };
-                        const roffs = [_]u64{ 0, q_off, q_off };
-                        c.mtl_enc_run(enc, self.p_qsa_attn_reduce, &rbufs, &roffs, 3, &sp, @sizeOf(QsaSplitParams), @intCast(cfg.n_head), 1, 1, 32, 1, 1);
-                    }
+                if (use_sparse or base_pos >= 256) {
+                    self.encodeQsaSplit(enc, self.buf_kv_k, self.buf_kv_v, kv_layer_off, base_pos + 1, M_u, use_sparse);
                 } else {
                     const qfp = QsaFlashParams{
                         .n_head = @intCast(cfg.n_head),
@@ -4117,10 +4051,13 @@ pub const MetalEngine = struct {
                     c.mtl_enc_run(enc, self.p_qsa_attn_flash, &abufs, &aoffs, 5, &qfp, @sizeOf(QsaFlashParams), @intCast(cfg.n_head_kv), (M_u + 3) / 4, 1, 256, 1, 1);
                 }
 
+                if (profiling) self.endProfileSection(&enc, &pb.qsa_attn_ms);
                 self.encodeMatMulHcCombineBatch(enc, lg.qsa_wo, self.buf_qsa_out, 0, M_u);
+                if (profiling) self.endProfileSection(&enc, &pb.qsa_proj_ms);
             }
 
             self.encodeHcMixBatch(enc, lg.hc_ffn_norm, lg.hc_ffn_down_inject, lg.hc_ffn_up, true, M_u);
+            if (profiling) self.endProfileSection(&enc, &pb.hc_ms);
 
             // Batched MoE: for M <= 4 F16 router + dedup MoE + ShExp share ONE buf_x_trans!
             const router_trans_m4 = (M_u <= 4 and @intFromEnum(lg.moe_gate_inp.ggml_type) == 1);
@@ -4131,10 +4068,26 @@ pub const MetalEngine = struct {
                 const tbufs = [_]*c.MtlBuf{ self.buf_moe_router, self.buf_f32, self.buf_cur, self.buf_moe_top_idx, self.buf_moe_top_w, self.buf_moe_sh_gate };
                 const toffs = [_]u64{ 0, lg.moe_gate_inp_shexp, 0, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_moe_top8_b, &tbufs, &toffs, 6, &mtp, @sizeOf(MoeTopkParams), 1, M_u, 1, 256, 1, 1);
+                if (profiling) {
+                    self.endProfileSection(&enc, &pb.moe_router_ms);
+                    // Count only after the router has completed. IDs are local to each layer.
+                    const ids: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_moe_top_idx)));
+                    const slots = ids[0 .. M * cfg.n_expert_used];
+                    pb.expert_slots += slots.len;
+                    for (slots, 0..) |id, i| {
+                        if (std.mem.indexOfScalar(u32, slots[0..i], id) == null) pb.unique_experts += 1;
+                        // Count each match once, across (0,1), (2,3), etc., irrespective of quantization.
+                        const k = cfg.n_expert_used;
+                        if ((i / k) % 2 == 1) {
+                            const start = i - i % k - k;
+                            if (std.mem.indexOfScalar(u32, slots[start..][0..k], id) != null) pb.adjacent_matches += 1;
+                        }
+                    }
+                }
 
                 if (self.exp_cache != null) {
                     self.encodeStreamedGroupedMoe(&enc, &gpu_s, il, M_u);
-                } else if (M_u <= 8 and @intFromEnum(lg.moe_gate_exps.ggml_type) == 23 and @intFromEnum(lg.moe_up_exps.ggml_type) == 23) {
+                } else if (M_u <= 8 and usesDedupMoe(lg)) {
                     // Ultra-fast Deduplicated Small-M MoE (M <= 4 uses half4 X_T, M = 5..8 uses interleaved half4[2] X_T + uint2 masks):
                     const is_m8 = (M_u > 4);
                     {
@@ -4172,6 +4125,7 @@ pub const MetalEngine = struct {
                             c.mtl_enc_run(enc, pipe_gu, &bufs, &offs, 8, &gup, @sizeOf(MoeGateUpDedupM4Params), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, M_u * @as(u32, @intCast(cfg.n_expert_used)), 1, 64, 1, 1);
                         }
                     }
+                    if (profiling) self.endProfileSection(&enc, &pb.moe_gate_up_ms);
                     {
                         const sbp = BatchShExpParams{
                             .n_embd = n_embd_u,
@@ -4191,6 +4145,7 @@ pub const MetalEngine = struct {
                             c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
                         }
                     }
+                    if (profiling) self.endProfileSection(&enc, &pb.moe_shexp_ms);
                     {
                         const pipe_dn = self.getSpecPipe(if (is_m8) PipeKind.moe_down_dedup_m8 else PipeKind.moe_down_dedup_m4, @intFromEnum(lg.moe_down_exps.ggml_type), @intFromEnum(lg.moe_down_shexp.ggml_type));
                         const dnp = MoeDownDedupM4Params{
@@ -4220,6 +4175,7 @@ pub const MetalEngine = struct {
                     const bufs = [_]*c.MtlBuf{ lg.moe_gate_exps.buf, lg.moe_up_exps.buf, self.buf_cur, self.buf_moe_top_idx, self.buf_moe_act, self.buf_tables };
                     const offs = [_]u64{ lg.moe_gate_exps.offset, lg.moe_up_exps.offset, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, lg.p_moe_gate_up_b.?, &bufs, &offs, 6, &mgup, @sizeOf(MoeGateUpParams), (@as(u32, @intCast(cfg.n_ff_exp)) + 3) / 4, @intCast(cfg.n_expert_used), M_u, 64, 1, 1);
+                    if (profiling) self.endProfileSection(&enc, &pb.moe_gate_up_ms);
 
                     const sbp = BatchShExpParams{
                         .n_embd = n_embd_u,
@@ -4238,6 +4194,7 @@ pub const MetalEngine = struct {
                         const soffs = [_]u64{ lg.moe_gate_shexp.offset, lg.moe_up_shexp.offset, 0, 0, 0 };
                         c.mtl_enc_run(enc, lg.p_moe_shexp_gate_up_b.?, &sbufs, &soffs, 5, &sbp, @sizeOf(BatchShExpParams), (@as(u32, @intCast(cfg.n_ff_shexp)) + 1) / 2, 1, 1, 64, 1, 1);
                     }
+                    if (profiling) self.endProfileSection(&enc, &pb.moe_shexp_ms);
 
                     const mdp = MoeDownParams{
                         .n_ff = @intCast(cfg.n_ff_exp),
@@ -4252,6 +4209,7 @@ pub const MetalEngine = struct {
                     const doffs = [_]u64{ lg.moe_down_exps.offset, lg.moe_down_shexp.offset, 0, 0, 0, 0, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, lg.p_moe_down_b.?, &dbufs, &doffs, 10, &mdp, @sizeOf(MoeDownParams), (n_embd_u + 7) / 8, M_u, 1, 64, 1, 1);
                 }
+                if (profiling) self.endProfileSection(&enc, &pb.moe_down_ms);
             }
         }
 
@@ -4291,6 +4249,7 @@ pub const MetalEngine = struct {
             c.mtl_enc_run(enc, self.p_argmax_s2, &a2b, &a2o, 3, null, 0, 1, 1, 1, 256, 1, 1);
         } else if (logits_mode == .all) {
             self.encodeHcMixBatch(enc, self.hc_head_norm, self.hc_head_down, self.hc_head_up, false, M_u);
+            if (profiling) self.endProfileSection(&enc, &pb.hc_ms);
             self.encodeMatMulBatch(enc, self.output, self.buf_cur, 0, self.buf_logits, 0, M_u);
 
             const ap = ArgmaxParams{ .n = @intCast(cfg.n_vocab) };
@@ -4303,6 +4262,7 @@ pub const MetalEngine = struct {
         }
 
         gpu_s += c.mtl_enc_commit_and_wait(enc);
+        if (profiling) pb.lm_head_ms = gpu_s * 1000.0;
         var out_ids: [MAX_BATCH]u32 = @splat(0);
         const argmax_ptr: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_argmax_out)));
         if (logits_mode == .last_only) {
@@ -4313,11 +4273,20 @@ pub const MetalEngine = struct {
         return .{ .argmax_ids = out_ids, .M = M, .gpu_seconds = gpu_s };
     }
 
-    /// Zero-copy O(1) commit when all M tokens in the last forwardBatch are accepted!
+    /// Borrow one row after forwardBatch(.all), before the next GPU pass.
+    pub fn batchLogits(self: *const MetalEngine, index: usize) LogitRow {
+        std.debug.assert(index < MAX_BATCH);
+        const values: [*]const f32 = @ptrCast(@alignCast(self.logitsPtr()));
+        const maxima: [*]const [256]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_argmax_vals)));
+        const n = self.cfg.n_vocab;
+        return .{ .values = values[index * n ..][0..n], .block_max = &maxima[index] };
+    }
+
     pub fn logitsPtr(self: *const MetalEngine) *anyopaque {
         return c.mtl_buf_contents(self.buf_logits);
     }
 
+    /// Zero-copy O(1) commit when all M tokens in the last forwardBatch are accepted!
     pub fn commitBatch(self: *MetalEngine, M: usize) void {
         self.bank ^= 1;
         self.pos += M;
@@ -4438,12 +4407,9 @@ pub const MetalEngine = struct {
         return 0;
     }
 
-    /// Builds a zero-extra-weight-RAM sorted frequency shortlist for `blk.40` MTP drafting (~35% of 248K vocab):
-    /// covers top ~48K English/Code/ASCII + top ~36K Chinese/CJK + all special control tokens (~2.9x faster draft LM Head,
-    /// while trunk verification STILL runs the full 248,320 vocabulary -> 100% mathematically lossless!).
+    /// Sorted draft candidates for MTP and DFlash2. Only the draft head is
+    /// restricted; the target always verifies over the complete vocabulary.
     pub fn initMtpShortlist(self: *MetalEngine, tok: *const tokenizer.Tokenizer) !void {
-        // Build the 90K frequency shortlist (~360 KiB) for BOTH blk.40 MTP and DFlash2 drafters!
-        // Previously gated on `self.mtp != null`, which accidentally forced DFlash2 to scan all 248K vocab rows (350 MiB vs 127 MiB)!
         const n_vocab = self.cfg.n_vocab;
         if (n_vocab <= 96000) return;
 
@@ -4537,6 +4503,11 @@ pub const MetalEngine = struct {
         if (self.mtp_shortlist_ids.len > 0) self.allocator.free(self.mtp_shortlist_ids);
         self.buf_mtp_shortlist = mbuf;
         self.mtp_shortlist_ids = owned;
+        for (&self.draft_bytes, 0..) |*kind, id| {
+            dec_buf.clearRetainingCapacity();
+            tok.decodeToken(@intCast(id), &dec_buf, self.allocator) catch continue;
+            kind.* = classifyDraftByte(dec_buf.items);
+        }
         self.p_mtp_shortlist = self.getSpecPipe(PipeKind.matvec_shortlist, @intFromEnum(self.output.ggml_type), 0);
     }
 
@@ -4559,8 +4530,55 @@ pub const MetalEngine = struct {
         }
     }
 
-    /// Draft 7 speculative tokens in parallel using DFlash2 (block_size=8, anchor=id_last).
+    const DraftByte = enum { other, digit, separator };
+    const numeric_vocab = 8192;
+
+    fn classifyDraftByte(piece: []const u8) DraftByte {
+        if (piece.len != 1) return .other;
+        return switch (piece[0]) {
+            '0'...'9' => .digit,
+            ' ', '\t', '\r', '\n', ',', '.', '-', '+', ':', ';', '[', ']', '|', '/' => .separator,
+            else => .other,
+        };
+    }
+
+    // Only look at verified output in the current turn. The anchor was emitted
+    // but has not yet been added to history. A nonnumeric piece exits immediately.
+    fn numericRun(kinds: *const [256]DraftByte, history: []const u32, anchor: u32, generated: usize) bool {
+        const window = 16;
+        if (generated < window or history.len < window - 1) return false;
+        if (anchor >= kinds.len or kinds[anchor] == .other) return false;
+        var digits: usize = @intFromBool(kinds[anchor] == .digit);
+        for (history[history.len - (window - 1) ..]) |id| {
+            if (id >= kinds.len or kinds[id] == .other) return false;
+            digits += @intFromBool(kinds[id] == .digit);
+        }
+        return digits >= window / 2;
+    }
+
+    fn draftWidth(compact: bool, small: bool, accepted_ema: f32) usize {
+        // EMA includes the anchor. Even at width 2 a predictable run can reach
+        // 3.0 and return to width 3; keep the old thresholds for ordinary text.
+        const threshold: f32 = if (compact) 2.75 else if (small) 2.2 else 1.5;
+        return if (accepted_ema >= threshold) 3 else 2;
+    }
+
+    pub fn draftAdaptive(self: *MetalEngine, anchor: u32, out: []u32, generated: usize, accepted_ema: f32, greedy: bool) !struct { count: usize, gpu_seconds: f64 } {
+        const compact = greedy and self.mtp_shortlist_ids.len > numeric_vocab and
+            numericRun(&self.draft_bytes, self.tok_history[0..self.pos], anchor, generated);
+        const small = self.exp_cache == null and self.total_gpu_bytes < 14 * 1024 * 1024 * 1024;
+        const count = @min(draftWidth(compact, small, accepted_ema), out.len);
+        // The first 65,536 shortlist entries are the contiguous vocabulary prefix.
+        const limit = if (compact) numeric_vocab else self.mtp_shortlist_ids.len;
+        const dt = try self.draftWithLimit(anchor, out[0..count], limit);
+        return .{ .count = count, .gpu_seconds = dt };
+    }
+
     pub fn draftDFlash2(self: *MetalEngine, id_last: u32, out_tokens: []u32) !f64 {
+        return self.draftWithLimit(id_last, out_tokens, self.mtp_shortlist_ids.len);
+    }
+
+    fn draftWithLimit(self: *MetalEngine, id_last: u32, out_tokens: []u32, limit: usize) !f64 {
         const df = &(self.dflash2 orelse return error.NoDFlash2);
         return df.draftBlock(
             id_last,
@@ -4574,7 +4592,7 @@ pub const MetalEngine = struct {
             self.output.row_bytes,
             @intCast(self.cfg.n_vocab),
             if (self.buf_mtp_shortlist) |b| @ptrCast(b) else null,
-            @intCast(self.mtp_shortlist_ids.len),
+            @intCast(limit),
             @ptrCast(self.buf_tables),
             out_tokens,
         );
@@ -4904,7 +4922,8 @@ pub const MetalEngine = struct {
                 c.mtl_enc_run(enc, if (is_m8) self.p_transpose_m8 else self.p_transpose_m4, &tbufs, &toffs, 2, &tp, @sizeOf(TransParams), (w.cols + 255) / 256, 1, 1, 256, 1, 1);
             }
 
-            const q8p = extern struct { cols: u32, rows: u32, row_bytes: u32, M: u32 }{
+            const q8p = dflash2_mod.DFlashMatParams{
+                .is_target = 1,
                 .cols = w.cols,
                 .rows = w.rows,
                 .row_bytes = w.row_bytes,
@@ -4977,6 +4996,7 @@ pub const MetalEngine = struct {
 
         const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
         const dp = BatchHcDownParams{
+            .up_type = @intFromEnum(up_w.ggml_type),
             .hc_dim = hc_dim,
             .hc_lr = hc_lr,
             .hc_mult = hc_mult,
@@ -5206,6 +5226,540 @@ fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *Tens
     return error.OutOfBounds;
 }
 
+test "DFlash2 numeric shortcut excludes prompts and leaves on nonnumeric tokens" {
+    var kinds: [256]MetalEngine.DraftByte = @splat(.other);
+    kinds[0] = MetalEngine.classifyDraftByte("5");
+    kinds[1] = MetalEngine.classifyDraftByte(",");
+    kinds[2] = MetalEngine.classifyDraftByte("a");
+    kinds[3] = MetalEngine.classifyDraftByte("中文");
+    var history: [15]u32 = @splat(1);
+    @memset(history[0..7], 0);
+    try std.testing.expect(!MetalEngine.numericRun(&kinds, &history, 0, 15));
+    try std.testing.expect(!MetalEngine.numericRun(&kinds, history[0..14], 0, 16));
+    try std.testing.expect(MetalEngine.numericRun(&kinds, &history, 0, 16));
+    try std.testing.expect(!MetalEngine.numericRun(&kinds, &history, 1, 16));
+    history[7] = 0;
+    try std.testing.expect(MetalEngine.numericRun(&kinds, &history, 1, 16));
+    for ([_]u32{ 2, 3, 256, 248000 }) |other| {
+        try std.testing.expect(!MetalEngine.numericRun(&kinds, &history, other, 16));
+    }
+    history[10] = 256;
+    try std.testing.expect(!MetalEngine.numericRun(&kinds, &history, 0, 16));
+    try std.testing.expectEqual(2, MetalEngine.draftWidth(true, false, 2.0));
+    try std.testing.expectEqual(3, MetalEngine.draftWidth(true, false, 3.0));
+    try std.testing.expectEqual(3, MetalEngine.draftWidth(false, false, 2.0));
+    try std.testing.expectEqual(2, MetalEngine.draftWidth(false, true, 2.0));
+}
+
+test "Metal weight priming drains on first compute and on early teardown" {
+    const count = 4;
+    const pages = try std.heap.page_allocator.alloc(u8, count * PAGE_SIZE);
+    defer std.heap.page_allocator.free(pages);
+    for ([_]bool{ true, false }) |compute| {
+        const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+        defer c.mtl_deinit(ctx);
+        var regions: [count]*c.MtlBuf = undefined;
+        var wrapped: usize = 0;
+        defer for (regions[0..wrapped]) |region| c.mtl_buf_free(region);
+        for (&regions, 0..) |*region, i| {
+            const page = pages.ptr + i * PAGE_SIZE;
+            const values: *[4]f32 = @ptrCast(@alignCast(page));
+            values.* = @splat(@floatFromInt(i + 1));
+            region.* = c.mtl_buf_wrap_nocopy(ctx, page, PAGE_SIZE) orelse return error.MetalNoCopyFailed;
+            wrapped += 1;
+        }
+        c.mtl_prime_weights(ctx, &regions, count);
+        if (!compute) continue; // Release wrappers before the context, just like MetalEngine.deinit.
+
+        const pipe = try makePipe(ctx, "k_f32_to_f16");
+        defer c.mtl_pipe_free(pipe);
+        const result = try allocZeroed(ctx, count * 4 * @sizeOf(f16));
+        defer c.mtl_buf_free(result);
+        const enc = c.mtl_enc_begin(ctx);
+        const params = F32ToF16Params{ .count4 = 1 };
+        for (regions, 0..) |region, i| {
+            const bufs = [_]*c.MtlBuf{ region, result };
+            const offsets = [_]u64{ 0, i * 4 * @sizeOf(f16) };
+            c.mtl_enc_run(enc, pipe, &bufs, &offsets, 2, &params, @sizeOf(F32ToF16Params), 1, 1, 1, 32, 1, 1);
+        }
+        _ = c.mtl_enc_commit_and_wait(enc);
+        const values: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(result)));
+        for (0..count * 4) |i| try std.testing.expectEqual(@as(f16, @floatFromInt(i / 4 + 1)), values[i]);
+    }
+}
+
+test "Metal Q8 HC interleaves only the four-token low-rank buffer" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const dim = 64;
+    const rank = 256;
+    const hc = 4 * dim;
+    const rb = 34 * (rank / 32);
+    const sizes = [_]usize{ (rank + 4) * rb, hc * rb, 4 * hc * 4, 4 * rank * 4, 4 * 4 * 4, 4 * dim * 4, @sizeOf(QuantTablesC) };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |bytes, i| {
+        bufs[i] = try allocZeroed(ctx, bytes);
+        allocated += 1;
+    }
+    for (0..2) |w| {
+        const weights: [*]u8 = @ptrCast(c.mtl_buf_contents(bufs[w]));
+        for (0..sizes[w] / 34) |i| {
+            const blk = weights + i * 34;
+            blk[1] = 0x24; // FP16 scale 1/64
+            blk[2 + i % 32] = @intCast(1 + (7 * i + w) % 31);
+        }
+    }
+    const x: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    for (0..4 * hc) |i| x[i] = @as(f32, @floatFromInt(1 + i % 113)) / 128;
+    const lo: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    const inject: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const out: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    const db = [_]*c.MtlBuf{ bufs[0], bufs[2], bufs[3], bufs[4], bufs[6] };
+    const ub = [_]*c.MtlBuf{ bufs[1], bufs[3], bufs[2], bufs[5], bufs[6] };
+    var ref_lo: [4 * rank]f32 = undefined;
+    var ref_inject: [4 * 4]f32 = undefined;
+    var ref_out: [4 * dim]f32 = undefined;
+    for ([_]u32{ 1, 3, 4 }) |m| {
+        const down = c.mtl_pipe_create_spec(ctx, "k_hc_down_batch", 8, m) orelse return error.MetalPipelineFailed;
+        defer c.mtl_pipe_free(down);
+        const up = c.mtl_pipe_create_spec(ctx, "k_hc_up_batch", 8, m) orelse return error.MetalPipelineFailed;
+        defer c.mtl_pipe_free(up);
+        const dp = BatchHcDownParams{ .hc_dim = hc, .hc_lr = rank, .hc_mult = 4, .row_bytes = rb, .ggml_type = 8, .has_inject = 1, .M = m, .up_type = 8 };
+        const up_params = BatchHcUpParams{ .n_embd = dim, .hc_lr = rank, .hc_mult = 4, .row_bytes = rb, .ggml_type = 8, .M = m };
+        for (0..@as(usize, if (m == 1) 4 else 1)) |t| {
+            const doff = [_]u64{ 0, t * hc * 4, 0, 0, 0 };
+            const uoff = [_]u64{ 0, 0, t * hc * 4, 0, 0 };
+            const enc = c.mtl_enc_begin(ctx);
+            c.mtl_enc_run(enc, down, &db, &doff, 5, &dp, @sizeOf(BatchHcDownParams), (rank + 4) / 2, 1, 1, 64, 1, 1);
+            c.mtl_enc_run(enc, up, &ub, &uoff, 5, &up_params, @sizeOf(BatchHcUpParams), dim / 4, 1, 1, 128, 1, 1);
+            _ = c.mtl_enc_commit_and_wait(enc);
+            if (m == 1) {
+                @memcpy(ref_lo[t * rank ..][0..rank], lo[0..rank]);
+                @memcpy(ref_inject[t * 4 ..][0..4], inject[0..4]);
+                @memcpy(ref_out[t * dim ..][0..dim], out[0..dim]);
+                try std.testing.expect(out[0] > 0);
+            } else {
+                for (0..m * rank) |i| {
+                    const dst = if (m == 4) (i % rank) * m + i / rank else i;
+                    try std.testing.expectEqual(ref_lo[i], lo[dst]);
+                }
+                try std.testing.expectEqualSlices(f32, ref_inject[0 .. m * 4], inject[0 .. m * 4]);
+                try std.testing.expectEqualSlices(f32, ref_out[0 .. m * dim], out[0 .. m * dim]);
+            }
+        }
+    }
+}
+
+test "Metal MoE router ties and paired IQ3_S projections match unpaired tokens" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const router = try makePipe(ctx, "k_moe_top8_batch");
+    defer c.mtl_pipe_free(router);
+    const gate = c.mtl_pipe_create_spec(ctx, "k_moe_gate_up_batch", 21, 21) orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(gate);
+
+    // Partial overlap at different slots, full overlap, then an unpaired tail.
+    const starts = [_]usize{ 0, 4, 8, 8, 2 };
+    const count = starts.len;
+    const dim = 2048;
+    const width = 8;
+    const rb = dim / 256 * 110;
+    const expert_bytes = width * rb;
+    const outputs = count * 8 * width;
+    const sizes = [_]usize{ 16 * expert_bytes, 16 * expert_bytes, count * dim * 4, count * 8 * 4, outputs * 4, @sizeOf(QuantTablesC), outputs * 4, count * 256 * 4, dim * 4, count * 8 * 4, count * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+    }
+    const tbl: *QuantTablesC = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    tbl.iq3s_grid = tables.iq3s_grid;
+    const x: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    const logits: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[7])));
+    for (starts, 0..) |start, m| {
+        @memset(logits[m * 256 + start ..][0..8], 2);
+        for (0..dim) |i| x[m * dim + i] = @as(f32, @floatFromInt((i + 1) * (m + 1) % 31)) / 1024;
+    }
+    for (0..2) |w| {
+        const bytes: [*]u8 = @ptrCast(c.mtl_buf_contents(bufs[w]));
+        for (0..sizes[w] / 110) |i| {
+            const block = bytes + 110 * i;
+            block[1] = 0x20; // FP16 scale
+            @memset(block[2..66], @truncate(i + 17 * w));
+        }
+    }
+    const rp = MoeTopkParams{ .n_expert = 256, .n_expert_used = 8, .n_embd = dim };
+    const gp = MoeGateUpParams{ .n_embd = dim, .n_ff = width, .row_bytes_g = rb, .row_bytes_u = rb, .exp_bytes_g = expert_bytes, .exp_bytes_u = expert_bytes, .type_g = 21, .type_u = 21 };
+    const routes = [_]*c.MtlBuf{ bufs[7], bufs[8], bufs[2], bufs[3], bufs[9], bufs[10] };
+    const zeros: [6]u64 = @splat(0);
+    const enc = c.mtl_enc_begin(ctx);
+    c.mtl_enc_run(enc, router, &routes, &zeros, 6, &rp, @sizeOf(MoeTopkParams), 1, count, 1, 256, 1, 1);
+    c.mtl_enc_run(enc, gate, &bufs, &zeros, 6, &gp, @sizeOf(MoeGateUpParams), width / 4, 8, count, 64, 1, 1);
+    const single = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[2], bufs[3], bufs[6], bufs[5] };
+    for (0..count) |m| {
+        const off = [_]u64{ 0, 0, m * dim * 4, m * 8 * 4, m * 8 * width * 4, 0 };
+        c.mtl_enc_run(enc, gate, &single, &off, 6, &gp, @sizeOf(MoeGateUpParams), width / 4, 8, 1, 64, 1, 1);
+    }
+    _ = c.mtl_enc_commit_and_wait(enc);
+    const ids: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    const weights: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[9])));
+    for (starts, 0..) |start, m| {
+        for (0..8) |k| {
+            try std.testing.expectEqual(start + k, ids[m * 8 + k]);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.125), weights[m * 8 + k], 0.000001);
+        }
+    }
+    const batch: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const ref: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[6])));
+    try std.testing.expect(ref[0] > 0);
+    try std.testing.expectEqualSlices(f32, ref[0..outputs], batch[0..outputs]);
+}
+
+test "Metal grouped MoE covers every tile height, partial columns and reversed Down slots" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const gate = c.mtl_pipe_create_spec(ctx, "k_moe_gate_up_sgm", 8, 8) orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(gate);
+    const down = c.mtl_pipe_create_spec(ctx, "k_moe_gemm_sgm", 8, 1) orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(down);
+
+    // One dispatch covers 64 experts with 1..64 active rows. Each matrix has
+    // two Q8 blocks per row and a partial final column tile in both kernels.
+    const width = 67;
+    const inner = 64;
+    const rows = 64 * 65 / 2;
+    const row_bytes = 2 * 34;
+    const expert_bytes = width * row_bytes;
+    const sizes = [_]usize{ 64 * expert_bytes, 64 * expert_bytes, rows * inner * 2, 256 * 4, (257 + 64 * 3) * 4, rows * 4, rows * width * 2, @sizeOf(QuantTablesC), rows * width * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |bytes, i| {
+        bufs[i] = try allocZeroed(ctx, bytes);
+        allocated += 1;
+    }
+    const tiles: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const slots: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    const x: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    tiles[256] = 64;
+    for (0..64) |e| {
+        const tile = tiles + 257 + 3 * e;
+        tile[0] = @intCast(e);
+        tile[1] = @intCast(e * (e + 1) / 2);
+        tile[2] = @intCast(e + 1);
+        for (0..2) |w| {
+            const weights: [*]u8 = @ptrCast(c.mtl_buf_contents(bufs[w]));
+            for (0..width) |j| {
+                const row = weights + e * expert_bytes + j * row_bytes;
+                row[1] = 0x3c; // FP16 unit scale, little endian
+                row[35] = 0x3c;
+                row[2] = @intCast(j + 1);
+                row[67] = @intCast(e + 1 + w);
+            }
+        }
+    }
+    for (0..rows) |i| {
+        slots[i] = @intCast(rows - i - 1);
+        x[i * inner] = @as(f16, @floatFromInt(i % 67 + 1)) / 1024;
+        x[i * inner + 63] = 0.03125;
+    }
+    const gp = MoeGateUpParams{ .n_embd = inner, .n_ff = width, .row_bytes_g = row_bytes, .row_bytes_u = row_bytes, .exp_bytes_g = expert_bytes, .exp_bytes_u = expert_bytes, .type_g = 8, .type_u = 8 };
+    const dp = MoeSgmParams{ .cols = inner, .rows = width, .row_bytes = row_bytes, .exp_bytes = expert_bytes };
+    const dbufs = [_]*c.MtlBuf{ bufs[0], bufs[2], bufs[3], bufs[4], bufs[5], bufs[8], bufs[7] };
+    const offsets: [8]u64 = @splat(0);
+    const enc = c.mtl_enc_begin(ctx);
+    c.mtl_enc_run(enc, gate, &bufs, &offsets, 8, &gp, @sizeOf(MoeGateUpParams), 3, 64, 1, 128, 1, 1);
+    c.mtl_enc_run(enc, down, &dbufs, &offsets, 7, &dp, @sizeOf(MoeSgmParams), 2, 64, 1, 128, 1, 1);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    const act: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[6])));
+    const y: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[8])));
+    for (0..64) |e| {
+        const first = e * (e + 1) / 2;
+        for (first..first + e + 1) |i| {
+            for (0..width) |j| {
+                const g = @as(f32, x[i * inner]) * @as(f32, @floatFromInt(j + 1)) + @as(f32, @floatFromInt(e + 1)) / 32;
+                const expected = g / (1 + @exp(-g)) * (g + 0.03125);
+                try std.testing.expectApproxEqRel(expected, @as(f32, act[i * width + j]), 0.001);
+                try std.testing.expectEqual(g, y[(rows - i - 1) * width + j]);
+            }
+        }
+    }
+}
+
+test "Metal GDN four-tap convolution carries history across the 16-token boundary" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const pipe = try makePipe(ctx, "k_gdn_conv_silu_batch");
+    defer c.mtl_pipe_free(pipe);
+    const dim = 4;
+    const stride = 8;
+    const count = 17;
+    const sizes = [_]usize{ count * stride, dim * 4, dim * 3, dim * 3, count * dim };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var data: [sizes.len][*]f32 = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |len, i| {
+        bufs[i] = try allocZeroed(ctx, len * 4);
+        allocated += 1;
+        data[i] = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[i])));
+    }
+    for (0..count) |m| {
+        for (0..dim) |ch| data[0][m * stride + ch] = @floatFromInt((m + 3) * dim + ch);
+    }
+    for (0..dim) |ch| @memcpy(data[1][ch * 4 ..][0..4], &[_]f32{ 0.25, -0.125, 0.0625, -0.125 });
+    for (0..3 * dim) |i| data[2][i] = @floatFromInt(i);
+    for ([_]u32{ 1, 4, 16, count }) |n| {
+        const params = BatchGdnConvParams{ .conv_dim = dim, .qkvz_stride = stride, .kern = 4, .M = n, .write_out = 1 };
+        const offsets: [5]u64 = @splat(0);
+        const enc = c.mtl_enc_begin(ctx);
+        c.mtl_enc_run(enc, pipe, &bufs, &offsets, 5, &params, @sizeOf(BatchGdnConvParams), 1, (n + 15) / 16, 1, 256, 1, 1);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..n * dim) |i| {
+            var sum: f32 = 0;
+            for (0..4) |k| sum += data[1][k] * @as(f32, @floatFromInt(i + k * dim));
+            try std.testing.expectApproxEqAbs(sum / (1 + @exp(-sum)), data[4][i], 0.00001);
+        }
+        for (0..3 * dim) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(n * dim + i)), data[3][i]);
+    }
+}
+
+test "Metal GDN gate fused half output matches separate FP32 conversion" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    var eng: MetalEngine = undefined;
+    eng.p_gdn_norm_gate_b = try makePipe(ctx, "k_gdn_norm_gate_batch");
+    defer c.mtl_pipe_free(eng.p_gdn_norm_gate_b);
+    const n = 128 * 2 * 128;
+    eng.buf_gdn_attn_out = try allocZeroed(ctx, n * 4);
+    defer c.mtl_buf_free(eng.buf_gdn_attn_out);
+    eng.buf_x_f16 = try allocZeroed(ctx, n * 2);
+    defer c.mtl_buf_free(eng.buf_x_f16);
+    eng.buf_f32 = try allocZeroed(ctx, 128 * 4);
+    defer c.mtl_buf_free(eng.buf_f32);
+    const qkvz = try allocZeroed(ctx, n * 2 * 4);
+    defer c.mtl_buf_free(qkvz);
+    const x: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_gdn_attn_out)));
+    const z: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(qkvz)));
+    const norm: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_f32)));
+    const half: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_x_f16)));
+    for (0..n) |i| x[i] = @as(f32, @floatFromInt(i % 89)) / 32 - 1;
+    for (0..2 * n) |i| z[i] = @as(f32, @floatFromInt(i % 73)) / 16 - 2;
+    @memset(norm[0..128], 1.0);
+    var lg: LayerGpu = undefined;
+    lg.gdn_ssm_norm = 0;
+    const grp = BatchGdnRecParams{ .S = 128, .H_k = 1, .H_v = 2, .key_dim = 128, .conv_dim = 256, .qkvz_stride = 512, .M = 128, .write_out = 1, .eps = 1e-6 };
+    const enc = c.mtl_enc_begin(ctx);
+    // The fused path leaves the FP32 input untouched for the reference pass.
+    eng.encodeGdnGate(enc, &lg, grp, qkvz, 0, true);
+    eng.encodeGdnGate(enc, &lg, grp, qkvz, 0, false);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    for (0..n) |i| try std.testing.expectEqual(@as(f16, @floatCast(x[i])), half[i]);
+}
+
+test "Metal QSA prefill and decode select the newest tied blocks in the same order" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const mma = try makePipe(ctx, "k_qsa_idx_select_top512_mma");
+    defer c.mtl_pipe_free(mma);
+    const emit = try makePipe(ctx, "k_qsa_idx_select_split_emit");
+    defer c.mtl_pipe_free(emit);
+    const capacity = 10001;
+    const k = 512;
+    const query = try allocZeroed(ctx, 4 * 128 * 2);
+    defer c.mtl_buf_free(query);
+    const keys = try allocZeroed(ctx, capacity * 128 * 2);
+    defer c.mtl_buf_free(keys);
+    const ids = try allocZeroed(ctx, k * 4);
+    defer c.mtl_buf_free(ids);
+    const count = try allocZeroed(ctx, 4);
+    defer c.mtl_buf_free(count);
+    const scores = try allocZeroed(ctx, capacity * 2);
+    defer c.mtl_buf_free(scores);
+    const maxima = try allocZeroed(ctx, 32 * 4);
+    defer c.mtl_buf_free(maxima);
+    const q: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(query)));
+    const keys_f16: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(keys)));
+    const out: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(ids)));
+    const n: *u32 = @ptrCast(@alignCast(c.mtl_buf_contents(count)));
+    const mx: *f32 = @ptrCast(@alignCast(c.mtl_buf_contents(maxima)));
+    q[0] = 1;
+    mx.* = 2;
+    // Every 41st block must be included. Fill the remaining slots with the
+    // most recent score-1 blocks, never the interleaved zero-score blocks.
+    for (0..capacity) |i| keys_f16[i * 128] = if (i % 41 == 0) 2 else if (i % 19 == 0) 0 else 1;
+    for ([_]u32{ 1025, 4096, 4097, 8192, capacity }) |len| {
+        const params = QsaIdxSelectParams{ .idx_dim = 128, .kpool = 4, .base_pos = len * 4 - 1, .M = 1, .group_size = 1, .max_sel_blks = k, .scores_stride = capacity };
+        var expected: [k]u32 = undefined;
+        var used: usize = 0;
+        var ties = k - (len + 40) / 41;
+        var b = len;
+        while (b != 0) {
+            b -= 1;
+            if (b % 41 != 0) {
+                if (ties == 0 or b % 19 == 0) continue;
+                ties -= 1;
+            }
+            expected[used] = b;
+            used += 1;
+        }
+        try std.testing.expectEqual(k, used);
+        for ([_]bool{ true, false }) |prefill| {
+            @memset(out[0..k], 0xffffffff);
+            n.* = 0;
+            const enc = c.mtl_enc_begin(ctx);
+            const offsets: [5]u64 = @splat(0);
+            if (prefill) {
+                const bufs = [_]*c.MtlBuf{ query, keys, ids, count, scores };
+                c.mtl_enc_run(enc, mma, &bufs, &offsets, 5, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 128, 1, 1);
+            } else {
+                const bufs = [_]*c.MtlBuf{ scores, maxima, ids, count };
+                c.mtl_enc_run(enc, emit, &bufs, &offsets, 4, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 256, 1, 1);
+            }
+            _ = c.mtl_enc_commit_and_wait(enc);
+            try std.testing.expectEqual(k, n.*);
+            try std.testing.expectEqualSlices(u32, &expected, out[0..k]);
+        }
+    }
+}
+
+test "Metal Split-K keeps dense partitions and sparse selections causal across a batch" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    // Only the three attention pipelines and their buffers are needed, not model weights.
+    var eng: MetalEngine = undefined;
+    eng.p_qsa_attn_splitk = try makePipe(ctx, "k_qsa_attn_splitk");
+    defer c.mtl_pipe_free(eng.p_qsa_attn_splitk);
+    eng.p_qsa_attn_sparse_splitk = try makePipe(ctx, "k_qsa_attn_sparse_splitk");
+    defer c.mtl_pipe_free(eng.p_qsa_attn_sparse_splitk);
+    eng.p_qsa_attn_reduce = try makePipe(ctx, "k_qsa_attn_reduce");
+    defer c.mtl_pipe_free(eng.p_qsa_attn_reduce);
+    const first = 510; // Query 3 crosses the dense 512-token split boundary.
+    const heads = 2;
+    const dim = 256;
+    const stride = 65;
+    eng.cfg.n_head = heads;
+    eng.cfg.n_head_kv = heads;
+    eng.cfg.head_dim = dim;
+    eng.cfg.idx_kpool = 4;
+    eng.cfg.idx_top_k = stride * 4;
+    eng.idx_max_sel_blks = stride;
+    const rows = MAX_BATCH * heads;
+    const q_bytes = rows * dim * 4;
+    const kv_bytes = (first + MAX_BATCH) * kvTokenBytes(&eng.cfg);
+    const sizes = [_]usize{
+        q_bytes, q_bytes, q_bytes,
+        rows * QSA_MAX_SPLITS * (dim + 2) * 4,
+        MAX_BATCH * stride * 4, MAX_BATCH * 4,
+        kv_bytes, kv_bytes,
+    };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (&bufs, sizes) |*buf, bytes| {
+        buf.* = try allocZeroed(ctx, bytes);
+        allocated += 1;
+    }
+    eng.buf_qsa_q = bufs[0];
+    eng.buf_qsa_gate = bufs[1];
+    eng.buf_qsa_out = bufs[2];
+    eng.buf_qsa_split = bufs[3];
+    eng.buf_idx_sel_blks = bufs[4];
+    eng.buf_idx_sel_cnts = bufs[5];
+    eng.buf_kv_k = bufs[6];
+    eng.buf_kv_v = bufs[7];
+    const q: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_qsa_q)));
+    const blocks: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_idx_sel_blks)));
+    const counts: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_idx_sel_cnts)));
+    for (0..MAX_BATCH) |m| {
+        counts[m] = @intCast(m + 1);
+        for (0..m + 1) |j| blocks[m * stride + j] = @intCast(2 * m + j);
+        for (0..heads) |h| q[(m * heads + h) * dim] = @floatFromInt(m + h + 1);
+    }
+    // One nonzero Q8 dimension, unit scale, zero gate (sigmoid = 1/2).
+    for ([_]*c.MtlBuf{ eng.buf_kv_k, eng.buf_kv_v }, 0..) |buf, which| {
+        const bytes: [*]u8 = @ptrCast(c.mtl_buf_contents(buf));
+        const period: usize = if (which == 0) 3 else 53;
+        for (0..(first + MAX_BATCH) * heads) |i| {
+            const row = bytes + i * (dim + 16);
+            row[1] = 0x3c; // FP16 1.0, little endian
+            row[16] = @intCast(i % period);
+        }
+    }
+    const out: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(eng.buf_qsa_out)));
+    for ([_]bool{ false, true }) |sparse| {
+        const enc = c.mtl_enc_begin(ctx);
+        eng.encodeQsaSplit(enc, eng.buf_kv_k, eng.buf_kv_v, 0, first, MAX_BATCH, sparse);
+        _ = c.mtl_enc_commit_and_wait(enc);
+        for (0..rows) |r| {
+            const m = r / heads;
+            const len = first + m;
+            var sum: f64 = 0;
+            var norm: f64 = 0;
+            for (0..len) |pos| {
+                if (sparse and pos < len / 4 * 4 and (pos / 4 < 2 * m or pos / 4 > 3 * m)) continue;
+                const i = pos * heads + r % heads;
+                const w = @exp(@as(f64, @floatFromInt(i % 3)) * q[r * dim] / 16.0);
+                sum += w * @as(f64, @floatFromInt(i % 53));
+                norm += w;
+            }
+            try std.testing.expectApproxEqAbs(sum / (2 * norm), @as(f64, out[r * dim]), 0.0001);
+        }
+
+        // Hold the router output fixed: compare the full batch with the same
+        // queries submitted separately, independent of any Top-K tie ordering.
+        const batch = out[0 .. rows * dim].*;
+        for (0..MAX_BATCH) |m| {
+            if (m > 0) {
+                @memcpy(q[0 .. heads * dim], q[m * heads * dim ..][0 .. heads * dim]);
+                @memcpy(blocks[0..stride], blocks[m * stride ..][0..stride]);
+                counts[0] = counts[m];
+            }
+            zeroBuf(eng.buf_qsa_out, q_bytes);
+            const single = c.mtl_enc_begin(ctx);
+            eng.encodeQsaSplit(single, eng.buf_kv_k, eng.buf_kv_v, 0, first + m, 1, sparse);
+            _ = c.mtl_enc_commit_and_wait(single);
+            try std.testing.expectEqualSlices(f32, batch[m * heads * dim ..][0 .. heads * dim], out[0 .. heads * dim]);
+        }
+        // Restore the first query and its selected block for the sparse run.
+        for (0..heads) |h| q[h * dim] = @floatFromInt(h + 1);
+        counts[0] = 1;
+        blocks[0] = 0;
+    }
+}
+
+test "terminal FFN suffix preserves the final GEMM tile and four-query groups" {
+    for (1..PREFILL_CHUNK + 1) |n| {
+        const start = finalOutputStart(@intCast(n));
+        try std.testing.expectEqual(0, start % 64);
+        try std.testing.expect(start < n);
+        if (n < 128) {
+            try std.testing.expectEqual(0, start);
+        } else {
+            try std.testing.expect(n - start >= 128 and n - start < 192);
+        }
+    }
+}
+
+test "larger prefill tiles never force expert streaming or increase small prompt allocations" {
+    const gib = 1024 * 1024 * 1024;
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(2048, prefillCapacity(8192, 48 * gib, 37 * gib, 4 * gib, 15 * gib, false));
+    try std.testing.expectEqual(1285, prefillCapacity(1285, 48 * gib, 37 * gib, 4 * gib, 15 * gib, false));
+    try std.testing.expectEqual(1024, prefillCapacity(2048, 32 * gib, 24 * gib, 2 * gib, 15 * gib, false));
+    try std.testing.expectEqual(1024, prefillCapacity(2048, 48 * gib, 37 * gib, 4 * gib, 15 * gib, true));
+    try std.testing.expectEqual(512, prefillCapacity(512, 16 * gib, 12 * gib, 330 * mib, 10 * gib, false));
+    try std.testing.expectEqual(MAX_BATCH, prefillCapacity(1, 48 * gib, 37 * gib, 4 * gib, 15 * gib, false));
+    const tight = 20 * gib;
+    const cap = prefillCapacity(2048, 48 * gib, tight, 4 * gib, 15 * gib, false);
+    try std.testing.expectEqual(1024, cap);
+    try std.testing.expect(computeSafeResidentLimit(tight, 4 * gib, cap) >= 15 * gib);
+}
+
 test "computeSafeResidentLimit strictly respects GPU working_set (safe on 16 GiB VMs and physical Macs)" {
     const gib: usize = 1024 * 1024 * 1024;
     const mib: usize = 1024 * 1024;
@@ -5271,6 +5825,8 @@ test "computeThermalPacing keeps Decode full-speed when Cool/Warm and smooths Pr
     // Serious (hot) and Critical: escalate smoothly on both prefill and decode
     const p_hot = computeThermalPacing(.auto, 2, false);
     const p_crit = computeThermalPacing(.auto, 3, false);
+    try std.testing.expectEqual(512, p_hot.prefill_chunk_cap);
+    try std.testing.expectEqual(512, p_crit.prefill_chunk_cap);
     try std.testing.expect(p_hot.decodeSleepMs(0.030) >= 10 and p_hot.prefillSleepMs(0.500) > p_auto_fair.prefillSleepMs(0.500));
     try std.testing.expect(p_crit.decodeSleepMs(0.030) > p_hot.decodeSleepMs(0.030));
 }

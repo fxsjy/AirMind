@@ -105,6 +105,8 @@ airmind chat -p "Hello"     # Single-turn CLI chat
 airmind --help              # All flags
 ```
 
+On Metal, single-turn `chat` and `run` size their KV and indexer buffers for the tokenized prompt plus the `-n` generation budget, rounded up to 256 tokens within the host limit. Pass `-c <ctx>` to reserve a fixed window instead, for example when comparing prefill timings at the same cache size. Interactive and server sessions keep their full configured windows.
+
 <details>
 <summary><strong>Terminal CLI Agent Demo (GIF)</strong></summary>
 
@@ -157,6 +159,34 @@ zig build setup -Dmodel=all      # Download IQ2 + IQ4 + vision mmproj
 zig build                        # Offline ReleaseFast build
 zig build test                   # Run full unit test suite
 ```
+
+To compare startup latency, save a baseline binary before making changes, rebuild, then run:
+
+```zsh
+python3 scripts/bench_startup.py ./airmind-baseline ./zig-out/bin/airmind --rounds 7
+```
+
+This optional benchmark warms each binary once, alternates fresh processes, checks greedy output byte-for-byte, and reports median time to first output byte, wall/GPU prefill rates, and wall decode rate when available. It does not measure a cold disk cache. Pass `--model <path>` to pin the same weights and `--ctx 4096` to compare kernels with identical KV capacity. Without `--ctx`, compare first-byte latency as well as wall prefill: asynchronous weight preparation can overlap different amounts of initialization. `--check-power` samples macOS thermal state and Low Power Mode before and after each process and rejects a comparison if those readings change. It does not lock GPU clocks. Use `--rest 10` to leave ten seconds between processes.
+
+For resident models, AirMind primes the independent GGUF weight regions on separate Metal queues during initialization. The first compute encoder waits for those reads to finish. This targets time to first output, not steady-state generation speed; it does not apply to the NVMe expert streaming path.
+
+For prefill, use a long `--prompt` and a small generation budget (e.g. `--tokens 8`). On Macs with at least 48 GiB RAM and sufficient Metal working-set headroom, resident models can process up to 2,048 tokens per chunk. Auto mode caps warm runs at 1,024 and hot runs at 512. Smaller machines and streamed models retain their previous maximum chunk sizes. `chat` does not include the interactive session's thermal sleep time.
+
+During resident-model prefill, the grouped MoE Gate+Up and Down kernels choose an 8–64 row matrix tile in steps of eight for each expert's work. This limits padding to seven rows without dropping routed tokens. Benchmark both code and repetitive text: the mix of tile sizes depends on how the router distributes tokens across experts.
+
+During batched verification, adjacent tokens (0/1, 2/3, …) that select the same expert can share the Gate+Up weight reads. This applies to matching IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or IQ1_M gate and up projections on the resident path. Each token keeps its own router slot and FP32 activation. `--profile` reports adjacent-token routing overlap across **all** formats; this is an upper bound on the matches that can use this optimization, not a bandwidth measurement.
+
+For four-token verification with a Q8_0 HC Up projection, HC Down writes the low-rank FP32 activations in `[channel][token]` order. HC Up consumes them directly, without an extra transpose dispatch. The residual injection buffer and other batch sizes keep their token-major layout.
+
+DFlash2 uses its normal ASCII/CJK shortlist for general text. During greedy decoding, when the last 16 generated tokens consist only of recognized digits and separators with at least eight digits, the drafter searches the first 8,192 candidates. It proposes two tokens for harder numeric runs and three for predictable ones. The target still verifies over its full vocabulary. Sampling and prompt text do not trigger this shortcut.
+
+The DFlash2 Q8 projections retry non-finite FP16 partial sums in FP32 before applying the block scale. This can change the proposed tokens and verification batches compared with older builds. The target still decides every emitted token, but floating-point rounding and the sequence of random draws can differ. For comparisons without speculative batching, use `--no-spec`. During sampled batch verification, the CPU reuses GPU block maxima to skip logits that cannot enter the pre-penalty candidate pool.
+
+To diagnose non-finite values, run `AIRMIND_CHECK_NUMERICS=1 ./zig-out/bin/airmind chat --no-think --temp 0 -p 'Print a CSV of squares from 1 to 50.'`. On normal Metal context teardown, stderr lists dispatches and events for each exercised probe. `Q8_RETRY_*` counts groups of partial sums requiring FP32 recomputation, **not** failed tokens. `Q8_OUT_*` checks the resulting projections. `TARGET_` distinguishes main-model Q8 calls from draft calls. Other probes sample selected operations, not every tensor or fallback kernel. Counters are per context (32-bit); use short runs. Leave this option unset for timing: diagnostic shaders add atomic operations and may change GPU scheduling.
+
+For resident models, `./zig-out/bin/airmind chat --profile --no-think -p 'Explain binary search.'` times individual GPU stages. The M=4 profile uses the verification kernels with a DFlash2 draft when available. Each stage waits for completion, and the prefill profile measures full layers rather than skipping unused final-layer rows. Use normal `chat` runs for end-to-end comparisons.
+
+The Metal MMA and Split-K sparse indexers break cutoff-bin ties in favor of newer blocks and emit selected blocks in a fixed order. Long prompts can therefore produce different text than older builds that resolved ties by GPU scheduling order. This does not guarantee bitwise reproducibility across devices or all fallback kernels.
 
 </details>
 

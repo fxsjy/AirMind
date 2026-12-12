@@ -25,6 +25,7 @@ uint64_t mtl_recommended_working_set(MtlCtx *ctx);
 MtlBuf *mtl_buf_alloc_shared(MtlCtx *ctx, size_t len);
 MtlBuf *mtl_buf_alloc_private(MtlCtx *ctx, size_t len);
 MtlBuf *mtl_buf_wrap_nocopy(MtlCtx *ctx, void *page_aligned_ptr, size_t page_aligned_len);
+void mtl_prime_weights(MtlCtx *ctx, MtlBuf *const *buffers, size_t count);
 void *mtl_buf_contents(MtlBuf *buf);
 void mtl_buf_free(MtlBuf *buf);
 

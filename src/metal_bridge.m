@@ -19,6 +19,8 @@ struct MtlCtx {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
     id<MTLLibrary> mpp_library;
+    id<MTLBuffer> numeric;
+    NSMutableArray<id<MTLCommandBuffer>> *weight_primes;
     struct MtlEnc reusable_enc;
     char dev_name[128];
 };
@@ -114,6 +116,20 @@ struct MtlPipe {
     id<MTLComputePipelineState> pso;
 };
 
+// Names double as shader preprocessor constants, keeping the GPU indices and
+// stderr labels in sync. Each site records dispatches and non-finite events.
+static const char *const numeric_sites[] = {
+    "LOGITS", "LOGITS_BATCH", "GDN_GATE", "QSA_REDUCE",
+    "HC_UP", "HC_PREFILL", "HC_UP_M4", "HC_DOWN_M4",
+    "MOE_GATE", "MOE_DOWN", "MOE_PREFILL", "SHARED_EXPERT",
+    "HC_COMBINE_M4", "Q8_RETRY_M4", "Q8_OUT_M4", "HC_COMBINE_M8",
+    "Q8_RETRY_M8", "Q8_OUT_M8", "KQUANT_M4", "DRAFT_LOGITS",
+    "DRAFT_FFN", "VIT_NORM", "VIT_GEMM", "VIT_GELU",
+    "VIT_ATTN", "TARGET_Q8_RETRY_M4", "TARGET_Q8_OUT_M4",
+    "TARGET_Q8_RETRY_M8", "TARGET_Q8_OUT_M8",
+};
+static const size_t site_count = sizeof(numeric_sites) / sizeof(numeric_sites[0]);
+
 MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -141,6 +157,18 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
         }
         // Keep main `qwen4.metal` on MSL 3.1 (preserves optimal register allocation for M=1/M=4 Decode & MoE).
         opts.languageVersion = MTLLanguageVersion3_1;
+        id<MTLBuffer> numeric = nil;
+        const char *check = getenv("AIRMIND_CHECK_NUMERICS");
+        if (check && strcmp(check, "1") == 0) {
+            NSMutableDictionary *macros = [@{ @"AIRMIND_CHECK_NUMERICS": @1 } mutableCopy];
+            for (size_t i = 0; i < site_count; ++i) {
+                macros[[NSString stringWithFormat:@"NUM_%s", numeric_sites[i]]] = @(i);
+            }
+            opts.preprocessorMacros = macros;
+            numeric = [dev newBufferWithLength:2 * site_count * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (!numeric) return NULL;
+            memset(numeric.contents, 0, numeric.length);
+        }
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
@@ -167,6 +195,7 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
         ctx->device = dev;
         ctx->queue = queue;
         ctx->library = lib;
+        ctx->numeric = numeric;
         ctx->mpp_library = mpp_lib;
         const char *name = [[dev name] UTF8String];
         snprintf(ctx->dev_name, sizeof(ctx->dev_name), "%s", name ? name : "Apple GPU");
@@ -174,9 +203,33 @@ MtlCtx *mtl_init(const char *msl_source, size_t msl_len) {
     }
 }
 
+// The blits retain their Metal buffers, but the backing GGUF mappings belong
+// to Zig. Drain the independent queues before inference or early teardown.
+static void finish_weight_primes(MtlCtx *ctx) {
+    for (id<MTLCommandBuffer> cmd in ctx->weight_primes) {
+        [cmd waitUntilCompleted];
+    }
+    ctx->weight_primes = nil;
+}
+
 void mtl_deinit(MtlCtx *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        finish_weight_primes(ctx);
+        if (ctx->numeric) {
+            // Drain any asynchronous submissions before reading shared counters.
+            id<MTLCommandBuffer> fence = [ctx->queue commandBuffer];
+            [fence commit];
+            [fence waitUntilCompleted];
+            const uint32_t *counts = ctx->numeric.contents;
+            for (size_t i = 0; i < site_count; ++i) {
+                if (counts[2 * i] || counts[2 * i + 1]) {
+                    fprintf(stderr, "[airmind-numerics] %s dispatches=%u events=%u\n",
+                            numeric_sites[i], counts[2 * i], counts[2 * i + 1]);
+                }
+            }
+            ctx->numeric = nil;
+        }
         ctx->mpp_library = nil;
         ctx->library = nil;
         ctx->queue = nil;
@@ -241,6 +294,29 @@ MtlBuf *mtl_buf_wrap_nocopy(MtlCtx *ctx, void *page_aligned_ptr, size_t page_ali
         MtlBuf *mb = (MtlBuf *)calloc(1, sizeof(MtlBuf));
         mb->buffer = b;
         return mb;
+    }
+}
+
+// A four-byte read triggers first-use residency for a no-copy region. Use
+// independent queues so Metal can prepare regions concurrently with each
+// other and with CPU pipeline setup. Only the first compute encoder waits.
+void mtl_prime_weights(MtlCtx *ctx, MtlBuf *const *buffers, size_t count) {
+    if (!count) return;
+    @autoreleasepool {
+        if (!ctx->weight_primes) ctx->weight_primes = [NSMutableArray arrayWithCapacity:count];
+        if (!ctx->weight_primes) return;
+        for (size_t i = 0; i < count; i++) {
+            id<MTLCommandQueue> queue = [ctx->device newCommandQueue] ?: ctx->queue;
+            id<MTLBuffer> scratch = [ctx->device newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+            if (!scratch) continue; // Optional: first compute will fault in this region.
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            if (!blit) continue;
+            [blit copyFromBuffer:buffers[i]->buffer sourceOffset:0 toBuffer:scratch destinationOffset:0 size:4];
+            [blit endEncoding];
+            [ctx->weight_primes addObject:cmd];
+            [cmd commit];
+        }
     }
 }
 
@@ -319,8 +395,10 @@ void mtl_pipe_free(MtlPipe *pipe) {
 
 MtlEnc *mtl_enc_begin(MtlCtx *ctx) {
     @autoreleasepool {
+        if (ctx->weight_primes) finish_weight_primes(ctx);
         id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (ctx->numeric) [enc setBuffer:ctx->numeric offset:0 atIndex:30];
         ctx->reusable_enc.cmd = cmd;
         ctx->reusable_enc.enc = enc;
         return &ctx->reusable_enc;

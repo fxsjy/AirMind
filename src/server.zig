@@ -77,7 +77,7 @@ pub const GenParams = struct {
     check_interrupt: bool = false,
     stop_seqs: []const []const u8 = &.{},
     /// Optional SSE stream writer + keepalive payload (e.g. `event: ping\ndata: {"type":"ping"}\n\n`)
-    /// flushed after each 1024-tok prefill chunk to prevent client idle timeouts AND abort GPU work
+    /// flushed after each prefill chunk to prevent client idle timeouts AND abort GPU work
     /// immediately if the client socket disconnects!
     prefill_ping_writer: ?*Io.Writer = null,
     prefill_ping_payload: []const u8 = "",
@@ -937,8 +937,8 @@ pub const Session = struct {
             .use_gpu = use_gpu and (builtin.os.tag == .macos),
         };
         if (builtin.os.tag == .macos and s.use_gpu) {
-            // Big-RAM Macs (max_ctx >= 32K, i.e. 24GB/32GB/48GB+) use 1024-tok prefill chunks to amortize
-            // 19.1 GiB 4-bit MoE weights 4x better; 16 GiB Macs (24K default) use 512-tok chunks.
+            // Keep the 512-token small-context path. MetalEngine checks RAM and
+            // the actual GPU working set before allowing more than 1024 tokens.
             const prefill_hint: usize = if (max_ctx >= 32768)
                 @min(metal.PREFILL_CHUNK, max_ctx)
             else
@@ -1307,10 +1307,9 @@ pub const Session = struct {
         };
 
         const tail = prefix_ids[start_off..];
-        const max_chunk = if (tail.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
         var p_off: usize = 0;
         while (p_off < tail.len) {
-            const chunk = @min(max_chunk, tail.len - p_off);
+            const chunk = eng.nextPrefillChunk(tail.len - p_off);
             const abs_off = start_off + p_off;
             if (chunk == 1) {
                 _ = try eng.forwardToken(tail[p_off], false, false);
@@ -1466,11 +1465,10 @@ pub const Session = struct {
                 }
             }
 
-            const max_chunk = if (prefix_ids.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < prefix_ids.len) {
                 if (show_progress) printProgressBar("Warming up agent cache", p_off, prefix_ids.len, t0, io);
-                const chunk = @min(max_chunk, prefix_ids.len - p_off);
+                const chunk = eng.nextPrefillChunk(prefix_ids.len - p_off);
                 if (chunk == 1) {
                     _ = try eng.forwardToken(prefix_ids[p_off], false, false);
                     if (mtp_active) {
@@ -1918,11 +1916,9 @@ pub const Session = struct {
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 const dflash_ok_now = use_dflash and max_d >= 2 and (!in_think_budget or (gen_count + 4 < params.think_budget));
                 if (dflash_ok_now) {
-                    const w3_thresh: f32 = if (is_iq2_resident) 2.2 else 1.5;
-                    const target_w: usize = if (dflash_al_ema >= w3_thresh) 3 else 2;
-                    n_draft = @min(max_d, target_w);
-                    const dt_df = try eng.draftDFlash2(cur_tok, draft_buf[1 .. 1 + n_draft]);
-                    gpu_dec_s += dt_df;
+                    const draft = try eng.draftAdaptive(cur_tok, draft_buf[1 .. 1 + max_d], gen_count, dflash_al_ema, greedy);
+                    n_draft = draft.count;
+                    gpu_dec_s += draft.gpu_seconds;
                     used_dflash = true;
                 } else if (can_zero_ram_ngram) {
                     const max_mtp_d: usize = @min(max_d, 3);
@@ -1974,13 +1970,10 @@ pub const Session = struct {
                         next_after_batch = br.argmax_ids[n_match];
                     } else {
                         // Exact distribution-preserving Leviathan verification on GPU batch logits[0..M]!
-                        const all_logits: [*]const f32 = @ptrCast(@alignCast(eng.logitsPtr()));
-                        const nv = self.cfg.n_vocab;
                         const orig_gen_len = gen_tokens.items.len;
                         var rejected = false;
                         while (n_match < n_draft) : (n_match += 1) {
-                            const row_logits = all_logits[n_match * nv .. (n_match + 1) * nv];
-                            const vr = try samp.verifyDraftWithHistory(self.allocator, row_logits, gen_tokens.items, draft_buf[1 + n_match]);
+                            const vr = samp.verifyDraftRow(eng.batchLogits(n_match), gen_tokens.items, draft_buf[1 + n_match]);
                             if (vr.accepted) {
                                 try gen_tokens.append(self.allocator, draft_buf[1 + n_match]);
                             } else {
@@ -1990,8 +1983,7 @@ pub const Session = struct {
                             }
                         }
                         if (!rejected) {
-                            const bonus_logits = all_logits[n_draft * nv .. (n_draft + 1) * nv];
-                            next_after_batch = try samp.sampleWithHistory(self.allocator, bonus_logits, gen_tokens.items);
+                            next_after_batch = samp.sampleRow(eng.batchLogits(n_draft), gen_tokens.items);
                         }
                         // Restore gen_tokens length; accepted tokens are re-appended cleanly in the emission loop below
                         gen_tokens.shrinkRetainingCapacity(orig_gen_len);

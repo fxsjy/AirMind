@@ -1,6 +1,6 @@
 .{
     .name = .airmind,
-    .version = "0.4.1",
+    .version = "0.4.2",
     .fingerprint = 0x23af490bb5a18670,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

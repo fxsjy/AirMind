@@ -126,6 +126,10 @@ On Metal, single-turn `chat` and `run` size their KV and indexer buffers for the
 
 ## Performance
 
+[**v0.4.2**](https://github.com/fxsjy/AirMind/releases/tag/v0.4.2) fixes a single-token MoE routing race and makes sparse prefill causal per query. In paired checks against v0.4.1, Python generation was nearly unchanged; 4K and 8K prefill were about 1% slower. Long prompts can produce different text. Greedy `--spec` and `--no-spec` can still disagree. [Check answer quality](#check-answer-quality).
+
+### v0.4.1 baseline
+
 On an **M4 Pro with 48 GiB**, the v0.4.1 engine processed a 2K prompt at **948 tok/s** and generated Python at **133 tok/s**. Copying Zig declarations reached **159 tok/s**. These are wall-clock medians with GSQ-RCO-IQ3_XXS and DFlash2, not peak GPU rates.
 
 ![Wall throughput in tokens per second, comparing ee333c3 and af07a5e. Exact results follow in the table.](assets/metal-performance.svg)
@@ -248,6 +252,22 @@ This optional benchmark warms each binary once, alternates fresh processes, chec
 
 </details>
 
+### Check answer quality
+
+The [paired quality suite](scripts/bench_quality.py) compares answers to known targets, not just to another build’s output. Use local weights and a new JSONL file for each run:
+
+```sh
+python3 scripts/bench_quality.py ./airmind-baseline ./zig-out/bin/airmind \
+  --model ~/.airmind/models/GSQ-RCO-IQ3_XXS --short --mode both --jsonl short.jsonl
+
+python3 scripts/bench_quality.py ./zig-out/bin/airmind \
+  --model ~/.airmind/models/GSQ-RCO-IQ3_XXS --recall 8 32 64 128 --seeds 42 --jsonl recall.jsonl
+```
+
+- `--short` checks 24 math, logic, Python output and formatting prompts with greedy `--no-think` decoding. Extra explanations count as strict misses. For math, logic and Python, `value_match` separately checks recognizable final values; `null` means ungraded, not wrong. Inspect `answer`, `expected` and `at_limit` before attributing a miss to reasoning. `--mode both` flags differences between plain and speculative answers without treating every wording change as a regression.
+- `--recall` asks for five random parcel numbers at 5%, 25%, 50%, 75% and 95% of a synthetic register. Results are checked in order, ignoring spaces around commas. Sizes are in multiples of 1,024 input tokens. This measures exact lookup, not general long-context reasoning.
+- Build 0 is the reference. A lost reference pass or previously correct lookup position makes the comparison exit nonzero, even if other answers improve. A single-build run records misses without treating them as regressions. Each run starts Cool, samples power every two seconds and records Warm periods. Use the separate performance suite for timing comparisons.
+
 ## Inside the engine
 
 AirMind reads GGUF weights directly. Its Metal kernels implement Gated DeltaNet, sparse attention, top-8 expert routing and four-stream hyper-connections. On macOS 26+, supported projections use Metal Performance Primitives. Earlier systems use the fallback kernels.
@@ -277,7 +297,7 @@ To diagnose non-finite values, run `AIRMIND_CHECK_NUMERICS=1 ./zig-out/bin/airmi
 
 For resident models, `./zig-out/bin/airmind chat --profile --no-think -p 'Explain binary search.'` times individual GPU stages. The M=4 profile uses the verification kernels with a DFlash2 draft when available. Each stage waits for completion, and the prefill profile measures full layers rather than skipping unused final-layer rows. Use normal `chat` runs for end-to-end comparisons.
 
-The Metal MMA and Split-K sparse indexers break cutoff-bin ties in favor of newer blocks and emit selected blocks in a fixed order. Long prompts can therefore produce different text than older builds that resolved ties by GPU scheduling order. This does not guarantee bitwise reproducibility across devices or all fallback kernels.
+Sparse attention selects history separately for each query. During prefill, four queries share a key scan, but each ranks only its own completed blocks and attends to its own unfinished tail. The selector favors newer blocks in the cutoff score bin; this is a histogram approximation, not exact sorting. Long prompts can produce different text than v0.4.1, which shared a selection across four prefill queries. The single-token MoE router also keeps softmax broadcasts separate from reduction scratch to prevent a scheduling race. These changes do not guarantee bitwise reproducibility across devices. The benchmark tables above describe the tagged v0.4.1 engine.
 
 </details>
 

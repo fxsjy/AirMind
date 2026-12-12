@@ -1996,6 +1996,7 @@ kernel void k_qsa_attn_splitk(
     uint pos_start = s * chunk;
     uint pos_end = min(seq_len, pos_start + chunk);
 
+    // Two header floats leave alternate payloads only 8-byte aligned.
     uint out_stride = 2 + p.head_dim;
     device float *dst = split_buf + (qh * p.n_splits + s) * out_stride;
     uint d_off = lane * 8;
@@ -2005,8 +2006,8 @@ kernel void k_qsa_attn_splitk(
             dst[0] = -INFINITY;
             dst[1] = 0.0f;
         }
-        *(device float4 *)(dst + 2 + d_off)     = float4(0.0f);
-        *(device float4 *)(dst + 2 + d_off + 4) = float4(0.0f);
+        *(device packed_float4 *)(dst + 2 + d_off)     = float4(0.0f);
+        *(device packed_float4 *)(dst + 2 + d_off + 4) = float4(0.0f);
         return;
     }
 
@@ -2052,8 +2053,8 @@ kernel void k_qsa_attn_splitk(
         dst[0] = max_s;
         dst[1] = sum_exp;
     }
-    *(device float4 *)(dst + 2 + d_off)     = acc0;
-    *(device float4 *)(dst + 2 + d_off + 4) = acc1;
+    *(device packed_float4 *)(dst + 2 + d_off)     = acc0;
+    *(device packed_float4 *)(dst + 2 + d_off + 4) = acc1;
 }
 
 // FlashDecoding Split-K Stage 2 (Exact Log-Sum-Exp Merge + Sigmoid Gate): Grid (M * n_head, 1, 1), TG (32, 1, 1)
@@ -2066,6 +2067,7 @@ kernel void k_qsa_attn_reduce(
     uint h                        [[threadgroup_position_in_grid]],
     uint lane                     [[thread_index_in_simdgroup]]
 ) {
+    // Two header floats leave alternate payloads only 8-byte aligned.
     uint out_stride = 2 + p.head_dim;
     uint d_off = lane * 8;
 
@@ -2084,8 +2086,8 @@ kernel void k_qsa_attn_reduce(
         if (ls <= 0.0f) continue;
         float scale = exp(src[0] - g_max);
         g_sum += ls * scale;
-        acc0 += (*(device const float4 *)(src + 2 + d_off)) * scale;
-        acc1 += (*(device const float4 *)(src + 2 + d_off + 4)) * scale;
+        acc0 += float4(*(device const packed_float4 *)(src + 2 + d_off)) * scale;
+        acc1 += float4(*(device const packed_float4 *)(src + 2 + d_off + 4)) * scale;
     }
 
     float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
@@ -2121,7 +2123,9 @@ kernel void k_moe_top8_and_shgate(
     uint lane                          [[thread_index_in_simdgroup]],
     uint sgitg                         [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float probs[256];
+    // Keep broadcasts separate: SIMD group 0 can reuse smem[0] for the next
+    // reduction before another group has consumed the previous result.
+    threadgroup float peak, invsum;
     threadgroup float smem[8];
 
     float v = router_logits[tid];
@@ -2131,23 +2135,23 @@ kernel void k_moe_top8_and_shgate(
     if (tid == 0) {
         float m = smem[0];
         for (uint i = 1; i < 8; ++i) m = max(m, smem[i]);
-        smem[0] = m;
+        peak = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float ev = exp(v - smem[0]);
+    float ev = exp(v - peak);
     float ssum = simd_sum(ev);
     if (lane == 0) smem[sgitg] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float t = 0.0f;
         for (uint i = 0; i < 8; ++i) t += smem[i];
-        smem[0] = 1.0f / t;
+        invsum = 1.0f / t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Parallel 8-warp top-8 selection (zero serial 256-loop on tid==0; exact lowest-id tie breaking)
     threadgroup float top_v[64];
     threadgroup uint  top_i[64];
-    float my_p = ev * smem[0];
+    float my_p = ev * invsum;
     for (uint k = 0; k < 8; ++k) {
         float smx = simd_max(my_p);
         uint win = simd_min((my_p == smx) ? tid : 256u);
@@ -4109,206 +4113,15 @@ kernel void k_qsa_idx_q_prep(
     idx_q_f16[off + tid] = half(buf[tid] * rsqrt(float(p.idx_dim)));
 }
 
-// Fast GPU Top-512 Block Selection per Q-group (G_q = 4 tokens for prefill, or 1 token for decode)!
-// Uses 256-bin score histogram + exact threshold scan to select ~512 highest-scoring 4-token blocks in O(n_blocks)
-// without sorting! For G_q = 4 tokens in prefill, scores each block by max_m(sum_h ReLU(q[m,h] . k[b])),
-// guaranteeing the union of all 4 tokens' top blocks fits cleanly in 512 blocks = 2048 KV positions!
-// Grid: (n_groups, 1, 1), TG: (256, 1, 1) -> 8 SGs; each thread scores strided blocks with coalesced half4 loads!
 struct QsaIdxSelectParams {
     uint idx_dim;       // 128
     uint kpool;         // 4
     uint base_pos;
     uint M;
-    uint group_size;    // 1 (decode) or 4 (prefill)
+    uint splits;        // per-query maxima: 32 for split scoring, 1 for MMA
     uint max_sel_blks;  // 512 (2048 tokens)
-    uint scores_stride; // idx_max_blocks stride inside aliased scores_buf
+    uint scores_stride; // row stride inside aliased scores_buf
 };
-
-kernel void k_qsa_idx_select_top512(
-    device const half *idx_q_f16    [[buffer(0)]], // [M][4][128]
-    device const half *idx_k_pooled [[buffer(1)]], // [max_blocks][128]
-    device uint *sel_blocks         [[buffer(2)]], // [n_groups][512]
-    device uint *sel_counts         [[buffer(3)]], // [n_groups]
-    constant QsaIdxSelectParams &p  [[buffer(4)]],
-    uint tgid                       [[threadgroup_position_in_grid]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint lane                       [[thread_index_in_simdgroup]],
-    uint sgitg                      [[simdgroup_index_in_threadgroup]]
-) {
-    // 16 KiB shmem: sQ[4][4][128] half (4 KiB) + s_hist[256] (1 KiB) + s_cand (up to 512 uints = 2 KiB)
-    threadgroup half  sQ[4 * 4 * 128]; // 4 KiB: [lm][h][128]
-    threadgroup float s_minmax[16];
-    threadgroup atomic_uint s_hist[256];
-    threadgroup atomic_uint s_out_cnt;
-    threadgroup uint  s_thresh_bin;
-    threadgroup uint  s_eq_budget;
-
-    uint g = tgid;
-    uint m0 = g * p.group_size;
-    uint m_cnt = min(p.group_size, p.M - m0);
-    // Max complete blocks visible to the last token in this group
-    uint last_pos = p.base_pos + m0 + m_cnt - 1;
-    uint n_complete = (last_pos + 1) / p.kpool;
-
-    device uint *out_blks = sel_blocks + uint64_t(g) * p.max_sel_blks;
-
-    if (n_complete <= p.max_sel_blks) {
-        for (uint b = tid; b < n_complete; b += 256) out_blks[b] = b;
-        if (tid == 0) sel_counts[g] = n_complete;
-        return;
-    }
-
-    // 1. Load group's Q_idx[m_cnt][4][128] into sQ (4 KiB)
-    uint total_q4 = m_cnt * 4 * 32; // half4 count
-    device const half4 *q_src4 = (device const half4 *)(idx_q_f16 + uint64_t(m0) * (4 * 128));
-    threadgroup half4 *sq4 = (threadgroup half4 *)sQ;
-    for (uint i = tid; i < total_q4; i += 256) sq4[i] = q_src4[i];
-    atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
-    if (tid == 0) atomic_store_explicit(&s_out_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 2. Pass 1: find global max score across all n_complete blocks (64 blocks/step, 4 lanes/block = 100% coalesced!)
-    float local_max = 0.0f;
-    uint blk_in_step = tid >> 2;   // 0..63
-    uint q4_lane     = tid & 3;    // 0..3 -> 32 halves (8 half4s) per lane
-    uint d4_off      = q4_lane * 8;
-
-    for (uint b0 = 0; b0 < n_complete; b0 += 64) {
-        uint b = b0 + blk_in_step;
-        float sc = 0.0f;
-        if (b < n_complete) {
-            device const half4 *k4 = (device const half4 *)(idx_k_pooled + uint64_t(b) * 128) + d4_off;
-            half4 kv[8];
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) kv[i] = k4[i];
-
-            for (uint lm = 0; lm < m_cnt; ++lm) {
-                float m_sum = 0.0f;
-                #pragma unroll
-                for (uint h = 0; h < 4; ++h) {
-                    threadgroup const half4 *qh4 = sq4 + (lm * 4 + h) * 32 + d4_off;
-                    float dot_p = 0.0f;
-                    #pragma unroll
-                    for (uint i = 0; i < 8; ++i) dot_p += dot(float4(qh4[i]), float4(kv[i]));
-                    dot_p += simd_shuffle_xor(dot_p, 1);
-                    dot_p += simd_shuffle_xor(dot_p, 2);
-                    if (dot_p > 0.0f) m_sum += dot_p;
-                }
-                sc = max(sc, m_sum);
-            }
-            if (q4_lane == 0) local_max = max(local_max, sc);
-        }
-    }
-
-    float wmax = simd_max(local_max);
-    if (lane == 0) s_minmax[sgitg] = wmax;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float mx = 0.0f;
-        for (uint i = 0; i < 8; ++i) mx = max(mx, s_minmax[i]);
-        s_minmax[0] = (mx > 1e-6f) ? (255.0f / mx) : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_max255 = s_minmax[0];
-
-    // Pass 1b: 256-bin histogram of quantized scores in [0..255]
-    for (uint b0 = 0; b0 < n_complete; b0 += 64) {
-        uint b = b0 + blk_in_step;
-        if (b < n_complete) {
-            device const half4 *k4 = (device const half4 *)(idx_k_pooled + uint64_t(b) * 128) + d4_off;
-            half4 kv[8];
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) kv[i] = k4[i];
-            float sc = 0.0f;
-            for (uint lm = 0; lm < m_cnt; ++lm) {
-                float m_sum = 0.0f;
-                #pragma unroll
-                for (uint h = 0; h < 4; ++h) {
-                    threadgroup const half4 *qh4 = sq4 + (lm * 4 + h) * 32 + d4_off;
-                    float dot_p = 0.0f;
-                    #pragma unroll
-                    for (uint i = 0; i < 8; ++i) dot_p += dot(float4(qh4[i]), float4(kv[i]));
-                    dot_p += simd_shuffle_xor(dot_p, 1);
-                    dot_p += simd_shuffle_xor(dot_p, 2);
-                    if (dot_p > 0.0f) m_sum += dot_p;
-                }
-                sc = max(sc, m_sum);
-            }
-            if (q4_lane == 0) {
-                uint bin = min(255u, uint(sc * inv_max255));
-                atomic_fetch_add_explicit(&s_hist[bin], 1u, memory_order_relaxed);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Find threshold bin from top (255 down to 0) so we select exact max_sel_blks (512) blocks
-    if (tid == 0) {
-        uint acc = 0;
-        uint tbin = 0;
-        uint eq_b = 0;
-        for (int b = 255; b >= 0; --b) {
-            uint c = atomic_load_explicit(&s_hist[b], memory_order_relaxed);
-            if (acc + c >= p.max_sel_blks) {
-                tbin = uint(b);
-                eq_b = p.max_sel_blks - acc;
-                break;
-            }
-            acc += c;
-        }
-        s_thresh_bin = tbin;
-        s_eq_budget = eq_b;
-        // Reuse s_hist[0] as atomic tie-breaker counter for blocks at exact tbin
-        atomic_store_explicit(&s_hist[0], 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tbin = s_thresh_bin;
-    uint eq_budget = s_eq_budget;
-
-    // Pass 2: emit exact 512 selected block indices (always prefers recent blocks when tied at tbin by scanning descending!)
-    for (int b0 = int((n_complete - 1) & ~63u); b0 >= 0; b0 -= 64) {
-        uint b = uint(b0) + blk_in_step;
-        if (b < n_complete) {
-            device const half4 *k4 = (device const half4 *)(idx_k_pooled + uint64_t(b) * 128) + d4_off;
-            half4 kv[8];
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) kv[i] = k4[i];
-            float sc = 0.0f;
-            for (uint lm = 0; lm < m_cnt; ++lm) {
-                float m_sum = 0.0f;
-                #pragma unroll
-                for (uint h = 0; h < 4; ++h) {
-                    threadgroup const half4 *qh4 = sq4 + (lm * 4 + h) * 32 + d4_off;
-                    float dot_p = 0.0f;
-                    #pragma unroll
-                    for (uint i = 0; i < 8; ++i) dot_p += dot(float4(qh4[i]), float4(kv[i]));
-                    dot_p += simd_shuffle_xor(dot_p, 1);
-                    dot_p += simd_shuffle_xor(dot_p, 2);
-                    if (dot_p > 0.0f) m_sum += dot_p;
-                }
-                sc = max(sc, m_sum);
-            }
-            if (q4_lane == 0) {
-                uint bin = min(255u, uint(sc * inv_max255));
-                bool take = false;
-                if (bin > tbin) {
-                    take = true;
-                } else if (bin == tbin) {
-                    uint eq_i = atomic_fetch_add_explicit(&s_hist[0], 1u, memory_order_relaxed);
-                    if (eq_i < eq_budget) take = true;
-                }
-                if (take) {
-                    uint dst = atomic_fetch_add_explicit(&s_out_cnt, 1u, memory_order_relaxed);
-                    if (dst < p.max_sel_blks) out_blks[dst] = b;
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        sel_counts[g] = min(p.max_sel_blks, atomic_load_explicit(&s_out_cnt, memory_order_relaxed));
-    }
-}
 
 // Emit the histogram selection in descending block order. Atomic reservations
 // would let the GPU scheduler decide both ties and attention summation order.
@@ -4363,17 +4176,14 @@ inline void emit_qsa_blocks(device const half *scores, device uint *out_blocks,
     }
 }
 
-// 1-Pass `simdgroup_matrix` MMA QSA Top-512 Block Selector (7.3-7.9x faster at 12K-128K ctx!)
-// Computes Q_idx[<=16, 128] @ K_pooled[64, 128]^T ONCE via hardware MMA, caches FP16 scores into
-// free `buf_moe_slot_down` scratch (zero extra RAM!), then builds 256-bin histogram + emits exact Top-512!
-// Grid: (n_groups, 1, 1), TG: (128, 1, 1)
-kernel void k_qsa_idx_select_top512_mma(
-    device const half *idx_q_f16    [[buffer(0)]], // [M][4][128]
-    device const half *idx_k_pooled [[buffer(1)]], // [max_blocks][128]
-    device uint *sel_blocks         [[buffer(2)]], // [n_groups][512]
-    device uint *sel_counts         [[buffer(3)]], // [n_groups]
-    device half *scores_buf         [[buffer(4)]], // [n_groups][scores_stride] aliased into buf_moe_slot_down
-    constant QsaIdxSelectParams &p  [[buffer(5)]],
+// Four queries share the pooled-key scan, never the selection. For each
+// query cache only scores of blocks already complete at its own position.
+kernel void k_qsa_idx_score_mma(
+    device const half *idx_q_f16    [[buffer(0)]],
+    device const half *idx_k_pooled [[buffer(1)]],
+    device half *scores_buf         [[buffer(2)]],
+    device float *maxima            [[buffer(3)]],
+    constant QsaIdxSelectParams &p  [[buffer(4)]],
     uint tgid                       [[threadgroup_position_in_grid]],
     uint tid                        [[thread_index_in_threadgroup]],
     uint lane                       [[thread_index_in_simdgroup]],
@@ -4382,24 +4192,11 @@ kernel void k_qsa_idx_select_top512_mma(
     threadgroup half  sQ[16 * 132];   // 4224 B: all <=16 Q-rows x 128 dims resident in SRAM once
     threadgroup half  sK[64 * 36];    // 4608 B: 64 K-blocks x 32 dims tile
     threadgroup float sOut[16 * 64];  // 4096 B: 16 Q-rows x 64 K-blocks scores
-    threadgroup float s_minmax[4];
-    threadgroup atomic_uint s_hist[256];
-    threadgroup uint2 group_counts[4];
-    threadgroup uint s_thresh_bin;
-    threadgroup uint s_eq_budget;
-
-    uint g = tgid;
-    uint m0 = g * p.group_size;
-    uint m_cnt = min(p.group_size, p.M - m0);
-    uint last_pos = p.base_pos + m0 + m_cnt - 1;
-    uint n_complete = (last_pos + 1) / p.kpool;
-
-    device uint *out_blks = sel_blocks + uint64_t(g) * p.max_sel_blks;
-    if (n_complete <= p.max_sel_blks) {
-        for (uint b = tid; b < n_complete; b += 128) out_blks[b] = b;
-        if (tid == 0) sel_counts[g] = n_complete;
-        return;
-    }
+    threadgroup float sg_max[4][4];
+    uint m0 = tgid * 4;
+    uint m_cnt = min(4u, p.M - m0);
+    uint n_complete = (p.base_pos + m0 + m_cnt) / p.kpool;
+    if (n_complete <= p.max_sel_blks) return;
 
     {
         uint qr = tid >> 3;        // 0..15
@@ -4411,18 +4208,14 @@ kernel void k_qsa_idx_select_top512_mma(
         } else {
             dq[0] = half4(0); dq[1] = half4(0); dq[2] = half4(0); dq[3] = half4(0);
         }
-        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
-        atomic_store_explicit(&s_hist[tid + 128], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device half *g_scores = scores_buf + uint64_t(g) * p.scores_stride;
-    float local_max = 0.0f;
+    float local_max[4] = {0, 0, 0, 0};
     uint k_row = tid >> 1;   // 0..63
     uint h16   = tid & 1;    // 0..1
     uint sg_n  = sgitg * 16; // 4 SGs x 16 blocks = 64 blocks/step
 
-    // Pass 1: Single MMA scan over all complete blocks -> store g_scores[b] + track global max
+    // Scan each key tile once and reduce the four head scores independently per query.
     for (uint b0 = 0; b0 < n_complete; b0 += 64) {
         simdgroup_float8x8 acc[2][2];
         acc[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -4465,56 +4258,28 @@ kernel void k_qsa_idx_select_top512_mma(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid < 64 && (b0 + tid) < n_complete) {
-            float sc = 0.0f;
             for (uint lm = 0; lm < m_cnt; ++lm) {
+                uint m = m0 + lm;
+                if (b0 + tid >= (p.base_pos + m + 1) / p.kpool) continue;
                 float s = max(0.0f, sOut[(lm * 4 + 0) * 64 + tid])
                         + max(0.0f, sOut[(lm * 4 + 1) * 64 + tid])
                         + max(0.0f, sOut[(lm * 4 + 2) * 64 + tid])
                         + max(0.0f, sOut[(lm * 4 + 3) * 64 + tid]);
-                sc = max(sc, s);
+                scores_buf[uint64_t(m) * p.scores_stride + b0 + tid] = half(s);
+                local_max[lm] = max(local_max[lm], s);
             }
-            g_scores[b0 + tid] = half(sc);
-            local_max = max(local_max, sc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    float wmax = simd_max(local_max);
-    if (lane == 0) s_minmax[sgitg] = wmax;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float mx = max(max(s_minmax[0], s_minmax[1]), max(s_minmax[2], s_minmax[3]));
-        s_minmax[0] = (mx > 1e-6f) ? (255.0f / mx) : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    float inv_max255 = s_minmax[0];
-
-    // Pass 2: 256-bin histogram from cached FP16 scores (zero dot products!)
-    for (uint b = tid; b < n_complete; b += 128) {
-        uint bin = min(255u, uint(float(g_scores[b]) * inv_max255));
-        atomic_fetch_add_explicit(&s_hist[bin], 1u, memory_order_relaxed);
+    for (uint lm = 0; lm < m_cnt; ++lm) {
+        float best = simd_max(local_max[lm]);
+        if (lane == 0) sg_max[lm][sgitg] = best;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0) {
-        uint acc_c = 0;
-        uint tbin = 0;
-        uint eq_b = 0;
-        for (int b = 255; b >= 0; --b) {
-            uint c = atomic_load_explicit(&s_hist[b], memory_order_relaxed);
-            if (acc_c + c >= p.max_sel_blks) {
-                tbin = uint(b);
-                eq_b = p.max_sel_blks - acc_c;
-                break;
-            }
-            acc_c += c;
-        }
-        s_thresh_bin = tbin;
-        s_eq_budget = eq_b;
+    if (tid < m_cnt) {
+        maxima[m0 + tid] = max(max(sg_max[tid][0], sg_max[tid][1]),
+                              max(sg_max[tid][2], sg_max[tid][3]));
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    emit_qsa_blocks<128>(g_scores, out_blks, n_complete, inv_max255, s_thresh_bin, s_eq_budget, tid, group_counts);
-    if (tid == 0) sel_counts[g] = p.max_sel_blks;
 }
 
 // 32-Split Multi-Core Parallel QSA Sparse Indexer for M <= 8 (M=1 Decode & M=4 DFlash2 Verify):
@@ -4623,7 +4388,7 @@ kernel void k_qsa_idx_select_split_emit(
     atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
     if (tid == 0) {
         float mx = 0.0f;
-        for (uint s = 0; s < 32u; ++s) mx = max(mx, split_max[m * 32u + s]);
+        for (uint s = 0; s < p.splits; ++s) mx = max(mx, split_max[m * p.splits + s]);
         s_inv = (mx > 1e-6f) ? (255.0f / mx) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4657,8 +4422,8 @@ kernel void k_qsa_idx_select_split_emit(
     if (tid == 0) sel_counts[m] = p.max_sel_blks;
 }
 
-// Sparse FlashAttention-2 Tiled GQA-8 x BM-4 Q8_0 Causal Attention + Gate (reads ONLY Top-512 blocks + tail = <=2064 KV tokens!)
-// Grid: (n_head_kv = 2, (M + 3) / 4, 1), TG: (256, 1, 1) -> 8 SGs (1 per GQA head!)
+// Sparse attention: one query per group, sharing the selected K/V tile across eight heads.
+// Grid: (n_head_kv, M, 1), TG: (256, 1, 1).
 struct QsaSparseFlashParams {
     uint n_head;
     uint n_head_kv;
@@ -4674,8 +4439,8 @@ kernel void k_qsa_attn_sparse_flash(
     device const float *gate_all   [[buffer(1)]], // [M][16 * 256]
     device const uchar *kv_k       [[buffer(2)]], // [max_ctx][2][272] Q8_0
     device const uchar *kv_v       [[buffer(3)]], // [max_ctx][2][272] Q8_0
-    device const uint *sel_blocks  [[buffer(4)]], // [n_groups][512]
-    device const uint *sel_counts  [[buffer(5)]], // [n_groups]
+    device const uint *sel_blocks  [[buffer(4)]], // [M][512]
+    device const uint *sel_counts  [[buffer(5)]], // [M]
     device float *attn_out         [[buffer(6)]], // [M][16 * 256]
     constant QsaSparseFlashParams &p [[buffer(7)]],
     uint2 tgid                     [[threadgroup_position_in_grid]],
@@ -4685,12 +4450,9 @@ kernel void k_qsa_attn_sparse_flash(
 ) {
     threadgroup half sK[16][256]; // 8 KiB
     threadgroup half sV[16][256]; // 8 KiB
-    threadgroup uint sPos[16];    // exact KV positions for this 16-token tile
 
     uint kh = tgid.x;
-    uint g  = tgid.y;
-    uint m0 = g * 4;
-    uint m_cnt = min(4u, p.M - m0);
+    uint m = tgid.y;
     uint group = p.n_head / p.n_head_kv; // 8
     uint h = kh * group + sgitg;
     uint q_dim = p.n_head * p.head_dim;
@@ -4699,47 +4461,35 @@ kernel void k_qsa_attn_sparse_flash(
     uint d_off = lane * 8;
     float kq_scale_log2 = rsqrt(float(p.head_dim)) * 1.4426950408889634f;
 
-    float4 q0[4], q1[4];
-    float max_s[4]   = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-    float sum_exp[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float4 acc0[4]   = { float4(0), float4(0), float4(0), float4(0) };
-    float4 acc1[4]   = { float4(0), float4(0), float4(0), float4(0) };
-
-    for (uint lm = 0; lm < 4; ++lm) {
-        if (lm < m_cnt && h < p.n_head) {
-            device const float *qp = q_all + (m0 + lm) * q_dim + h * p.head_dim + d_off;
-            q0[lm] = *(device const float4 *)(qp) * kq_scale_log2;
-            q1[lm] = *(device const float4 *)(qp + 4) * kq_scale_log2;
-        } else {
-            q0[lm] = float4(0);
-            q1[lm] = float4(0);
-        }
-    }
+    uint offset = m * q_dim + h * p.head_dim + d_off;
+    device const float *qp = q_all + offset;
+    float4 q0 = *(device const float4 *)(qp) * kq_scale_log2;
+    float4 q1 = *(device const float4 *)(qp + 4) * kq_scale_log2;
+    float max_s = -INFINITY, sum_exp = 0;
+    float4 acc0 = 0, acc1 = 0;
 
     uint load_k = tid >> 4;     // 0..15
     uint load_c = tid & 15;     // 0..15
     uint load_d = load_c * 16;  // 0, 16, ..., 240
     uint load_sb = load_c >> 1; // 0..7
 
-    uint n_sel_blks = sel_counts[g];
+    uint n_sel_blks = sel_counts[m];
     uint n_blk_toks = n_sel_blks * p.kpool;
-    uint last_pos = p.base_pos + m0 + m_cnt - 1;
+    uint last_pos = p.base_pos + m;
     uint tail_start = ((last_pos + 1) / p.kpool) * p.kpool;
     uint n_tail = (last_pos + 1) - tail_start;
     uint total_sel = n_blk_toks + n_tail;
-    device const uint *my_blks = sel_blocks + uint64_t(g) * p.max_sel_blks;
+    device const uint *my_blks = sel_blocks + uint64_t(m) * p.max_sel_blks;
 
     for (uint t0 = 0; t0 < total_sel; t0 += 16) {
         uint tile_len = min(16u, total_sel - t0);
 
-        // Resolve the position directly in the KV loaders. One lane per row
-        // publishes it for masking at the existing K/V tile barrier.
+        // The list is causal for this query; its unfinished block is always visible.
         if (load_k < tile_len) {
             uint si = t0 + load_k;
             uint pos = (si < n_blk_toks)
                 ? (my_blks[si / p.kpool] * p.kpool + (si % p.kpool))
                 : (tail_start + (si - n_blk_toks));
-            if (load_c == 0) sPos[load_k] = pos;
             uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
 
             device const uchar *kp = kv_k + h_off;
@@ -4760,45 +4510,29 @@ kernel void k_qsa_attn_sparse_flash(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (h < p.n_head) {
-            for (uint tk = 0; tk < tile_len; ++tk) {
-                uint kv_pos = sPos[tk];
-                float4 kv0 = float4(*(threadgroup const half4 *)(&sK[tk][d_off]));
-                float4 kv1 = float4(*(threadgroup const half4 *)(&sK[tk][d_off + 4]));
-                float4 vv0 = float4(*(threadgroup const half4 *)(&sV[tk][d_off]));
-                float4 vv1 = float4(*(threadgroup const half4 *)(&sV[tk][d_off + 4]));
-
-                #pragma unroll
-                for (uint lm = 0; lm < 4; ++lm) {
-                    if (lm < m_cnt && kv_pos <= (p.base_pos + m0 + lm)) {
-                        float score = simd_sum(dot(q0[lm], kv0) + dot(q1[lm], kv1));
-                        float new_max = max(max_s[lm], score);
-                        float rescale = (max_s[lm] == -INFINITY) ? 0.0f : exp2(max_s[lm] - new_max);
-                        float w = exp2(score - new_max);
-                        acc0[lm] = acc0[lm] * rescale + vv0 * w;
-                        acc1[lm] = acc1[lm] * rescale + vv1 * w;
-                        sum_exp[lm] = sum_exp[lm] * rescale + w;
-                        max_s[lm] = new_max;
-                    }
-                }
-            }
+        for (uint tk = 0; tk < tile_len; ++tk) {
+            float4 kv0 = float4(*(threadgroup const half4 *)(&sK[tk][d_off]));
+            float4 kv1 = float4(*(threadgroup const half4 *)(&sK[tk][d_off + 4]));
+            float4 vv0 = float4(*(threadgroup const half4 *)(&sV[tk][d_off]));
+            float4 vv1 = float4(*(threadgroup const half4 *)(&sV[tk][d_off + 4]));
+            float score = simd_sum(dot(q0, kv0) + dot(q1, kv1));
+            float new_max = max(max_s, score);
+            float rescale = (max_s == -INFINITY) ? 0.0f : exp2(max_s - new_max);
+            float w = exp2(score - new_max);
+            acc0 = acc0 * rescale + vv0 * w;
+            acc1 = acc1 * rescale + vv1 * w;
+            sum_exp = sum_exp * rescale + w;
+            max_s = new_max;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    if (h < p.n_head) {
-        for (uint lm = 0; lm < m_cnt; ++lm) {
-            float inv = 1.0f / sum_exp[lm];
-            device const float *gp = gate_all + (m0 + lm) * q_dim + h * p.head_dim + d_off;
-            float4 g0 = *(device const float4 *)(gp);
-            float4 g1 = *(device const float4 *)(gp + 4);
-            float4 o0 = (acc0[lm] * inv) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
-            float4 o1 = (acc1[lm] * inv) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
-            device float *op = attn_out + (m0 + lm) * q_dim + h * p.head_dim + d_off;
-            *(device float4 *)(op)     = o0;
-            *(device float4 *)(op + 4) = o1;
-        }
-    }
+    float inv = 1.0f / sum_exp;
+    device const float *gp = gate_all + offset;
+    float4 g0 = *(device const float4 *)(gp);
+    float4 g1 = *(device const float4 *)(gp + 4);
+    device float *op = attn_out + offset;
+    *(device float4 *)(op) = (acc0 * inv) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
+    *(device float4 *)(op + 4) = (acc1 * inv) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
 }
 
 // Sparse FlashDecoding Split-K Stage 1 (per-query Top-512 blocks + causal tail)
@@ -4838,6 +4572,7 @@ kernel void k_qsa_attn_sparse_splitk(
     uint si_start = s * chunk;
     uint si_end = min(total_sel, si_start + chunk);
 
+    // Two header floats leave alternate payloads only 8-byte aligned.
     uint out_stride = 2 + p.head_dim;
     device float *dst = split_buf + (qh * p.n_splits + s) * out_stride;
     uint d_off = lane * 8;
@@ -4847,8 +4582,8 @@ kernel void k_qsa_attn_sparse_splitk(
             dst[0] = -INFINITY;
             dst[1] = 0.0f;
         }
-        *(device float4 *)(dst + 2 + d_off)     = float4(0.0f);
-        *(device float4 *)(dst + 2 + d_off + 4) = float4(0.0f);
+        *(device packed_float4 *)(dst + 2 + d_off)     = float4(0.0f);
+        *(device packed_float4 *)(dst + 2 + d_off + 4) = float4(0.0f);
         return;
     }
 
@@ -4902,8 +4637,8 @@ kernel void k_qsa_attn_sparse_splitk(
         dst[0] = max_s;
         dst[1] = sum_exp;
     }
-    *(device float4 *)(dst + 2 + d_off)     = acc0;
-    *(device float4 *)(dst + 2 + d_off + 4) = acc1;
+    *(device packed_float4 *)(dst + 2 + d_off)     = acc0;
+    *(device packed_float4 *)(dst + 2 + d_off + 4) = acc1;
 }
 
 kernel void k_qsa_attn_gate_flash(
@@ -7265,13 +7000,12 @@ kernel void k_moe_group_experts(
         exp_offsets[idx3 + 2] = cr;
     }
 
-    // Scatter directly from registers (zero second global read of top_idx for M <= 2048!)
-    for (uint i = 0; i < n_loc; ++i) {
-        uint s = tid + i * 256;
-        packed_slot[offs[loc_e[i]] + loc_p[i]] = s;
-    }
-    if (total > 16384) {
-        // Fallback tail if M ever exceeds 2048
+    // Use only one scatter path: the large-batch fallback rewrites every slot.
+    if (total <= 16384) {
+        for (uint i = 0; i < n_loc; ++i) {
+            packed_slot[offs[loc_e[i]] + loc_p[i]] = tid + i * 256;
+        }
+    } else {
         atomic_store_explicit(&s_cnt[tid], offs[tid], memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = tid; s < total; s += 256) {
@@ -9321,7 +9055,8 @@ kernel void k_dflash2_rmsnorm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgitg == 0) {
         float t = (lane < 8) ? smem[lane] : 0.0f;
-        smem[0] = rsqrt(simd_sum(t) / float(p.dim) + p.eps);
+        float total = simd_sum(t);
+        if (lane == 0) smem[0] = rsqrt(total / float(p.dim) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sc = smem[0];
@@ -9357,7 +9092,8 @@ kernel void k_dflash2_rmsnorm_trans_m4(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgitg == 0) {
         float t = (lane < 8) ? smem[lane] : 0.0f;
-        smem[0] = rsqrt(simd_sum(t) / float(p.dim) + p.eps);
+        float total = simd_sum(t);
+        if (lane == 0) smem[0] = rsqrt(total / float(p.dim) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sc = smem[0];
@@ -9788,7 +9524,8 @@ kernel void k_hc_norm_trans_m4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgitg == 0) {
             float t = (lane < 8) ? smem[lane] : 0.0f;
-            smem[0] = rsqrt(simd_sum(t) / float(p.n_embd) + p.eps);
+            float total = simd_sum(t);
+            if (lane == 0) smem[0] = rsqrt(total / float(p.n_embd) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float scale = smem[0];
@@ -9815,7 +9552,8 @@ kernel void k_hc_norm_trans_m4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgitg == 0) {
             float t = (lane < 8) ? smem[lane] : 0.0f;
-            smem[0] = rsqrt(simd_sum(t) / float(p.n_embd) + p.eps);
+            float total = simd_sum(t);
+            if (lane == 0) smem[0] = rsqrt(total / float(p.n_embd) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float scale = smem[0];

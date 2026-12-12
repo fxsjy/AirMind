@@ -195,7 +195,7 @@ const QsaFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u3
 const QsaIdxStoreParams = extern struct { idx_dim: u32, kpool: u32, rope_dim: u32, base_pos: u32, M: u32, eps: f32 };
 const QsaIdxPoolParams = extern struct { idx_dim: u32, kpool: u32, rope_dim: u32, first_blk: u32, eps: f32 };
 const QsaIdxQPrepParams = extern struct { idx_heads: u32, idx_dim: u32, rope_dim: u32, base_pos: u32, eps: f32 };
-const QsaIdxSelectParams = extern struct { idx_dim: u32, kpool: u32, base_pos: u32, M: u32, group_size: u32, max_sel_blks: u32, scores_stride: u32 };
+const QsaIdxSelectParams = extern struct { idx_dim: u32, kpool: u32, base_pos: u32, M: u32, splits: u32, max_sel_blks: u32, scores_stride: u32 };
 const QsaSparseFlashParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, base_pos: u32, M: u32, kpool: u32, max_sel_blks: u32 };
 const QsaSparseSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_dim: u32, seq_len: u32, n_splits: u32, kpool: u32, sel_stride: u32 };
 
@@ -576,8 +576,8 @@ pub const MetalEngine = struct {
     buf_idx_k_tmp: *c.MtlBuf,    // [prefill_cap][idx_head_dim] f32
     buf_idx_q_tmp: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f32
     buf_idx_q_f16: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f16
-    buf_idx_sel_blks: *c.MtlBuf, // [prefill_cap / 4 + 1][max_sel_blks] u32
-    buf_idx_sel_cnts: *c.MtlBuf, // [prefill_cap / 4 + 1] u32
+    buf_idx_sel_blks: *c.MtlBuf, // [prefill_cap][max_sel_blks] u32
+    buf_idx_sel_cnts: *c.MtlBuf, // [prefill_cap] u32
     idx_max_blocks: usize,
     idx_max_sel_blks: usize,
     has_qsa_indexer: bool,
@@ -639,8 +639,7 @@ pub const MetalEngine = struct {
     p_qsa_idx_store_raw: *c.MtlPipe,
     p_qsa_idx_pool_blocks: *c.MtlPipe,
     p_qsa_idx_q_prep: *c.MtlPipe,
-    p_qsa_idx_select_top512: *c.MtlPipe,
-    p_qsa_idx_select_top512_mma: *c.MtlPipe,
+    p_qsa_idx_score_mma: *c.MtlPipe,
     p_qsa_idx_select_split_score: *c.MtlPipe,
     p_qsa_idx_select_split_emit: *c.MtlPipe,
     p_qsa_attn_sparse_flash: *c.MtlPipe,
@@ -666,6 +665,11 @@ pub const MetalEngine = struct {
     p_hc_up_sum4_mpp: ?*c.MtlPipe,
 
     pub fn init(allocator: Allocator, model: *const gguf.GgufModel, cfg: qwen4.Config, max_ctx: usize, enable_mtp_req: bool, prefill_hint: usize, cache_mb_override: usize) !MetalEngine {
+        // Fixed-size threadgroup storage and SIMD mappings in the Qwen4 kernels.
+        if (cfg.n_embd != 2048 or cfg.hc_mult != 4 or cfg.hc_low_rank != 256 or
+            cfg.n_expert != 256 or cfg.n_expert_used != 8 or cfg.ssm_state_size != 128 or
+            cfg.head_dim != 256 or cfg.n_head_kv == 0 or cfg.n_head != 8 * cfg.n_head_kv)
+            return error.UnsupportedMetalShape;
         const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.MetalInitFailed;
         errdefer c.mtl_deinit(ctx);
 
@@ -1132,8 +1136,9 @@ pub const MetalEngine = struct {
             }
         }
         const idx_max_blocks: usize = if (has_qsa_indexer) (max_ctx + cfg.idx_kpool - 1) / cfg.idx_kpool else 1;
+        // At least one row of scores must fit even for a minimum-capacity session.
+        if (idx_max_blocks > prefill_cap * 8 * cfg.n_embd * 2) return error.ContextFull;
         const idx_max_sel_blks: usize = if (has_qsa_indexer) @max(1, cfg.idx_top_k / cfg.idx_kpool) else 1;
-        const idx_max_groups: usize = (prefill_cap + 3) / 4;
         // Only allocate 56-64 MiB private FP16 GEMM scratch on >=24 GiB Macs (working_set >= 14 GiB) so 16 GiB Macs stay swap-free!
         const use_f16_scratch = (exp_cache_opt == null and prefill_cap >= 128 and working_set >= @as(usize, 14) * 1024 * 1024 * 1024);
         const max_dense_w_elems: usize = @max(
@@ -1251,8 +1256,8 @@ pub const MetalEngine = struct {
             .buf_idx_k_tmp = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_head_dim * 4 else 4),
             .buf_idx_q_tmp = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_n_head * cfg.idx_head_dim * 4 else 4),
             .buf_idx_q_f16 = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_n_head * cfg.idx_head_dim * 2 else 4),
-            .buf_idx_sel_blks = try allocZeroed(ctx, if (has_qsa_indexer) idx_max_groups * idx_max_sel_blks * 4 else 4),
-            .buf_idx_sel_cnts = try allocZeroed(ctx, if (has_qsa_indexer) idx_max_groups * 4 else 4),
+            .buf_idx_sel_blks = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * idx_max_sel_blks * 4 else 4),
+            .buf_idx_sel_cnts = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * 4 else 4),
             .idx_max_blocks = idx_max_blocks,
             .idx_max_sel_blks = idx_max_sel_blks,
             .has_qsa_indexer = has_qsa_indexer,
@@ -1310,8 +1315,7 @@ pub const MetalEngine = struct {
             .p_qsa_idx_store_raw = try makePipe(ctx, "k_qsa_idx_store_raw"),
             .p_qsa_idx_pool_blocks = try makePipe(ctx, "k_qsa_idx_pool_blocks"),
             .p_qsa_idx_q_prep = try makePipe(ctx, "k_qsa_idx_q_prep"),
-            .p_qsa_idx_select_top512 = try makePipe(ctx, "k_qsa_idx_select_top512"),
-            .p_qsa_idx_select_top512_mma = try makePipe(ctx, "k_qsa_idx_select_top512_mma"),
+            .p_qsa_idx_score_mma = try makePipe(ctx, "k_qsa_idx_score_mma"),
             .p_qsa_idx_select_split_score = try makePipe(ctx, "k_qsa_idx_select_split_score"),
             .p_qsa_idx_select_split_emit = try makePipe(ctx, "k_qsa_idx_select_split_emit"),
             .p_qsa_attn_sparse_flash = try makePipe(ctx, "k_qsa_attn_sparse_flash"),
@@ -1935,8 +1939,7 @@ pub const MetalEngine = struct {
         c.mtl_pipe_free(self.p_qsa_idx_store_raw);
         c.mtl_pipe_free(self.p_qsa_idx_pool_blocks);
         c.mtl_pipe_free(self.p_qsa_idx_q_prep);
-        c.mtl_pipe_free(self.p_qsa_idx_select_top512);
-        c.mtl_pipe_free(self.p_qsa_idx_select_top512_mma);
+        c.mtl_pipe_free(self.p_qsa_idx_score_mma);
         c.mtl_pipe_free(self.p_qsa_idx_select_split_score);
         c.mtl_pipe_free(self.p_qsa_idx_select_split_emit);
         c.mtl_pipe_free(self.p_qsa_attn_sparse_flash);
@@ -2507,7 +2510,6 @@ pub const MetalEngine = struct {
         qsa_idx: u64,
         base_pos: usize,
         M_u: u32,
-        group_size: u32,
         is_prefill_sgm: bool,
         x_f16_ready: bool,
     ) bool {
@@ -2542,40 +2544,45 @@ pub const MetalEngine = struct {
         const qoffs = [_]u64{ 0, lg.qsa_idx_q_norm, self.rope_inv_freq_off, 0 };
         c.mtl_enc_run(enc, self.p_qsa_idx_q_prep, &qbufs, &qoffs, 4, &qp, @sizeOf(QsaIdxQPrepParams), idx_heads_u, M_u, 1, idx_dim_u, 1, 1);
 
-        // 3. Fast histogram Top-512 block selector per Q-group:
-        //    - For M <= 8 & group_size == 1 (M=1 Decode & M=4 DFlash2 Verify): 32-split multi-core parallel
-        //      scanner reads K_pooled ONCE across all 20 GPU cores -> 13x-25x faster at 60K-128K ctx (0 extra RAM!).
-        //    - For prefill (M > 8): 1-pass `simdgroup_matrix` MMA + aliased `buf_moe_slot_down` score cache (7.9x faster!).
-        const n_groups: u32 = (M_u + group_size - 1) / group_size;
-        const selp = QsaIdxSelectParams{
-            .idx_dim = idx_dim_u,
-            .kpool = @intCast(cfg.idx_kpool),
-            .base_pos = @intCast(base_pos),
-            .M = M_u,
-            .group_size = group_size,
-            .max_sel_blks = @intCast(self.idx_max_sel_blks),
-            .scores_stride = @intCast(self.idx_max_blocks),
-        };
-        const slot_down_bytes: usize = self.prefill_cap * 8 * cfg.n_embd * 4;
-        const scores_need: usize = @as(usize, n_groups) * self.idx_max_blocks * 2;
-        if (M_u <= 8 and group_size == 1 and scores_need <= slot_down_bytes) {
-            const s1bufs = [_]*c.MtlBuf{ self.buf_idx_q_f16, self.buf_idx_k_pooled, self.buf_moe_slot_down, self.buf_qsa_split };
-            const s1offs = [_]u64{ 0, pool_layer_off, 0, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_idx_select_split_score, &s1bufs, &s1offs, 4, &selp, @sizeOf(QsaIdxSelectParams), 32, 1, 1, 256, 1, 1);
-
-            const s2bufs = [_]*c.MtlBuf{ self.buf_moe_slot_down, self.buf_qsa_split, self.buf_idx_sel_blks, self.buf_idx_sel_cnts };
-            const s2offs = [_]u64{ 0, 0, 0, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_idx_select_split_emit, &s2bufs, &s2offs, 4, &selp, @sizeOf(QsaIdxSelectParams), M_u, 1, 1, 256, 1, 1);
-        } else if (M_u >= 4 and scores_need <= slot_down_bytes) {
-            const selbufs = [_]*c.MtlBuf{ self.buf_idx_q_f16, self.buf_idx_k_pooled, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_moe_slot_down };
-            const seloffs = [_]u64{ 0, pool_layer_off, 0, 0, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_idx_select_top512_mma, &selbufs, &seloffs, 5, &selp, @sizeOf(QsaIdxSelectParams), n_groups, 1, 1, 128, 1, 1);
-        } else {
-            const selbufs = [_]*c.MtlBuf{ self.buf_idx_q_f16, self.buf_idx_k_pooled, self.buf_idx_sel_blks, self.buf_idx_sel_cnts };
-            const seloffs = [_]u64{ 0, pool_layer_off, 0, 0 };
-            c.mtl_enc_run(enc, self.p_qsa_idx_select_top512, &selbufs, &seloffs, 4, &selp, @sizeOf(QsaIdxSelectParams), n_groups, 1, 1, 256, 1, 1);
-        }
+        self.encodeQsaSelection(enc, base_pos, M_u, pool_layer_off);
         return true;
+    }
+
+    // Each query needs an independent list, including during prefill. Reuse
+    // the projection scratch in slices when long contexts need more scores.
+    fn encodeQsaSelection(self: *MetalEngine, enc: *c.MtlEnc, base_pos: usize, rows: u32, pool_layer_off: u64) void {
+        const cfg = &self.cfg;
+        const stride = (base_pos + rows) / cfg.idx_kpool;
+        const scratch_bytes = self.prefill_cap * 8 * cfg.n_embd * 4;
+        const capacity: u32 = @intCast(@min(rows, scratch_bytes / (stride * @sizeOf(f16))));
+        std.debug.assert(capacity != 0 and rows <= self.prefill_cap);
+        const score_bufs = [_]*c.MtlBuf{ self.buf_idx_q_f16, self.buf_idx_k_pooled, self.buf_moe_slot_down, self.buf_qsa_split };
+        const emit_bufs = [_]*c.MtlBuf{ self.buf_moe_slot_down, self.buf_qsa_split, self.buf_idx_sel_blks, self.buf_idx_sel_cnts };
+        var start: u32 = 0;
+        while (start < rows) {
+            const count = @min(rows - start, capacity);
+            const split = rows <= MAX_BATCH;
+            const params = QsaIdxSelectParams{
+                .idx_dim = @intCast(cfg.idx_head_dim),
+                .kpool = @intCast(cfg.idx_kpool),
+                .base_pos = @intCast(base_pos + start),
+                .M = count,
+                .splits = if (split) 32 else 1,
+                .max_sel_blks = @intCast(self.idx_max_sel_blks),
+                .scores_stride = @intCast(stride),
+            };
+            const q_off = @as(u64, start) * cfg.idx_n_head * cfg.idx_head_dim * @sizeOf(f16);
+            const score_offs = [_]u64{ q_off, pool_layer_off, 0, 0 };
+            if (split) {
+                c.mtl_enc_run(enc, self.p_qsa_idx_select_split_score, &score_bufs, &score_offs, 4, &params, @sizeOf(QsaIdxSelectParams), 32, 1, 1, 256, 1, 1);
+            } else {
+                c.mtl_enc_run(enc, self.p_qsa_idx_score_mma, &score_bufs, &score_offs, 4, &params, @sizeOf(QsaIdxSelectParams), (count + 3) / 4, 1, 1, 128, 1, 1);
+            }
+            const list_off = @as(u64, start) * @sizeOf(u32);
+            const emit_offs = [_]u64{ 0, 0, list_off * self.idx_max_sel_blks, list_off };
+            c.mtl_enc_run(enc, self.p_qsa_idx_select_split_emit, &emit_bufs, &emit_offs, 4, &params, @sizeOf(QsaIdxSelectParams), count, 1, 1, 256, 1, 1);
+            start += count;
+        }
     }
 
     /// Adaptive single-token Q8_0 QSA Attention + Gate:
@@ -2742,7 +2749,7 @@ pub const MetalEngine = struct {
             const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
             self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, pos, 1, false, false);
-            const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, pos, 1, 1, false, false);
+            const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, pos, 1, false, false);
 
             self.encodeMatVec(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0);
             self.encodeMatVec(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0);
@@ -3367,7 +3374,7 @@ pub const MetalEngine = struct {
             const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
             self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, true, true);
-            const use_sparse = !state_only and self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, true, true);
+            const use_sparse = !state_only and self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, true, true);
 
             if (!state_only) self.encodeSgmGemmOpt(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.qsa_wk, self.buf_cur, 0, self.buf_qsa_k, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
@@ -3382,8 +3389,8 @@ pub const MetalEngine = struct {
             // KV and pooled index keys cover every token. Only queries in the
             // output suffix need attention, with their original absolute positions.
             const q_offset = @as(u64, start) * cfg.n_head * cfg.head_dim * 4;
-            const group_offset = @as(u64, start / 4) * @sizeOf(u32);
             if (use_sparse) {
+                const list_offset = @as(u64, start) * @sizeOf(u32);
                 const sfp = QsaSparseFlashParams{
                     .n_head = @intCast(cfg.n_head),
                     .n_head_kv = @intCast(cfg.n_head_kv),
@@ -3394,8 +3401,8 @@ pub const MetalEngine = struct {
                     .max_sel_blks = @intCast(self.idx_max_sel_blks),
                 };
                 const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_idx_sel_blks, self.buf_idx_sel_cnts, self.buf_qsa_out };
-                const aoffs = [_]u64{ q_offset, q_offset, kv_layer_off, kv_layer_off, group_offset * self.idx_max_sel_blks, group_offset, 0 };
-                c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), (output_rows + 3) / 4, 1, 256, 1, 1);
+                const aoffs = [_]u64{ q_offset, q_offset, kv_layer_off, kv_layer_off, list_offset * self.idx_max_sel_blks, list_offset, 0 };
+                c.mtl_enc_run(enc, self.p_qsa_attn_sparse_flash, &abufs, &aoffs, 7, &sfp, @sizeOf(QsaSparseFlashParams), @intCast(cfg.n_head_kv), output_rows, 1, 256, 1, 1);
             } else {
                 const qfp = QsaFlashParams{ .n_head = @intCast(cfg.n_head), .n_head_kv = @intCast(cfg.n_head_kv), .head_dim = @intCast(cfg.head_dim), .base_pos = @intCast(base_pos + start), .M = output_rows };
                 const abufs = [_]*c.MtlBuf{ self.buf_qsa_q, self.buf_qsa_gate, kv_k_buf, kv_v_buf, self.buf_qsa_out };
@@ -4051,9 +4058,9 @@ pub const MetalEngine = struct {
                 const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
 
                 self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, false, false);
-                // group_size=1 so each speculative token m=0..M-1 selects its OWN strictly causal Top-512 blocks
+                // Each speculative token selects its own causal list of blocks
                 // (never leaking future draft tokens into earlier tokens' block selection!)
-                const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 1, false, false);
+                const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, false, false);
                 if (profiling) self.endProfileSection(&enc, &pb.qsa_attn_ms);
 
                 self.encodeMatMulBatch(enc, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
@@ -5594,6 +5601,64 @@ test "Metal Q8 HC interleaves only the four-token low-rank buffer" {
     }
 }
 
+test "Metal single-token MoE router preserves cross-SIMD top eight and shared gate" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const router = try makePipe(ctx, "k_moe_top8_and_shgate");
+    defer c.mtl_pipe_free(router);
+
+    // One captured GSQ router row. Reusing smem[0] could drop experts 217,
+    // 197 and 208 together when SIMD group 6 read the next reduction's sum.
+    const row = @embedFile("testdata/moe-router-256.f32le");
+    const repeats = 4096;
+    const dim = 2048;
+    const sizes = [_]usize{ 256 * 4, dim * 4, dim * 4, repeats * 32, repeats * 32, repeats * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+    }
+    const logits: *[256]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[0])));
+    @memcpy(std.mem.asBytes(logits), row[0..row.len]);
+    for (bufs[1..3]) |buf| {
+        const data: *[dim]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(buf)));
+        @memset(data, 1.0 / 64.0);
+    }
+    var ids: [256]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    std.mem.sort(u32, &ids, logits, struct {
+        fn before(scores: *const [256]f32, a: u32, b: u32) bool {
+            return scores[a] > scores[b] or (scores[a] == scores[b] and a < b);
+        }
+    }.before);
+    var weights: [8]f32 = undefined;
+    var sum: f32 = 0;
+    for (&weights, ids[0..8]) |*w, id| {
+        w.* = @exp(logits[id] - logits[ids[0]]);
+        sum += w.*;
+    }
+    for (&weights) |*w| w.* /= sum;
+
+    // Keep every dispatch's outputs: checking only the last one hides rare races.
+    const params = MoeTopkParams{ .n_expert = 256, .n_expert_used = 8, .n_embd = dim };
+    const enc = c.mtl_enc_begin(ctx);
+    for (0..repeats) |i| {
+        const offsets = [_]u64{ 0, 0, 0, i * 32, i * 32, i * 4 };
+        c.mtl_enc_run(enc, router, &bufs, &offsets, 6, &params, @sizeOf(MoeTopkParams), 1, 1, 1, 256, 1, 1);
+    }
+    _ = c.mtl_enc_commit_and_wait(enc);
+    const actual_ids: [*]const u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    const actual_weights: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const shared: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    for (0..repeats) |i| {
+        try std.testing.expectEqualSlices(u32, ids[0..8], actual_ids[i * 8 ..][0..8]);
+        for (weights, 0..) |w, k| try std.testing.expectApproxEqAbs(w, actual_weights[i * 8 + k], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0 / (1.0 + @exp(-0.5))), shared[i], 1e-6);
+    }
+}
+
 test "Metal MoE router ties and paired IQ3_S projections match unpaired tokens" {
     const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
     defer c.mtl_deinit(ctx);
@@ -5816,10 +5881,74 @@ test "Metal GDN gate fused half output matches separate FP32 conversion" {
     for (0..n) |i| try std.testing.expectEqual(@as(f16, @floatCast(x[i])), half[i]);
 }
 
+test "Metal QSA selects per query across the sparse boundary and scratch slices" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    var eng: MetalEngine = undefined;
+    eng.p_qsa_idx_score_mma = try makePipe(ctx, "k_qsa_idx_score_mma");
+    defer c.mtl_pipe_free(eng.p_qsa_idx_score_mma);
+    eng.p_qsa_idx_select_split_score = try makePipe(ctx, "k_qsa_idx_select_split_score");
+    defer c.mtl_pipe_free(eng.p_qsa_idx_select_split_score);
+    eng.p_qsa_idx_select_split_emit = try makePipe(ctx, "k_qsa_idx_select_split_emit");
+    defer c.mtl_pipe_free(eng.p_qsa_idx_select_split_emit);
+    const rows = 9;
+    const k = 512;
+    const blocks = 32772;
+    eng.cfg.idx_head_dim = 128;
+    eng.cfg.idx_n_head = 4;
+    eng.cfg.idx_kpool = 4;
+    eng.cfg.n_embd = 2048;
+    eng.idx_max_sel_blks = k;
+    const sizes = [_]usize{ rows * 512 * 2, blocks * 128 * 2, rows * 8 * 2048 * 4, rows * 32 * 4, rows * k * 4, rows * 4 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (&bufs, sizes) |*buf, bytes| {
+        buf.* = try allocZeroed(ctx, bytes);
+        allocated += 1;
+    }
+    eng.buf_idx_q_f16 = bufs[0];
+    eng.buf_idx_k_pooled = bufs[1];
+    eng.buf_moe_slot_down = bufs[2];
+    eng.buf_qsa_split = bufs[3];
+    eng.buf_idx_sel_blks = bufs[4];
+    eng.buf_idx_sel_cnts = bufs[5];
+    const q: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[0])));
+    const keys: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[1])));
+    const ids: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    const counts: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
+    // Each query prefers one distinct early block. All other scores tie at zero.
+    for (0..rows) |i| {
+        q[i * 512 + i] = 1;
+        keys[i * 128 + i] = 1;
+    }
+    for ([_]u32{ MAX_BATCH, rows }) |n| {
+        eng.prefill_cap = n;
+        // The second case cannot fit all score rows in the aliased scratch.
+        for ([_]usize{ 2048, 131072 }) |base| {
+            @memset(ids[0 .. rows * k], 0xffffffff);
+            @memset(counts[0..rows], 0);
+            const enc = c.mtl_enc_begin(ctx);
+            eng.encodeQsaSelection(enc, base, n, 0);
+            _ = c.mtl_enc_commit_and_wait(enc);
+            for (0..n) |m| {
+                const complete = (base + m + 1) / 4;
+                try std.testing.expectEqual(k, counts[m]);
+                for (0..k) |slot| {
+                    // Dense lists ascend. Sparse lists descend, replacing the
+                    // oldest tie only if the preferred block lies outside them.
+                    const expected = if (complete == k) slot else if (slot == k - 1) @min(m, complete - k) else complete - 1 - slot;
+                    try std.testing.expectEqual(expected, ids[m * k + slot]);
+                }
+            }
+        }
+    }
+}
+
 test "Metal QSA prefill and decode select the newest tied blocks in the same order" {
     const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
     defer c.mtl_deinit(ctx);
-    const mma = try makePipe(ctx, "k_qsa_idx_select_top512_mma");
+    const mma = try makePipe(ctx, "k_qsa_idx_score_mma");
     defer c.mtl_pipe_free(mma);
     const emit = try makePipe(ctx, "k_qsa_idx_select_split_emit");
     defer c.mtl_pipe_free(emit);
@@ -5848,7 +5977,7 @@ test "Metal QSA prefill and decode select the newest tied blocks in the same ord
     // most recent score-1 blocks, never the interleaved zero-score blocks.
     for (0..capacity) |i| keys_f16[i * 128] = if (i % 41 == 0) 2 else if (i % 19 == 0) 0 else 1;
     for ([_]u32{ 1025, 4096, 4097, 8192, capacity }) |len| {
-        const params = QsaIdxSelectParams{ .idx_dim = 128, .kpool = 4, .base_pos = len * 4 - 1, .M = 1, .group_size = 1, .max_sel_blks = k, .scores_stride = capacity };
+        const params = QsaIdxSelectParams{ .idx_dim = 128, .kpool = 4, .base_pos = len * 4 - 1, .M = 1, .splits = 1, .max_sel_blks = k, .scores_stride = capacity };
         var expected: [k]u32 = undefined;
         var used: usize = 0;
         var ties = k - (len + 40) / 41;
@@ -5869,12 +5998,11 @@ test "Metal QSA prefill and decode select the newest tied blocks in the same ord
             const enc = c.mtl_enc_begin(ctx);
             const offsets: [5]u64 = @splat(0);
             if (prefill) {
-                const bufs = [_]*c.MtlBuf{ query, keys, ids, count, scores };
-                c.mtl_enc_run(enc, mma, &bufs, &offsets, 5, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 128, 1, 1);
-            } else {
-                const bufs = [_]*c.MtlBuf{ scores, maxima, ids, count };
-                c.mtl_enc_run(enc, emit, &bufs, &offsets, 4, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 256, 1, 1);
+                const inputs = [_]*c.MtlBuf{ query, keys, scores, maxima };
+                c.mtl_enc_run(enc, mma, &inputs, &offsets, 4, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 128, 1, 1);
             }
+            const bufs = [_]*c.MtlBuf{ scores, maxima, ids, count };
+            c.mtl_enc_run(enc, emit, &bufs, &offsets, 4, &params, @sizeOf(QsaIdxSelectParams), 1, 1, 1, 256, 1, 1);
             _ = c.mtl_enc_commit_and_wait(enc);
             try std.testing.expectEqual(k, n.*);
             try std.testing.expectEqualSlices(u32, &expected, out[0..k]);
@@ -5940,7 +6068,7 @@ test "Metal prefill attention keeps full tiles and partial sparse tails causal" 
     const base = 20;
     const width = 8 * 256;
     const kv = (base + n) * 272;
-    const sizes = [_]usize{ n * width * 4, n * width * 4, kv, kv, 2 * 6 * 4, 2 * 4, n * width * 4 };
+    const sizes = [_]usize{ n * width * 4, n * width * 4, kv, kv, n * 6 * 4, n * 4, n * width * 4 };
     var bufs: [sizes.len]*c.MtlBuf = undefined;
     var allocated: usize = 0;
     defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
@@ -5956,10 +6084,12 @@ test "Metal prefill attention keeps full tiles and partial sparse tails causal" 
     }
     const blocks: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
     const counts: [*]u32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[5])));
-    // Reverse selected blocks and skip the oldest block in the second group.
-    counts[0] = 6;
-    counts[1] = 5;
-    for (0..12) |i| blocks[i] = @intCast(5 - i % 6);
+    // Every query has its own list and partial tail, even within one MMA tile.
+    for (0..n) |m| {
+        const complete = (base + m + 1) / 4;
+        counts[m] = @intCast(complete - m % 3);
+        for (0..counts[m]) |i| blocks[m * 6 + i] = @intCast(complete - 1 - i);
+    }
     const output: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[6])));
     const off: [7]u64 = @splat(0);
     for ([_]bool{ false, true }) |use_sparse| {
@@ -5967,7 +6097,7 @@ test "Metal prefill attention keeps full tiles and partial sparse tails causal" 
         const enc = c.mtl_enc_begin(ctx);
         if (use_sparse) {
             const params = QsaSparseFlashParams{ .n_head = 8, .n_head_kv = 1, .head_dim = 256, .base_pos = base, .M = n, .kpool = 4, .max_sel_blks = 6 };
-            c.mtl_enc_run(enc, sparse, &bufs, &off, 7, &params, @sizeOf(QsaSparseFlashParams), 1, 2, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, sparse, &bufs, &off, 7, &params, @sizeOf(QsaSparseFlashParams), 1, n, 1, 256, 1, 1);
         } else {
             const params = QsaFlashParams{ .n_head = 8, .n_head_kv = 1, .head_dim = 256, .base_pos = base, .M = n };
             const db = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[2], bufs[3], bufs[6] };
@@ -5975,7 +6105,7 @@ test "Metal prefill attention keeps full tiles and partial sparse tails causal" 
         }
         _ = c.mtl_enc_commit_and_wait(enc);
         for (0..n) |m| {
-            const first: usize = if (use_sparse and m >= 4) 4 else 0;
+            const first: usize = if (use_sparse) 4 * (m % 3) else 0;
             const expected = @as(f32, @floatFromInt(first + base + m)) / 4;
             for (0..8) |h| try std.testing.expectApproxEqAbs(expected, output[m * width + h * 256], 0.00001);
         }

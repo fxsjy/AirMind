@@ -342,7 +342,7 @@ pub const DFlash2Drafter = struct {
         const rms_eps: f32 = metaF32(&model, "dflash.attention.layer_norm_rms_epsilon", 1e-6);
         const rope_theta: f32 = metaF32(&model, "dflash.rope.freq_base", 10000000.0);
 
-        if (n_layers > DFLASH_MAX_LAYERS or block_size != DFLASH_BLOCK_SIZE or head_dim != 128) {
+        if (window == 0 or n_layers > DFLASH_MAX_LAYERS or block_size != DFLASH_BLOCK_SIZE or head_dim != 128) {
             return error.UnsupportedDFlash2Config;
         }
 
@@ -695,7 +695,8 @@ pub const DFlash2Drafter = struct {
 
         var off_m: usize = 0;
         while (off_m < M) {
-            const chunk: usize = @min(DFLASH_INGEST_CHUNK, M - off_m);
+            // A single dispatch must not wrap onto a slot another row still writes.
+            const chunk: usize = @min(DFLASH_INGEST_CHUNK, self.window, M - off_m);
             const chunk_u: u32 = @intCast(chunk);
             const tap_byte_off: u64 = @intCast(off_m * feat_dim * 4);
 
@@ -1146,6 +1147,53 @@ pub const DFlash2Drafter = struct {
         return gpu_s;
     }
 };
+
+test "DFlash2 RMSNorm broadcasts one scale to all SIMD groups and transposed rows" {
+    const source = @embedFile("qwen4.metal");
+    const ctx = c.mtl_init(source.ptr, source.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const norm = c.mtl_pipe_create(ctx, "k_dflash2_rmsnorm") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(norm);
+    const transpose = c.mtl_pipe_create(ctx, "k_dflash2_rmsnorm_trans_m4") orelse return error.MetalPipelineFailed;
+    defer c.mtl_pipe_free(transpose);
+    const dim = 2048;
+    const rows = 4;
+    const sizes = [_]usize{ rows * dim * 4, dim * 4, rows * dim * 4, rows * dim * 4, rows * dim * 2 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = c.mtl_buf_alloc_shared(ctx, size) orelse return error.OutOfMemory;
+        allocated += 1;
+    }
+    const x: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[0])));
+    const w: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[1])));
+    for (0..dim) |i| {
+        w[i] = if (i % 2 == 0) 1 else -1;
+        for (0..rows) |m| x[m * dim + i] = @floatFromInt(1 + m + (i / 128) % 8);
+    }
+    const params = DFlashNormParams{ .dim = dim, .eps = 1e-6 };
+    const offsets: [4]u64 = @splat(0);
+    const fused = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[3], bufs[4] };
+    const enc = c.mtl_enc_begin(ctx);
+    c.mtl_enc_run(enc, norm, &bufs, &offsets, 3, &params, @sizeOf(DFlashNormParams), rows, 1, 1, 256, 1, 1);
+    c.mtl_enc_run(enc, transpose, &fused, &offsets, 4, &params, @sizeOf(DFlashNormParams), rows, 1, 1, 256, 1, 1);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    const y: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[2])));
+    const y_fused: [*]const f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
+    const xt: [*]const f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[4])));
+    for (0..rows) |m| {
+        var sum: f32 = 0;
+        for (x[m * dim ..][0..dim]) |v| sum += v * v;
+        const scale = 1.0 / @sqrt(sum / dim + params.eps);
+        for (0..dim) |i| {
+            const j = m * dim + i;
+            try std.testing.expectApproxEqAbs(x[j] * scale * w[i], y[j], 1e-6);
+            try std.testing.expectEqual(y[j], y_fused[j]);
+            try std.testing.expectEqual(@as(f16, @floatCast(y[j])), xt[i * rows + m]);
+        }
+    }
+}
 
 test "DFlash2 Q8 recomputes overflowing half dots without changing finite lanes" {
     const source = @embedFile("qwen4.metal");

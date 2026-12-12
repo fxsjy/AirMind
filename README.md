@@ -2,9 +2,9 @@
 
 # AirMind
 
-**Zero-dependency Zig + Apple Metal inference engine, local coding agent, and embedded Web UI for Qwen4-35B-A3B.**
+**A local coding agent for Apple Silicon, built in Zig and Metal.**
 
-Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ MacBook Pro** — in a single native binary with no Python, no llama.cpp, and no external runtime.
+Run Qwen4-35B-A3B in your terminal, browser, or editor. One native binary, no Python runtime or llama.cpp required.
 
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%2014%2B-000000?logo=apple)](https://github.com/fxsjy/AirMind/releases)
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/)
@@ -12,49 +12,121 @@ Runs natively on Apple Silicon — from a **16 GiB MacBook Air** to **48 GiB+ Ma
 [![Wiki](https://img.shields.io/badge/Wiki-Performance%20Journey-1d5bff)](https://github.com/fxsjy/AirMind/wiki/Metal-Performance-041)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[**v0.4.1 benchmarks**](#performance) · **948 tok/s** 2K prefill · **133 tok/s** Python generation · **159 tok/s** Zig copying
-
-Apple M4 Pro · 48 GiB · GSQ-RCO-IQ3_XXS · DFlash2 · wall-clock medians
-
-<br />
-
-<img src="assets/ui-demo.gif" alt="AirMind Local Web UI on Apple M4 Pro" width="860" />
+[Quick start](#quick-start) · [Agent demo](#agent-demo) · [Local API](#local-api) · [Benchmarks](#performance) · [Build](#build-from-source)
 
 </div>
 
----
+## Quick start
 
-## Quick Start
+On an Apple Silicon Mac with **macOS 14+ and at least 16 GiB of unified memory**, open a terminal in your project directory:
 
-```zsh
+```sh
 brew install fxsjy/tap/airmind
-airmind ui      # Launch the local Web UI in your browser (zero-dep embedded HTML)
-airmind         # Or drop straight into the terminal coding agent
+airmind
 ```
 
-On first launch, `airmind` detects your Mac's unified memory and downloads only the optimal Qwen4-35B-A3B shards into `~/.airmind/models`:
+First launch downloads [model weights](#models-and-memory) to `~/.airmind/models`. Check the download plan first with `airmind setup --dry-run`. Inference runs on your Mac. Model downloads and optional web tools use the network.
 
-- **≤ 18 GiB RAM** → `UD-IQ2_XXS` (2-bit, 10.3 GiB GPU resident) + vision `mmproj` + `DFlash2`
-- **≥ 24 GiB RAM** → `ISTA-DASLab GSQ-RCO-IQ3_XXS` (3.25 bpw, 14.3 GiB GPU resident, **100.2% BF16 recovery**) + vision `mmproj` + `DFlash2` (existing `UD-IQ4_XS` installs continue working seamlessly with zero re-download)
+| I want to… | Run |
+| --- | --- |
+| Explore a codebase and review edits | `airmind` |
+| Chat in a browser or attach a screenshot | `airmind ui` |
+| Ask a question without agent tools | `airmind chat -p "Explain half-open intervals."` |
+| Connect an OpenAI or Anthropic client | `airmind serve --port 8080` |
 
-> Want manual model selection? Run `airmind setup --gsq | --iq4 | --iq2 | --mmproj | --dflash2`.
+## Agent demo
 
----
+Two bookings meet at 10:00. The calendar reports a conflict. Can the agent fix it without changing the tests?
 
-## Why AirMind
+![AirMind reads two Python files, reproduces a failed booking test, changes both inclusive comparisons to strict ones after approval, and passes all four tests.](assets/agent-replay.gif)
 
-- **Single native binary**: Written from scratch in Zig + custom Apple Metal shaders covering **18 GGML quant formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`), isolated MSL 4.0 Apple `MPP matmul2d` on macOS 26+ with MSL 3.1 fallback, flat-tile vectorized MoE SGM, FlashAttention-2, MMA & Split-K GPU QSA Lightning Indexer, and Q8_0 KV cache.
-- **Zero-Dependency Embedded Web UI (`airmind ui`)**: Single-file `@embedFile` workspace served directly from `GET /` (Silver Aluminum & Space Black themes, live Metal `tok/s` sparkline, drag/paste vision thumbnails, collapsible `<think>` + tool traces, inline SVG/HTML & native SVG bar/line chart rendering, adaptive `Power · Auto / Max` thermal pacing, and safe read-only default with one-click `Write · On`).
-- **Concurrent Multi-Session Streaming (`ui` + `serve`)**: Fair FIFO quantum time-slicing (~250 ms decode slices) + 10 MiB lossless DFlash2 state checkpoints + tool-I/O GPU lock release let multiple browser tabs and parallel Claude Code subagents stream simultaneously (short queries cut in within ~0.2–0.6 s with <3% swap overhead and 0% single-session overhead).
-- **Built-In Coding & Web Agent**: Bare `airmind` drops straight into an in-process agent with 10 tools (`read_outline`, `read_file`, `grep_files`, `list_files`, `web_search`, `web_fetch`, `plot_chart`, plus approval-gated `write_file`, `edit_file`, `run_shell`).
-- **Native Vision (`⌘V` / `Ctrl-V` / Drag & Drop / HTTP)**: Built-in 27-layer Metal ViT encoder (`mmproj-F16.gguf`) — paste screenshots or drag images in the Web UI or terminal REPL, or send Anthropic `image` / OpenAI `image_url` payloads to `airmind serve` (including from Claude Code), lazy-loaded with zero RAM cost for text-only sessions.
-- **Long contexts and speculative decoding**: Auto-tunes context (**24K / 64K / 128K / 256K**) with an **8-slot multi-agent LRU KV/GDN snapshot pool** for parallel Claude Code subagents, plus native Metal **DFlash2** block-diffusion speculative decoding. The target verifies each candidate. See [performance](#performance) for measured speeds and output differences.
+*Illustrated replay of a real AirMind v0.4.1 terminal session on a small Python project. Timing and tool output are condensed.*
 
----
+The agent read `booking.py` and `test_booking.py`, then ran `python3 -m unittest`. After approval, it replaced both `<=` comparisons with `<`. Now a booking can start when another ends. All four tests passed, including the cases that should still overlap.
+
+<details>
+<summary>Try the same workflow in your project</summary>
+
+Start `airmind` in your project directory. Give it a symptom, the test command, and a boundary for the edit. Here’s the prompt from the demo:
+
+> Back-to-back bookings conflict. Run python3 -m unittest, read booking.py and test_booking.py, fix only booking.py, then rerun the tests.
+
+The terminal agent can list files, inspect outlines, read code and search text. It asks before writing or editing a file or running a shell command. Review the proposed operation before approving it. `--yolo` bypasses these prompts. Press `Ctrl-O` for tool details or `Ctrl-C` to interrupt.
+
+</details>
+
+## Terminal and browser
+
+- **Terminal:** use `airmind --no-agent` for plain chat, `--no-think` for direct answers, or `--think` for longer reasoning. Use `airmind --help` for all options.
+- **Web UI:** run `airmind ui` to open the embedded workspace. Paste a screenshot, expand a tool trace, or inspect a generated SVG or chart. File writes are off by default.
+- **Vision:** paste with `Ctrl-V` in the terminal or `⌘V` in the browser. The vision encoder loads only when needed. In the terminal you can also type `/image path/to/screenshot.png What changed?`.
+
+[Watch the terminal walkthrough](assets/demo.gif) · [Watch the Web UI render an SVG](assets/ui-demo.gif)
+
+<details>
+<summary><strong>Interactive Shortcuts & Slash Commands</strong></summary>
+
+<br />
+
+| Key / Command | Action |
+| --- | --- |
+| `Ctrl-O` / `/details` | Expand or collapse `<think>` & tool logs in-place (live or after reply) |
+| `Ctrl-V` / `/paste [q]` | Attach screenshot from macOS clipboard for vision analysis |
+| `/image <path> [q]` | Analyze a local image file (or drag & drop file into terminal) |
+| `Ctrl-C` | Interrupt current generation without losing KV cache |
+| `Shift/Opt+Enter` or `Ctrl-J` | Insert newline (multi-line paste supported via Bracketed Paste) |
+| `/think` | Cycle reasoning effort (`off` / `low` / `high`) |
+| `/agent` / `/yolo` | Toggle agent tools / auto-approval |
+| `/compact` / `/clear` | Compact history / reset conversation (keeps cached system prompt) |
+| `/stats` / `/quit` | Show speed & context stats / exit (`Ctrl-D` also exits) |
+
+</details>
+
+## Local API
+
+`airmind serve` exposes the Web UI and two streaming endpoints on the same port. Both support tools and images. Inference time is shared between active sessions.
+
+```sh
+airmind serve --port 8080
+```
+
+In another terminal, send an OpenAI-compatible request:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Explain this expression: a < b"}]}'
+```
+
+<details>
+<summary>Connect Claude Code via Anthropic /v1/messages</summary>
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_AUTH_TOKEN=airmind \
+ANTHROPIC_API_KEY="" \
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+claude --model qwen4-35b-a3b
+```
+
+</details>
+
+## Models and memory
+
+AirMind selects a preset based on unified memory. Both presets include the DFlash2 drafter and vision projector. GPU residency is not download size or total memory usage.
+
+| Unified memory | Default model | Approx. GPU residency | Manual setup |
+| --- | --- | ---: | --- |
+| 16–18 GiB | `UD-IQ2_XXS` | 10.3 GiB | `airmind setup --iq2` |
+| 24 GiB and up | `GSQ-RCO-IQ3_XXS` | 14.3 GiB | `airmind setup --gsq` |
+
+Existing `UD-IQ4_XS` installations still work. Use `airmind --iq4` to select those weights or `airmind --model <path>` for a custom GGUF. Interactive context defaults range from 24K to 256K tokens depending on memory.
+
+On Metal, single-turn `chat` and `run` size their KV and indexer buffers for the tokenized prompt plus the `-n` generation budget, rounded up to 256 tokens within the host limit. Pass `-c <ctx>` to reserve a fixed window instead, for example when comparing prefill timings at the same cache size. Interactive and server sessions keep their full configured windows.
 
 ## Performance
 
-### v0.4.1 on Apple M4 Pro
+On an **M4 Pro with 48 GiB**, the v0.4.1 engine processed a 2K prompt at **948 tok/s** and generated Python at **133 tok/s**. Copying Zig declarations reached **159 tok/s**. These are wall-clock medians with GSQ-RCO-IQ3_XXS and DFlash2, not peak GPU rates.
 
 ![Wall throughput in tokens per second, comparing ee333c3 and af07a5e. Exact results follow in the table.](assets/metal-performance.svg)
 
@@ -62,7 +134,8 @@ The largest gains are in predictable sequences. Greedy decoding can use a matchi
 
 [How the kernels and drafter changed](https://github.com/fxsjy/AirMind/wiki/Metal-Performance-041) · [Run the benchmark suite](#reproduce-the-benchmarks)
 
-### Three-build comparison
+<details>
+<summary>Three-build comparison · startup, throughput, memory and output differences</summary>
 
 Apple M4 Pro (48 GiB), Zig 0.17.1 ReleaseFast, GSQ-RCO-IQ3_XXS, DFlash2, greedy `chat --no-think`. Medians of three fresh processes per build after a warm-up, rotating build order. The [fixed suite](scripts/bench_suite.py) recorded matching stdout hashes and token counts across all 90 timed runs in these ten cases. Rates are wall-clock tok/s unless labeled GPU. Results are workload-specific, not a model quality assessment.
 
@@ -84,7 +157,10 @@ Apple M4 Pro (48 GiB), Zig 0.17.1 ReleaseFast, GSQ-RCO-IQ3_XXS, DFlash2, greedy 
 
 **Output compatibility.** In additional single-round checks, `mixed` (Python with Chinese comments) differed from `ee333c3` with speculative decoding, but `mixed-plain` matched. The synthetic 8192-token prompt differed from `ee333c3` both with and without speculation (`p8k`, `p8k-plain`). `09c5165` and this revision agreed on all four cases and the fixed-seed `sample` case. Differing outputs are excluded from the comparison above. Disabling speculation does not reverse changes to sparse attention or prefill chunking.
 
-### Long-context checks and limitations
+</details>
+
+<details>
+<summary>Long-context checks · 8K to 128K input tokens</summary>
 
 Single runs of the current build using the suite's repeated-text inputs, not cross-build speed comparisons. The machine started Cool before each case; for 32K and above macOS thermal state was sampled about every two seconds. Warm periods are included here, **not** in the Cool-only medians above. Auto mode remained enabled.
 
@@ -96,6 +172,8 @@ Single runs of the current build using the suite's repeated-text inputs, not cro
 | 131072 | 822.63 | 826.66 | 159.78 | 128 | 69.91 | Cool to Warm |
 
 The 8K run used the suite's endpoint checks only. The 64K output ended after 21 tokens, so its decode rate is not a steady-state estimate. These tests check execution, not retrieval accuracy. A separate single-round comparison of the locally available `Uncensored-AD-IQ4_XS` variant matched `09c5165` on `python`, `plain`, `copy` and `p2k`. This is not a retest of UD-IQ4_XS or the 16 GiB presets.
+
+</details>
 
 <details>
 <summary>Historical results: v0.4.0 hardware matrix and earlier IQ4 chart</summary>
@@ -122,79 +200,7 @@ These runs used other prompts, context sizes and model presets. Session restore 
 
 </details>
 
----
-
-## Use with Claude Code / OpenAI Clients
-
-`airmind serve` natively implements both **Anthropic `/v1/messages`** and **OpenAI `/v1/chat/completions`** (SSE streaming, tools, `tool_choice`, thinking blocks, and disk-cached static prefixes) — no proxy required:
-
-```zsh
-# Terminal 1
-airmind serve --port 8080
-
-# Terminal 2 (Claude Code)
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
-ANTHROPIC_AUTH_TOKEN=airmind \
-ANTHROPIC_API_KEY="" \
-CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-claude --model qwen4-35b-a3b
-```
-
----
-
-## Common Usage
-
-```zsh
-airmind                     # Interactive terminal coding agent (default)
-airmind ui                  # Local Web UI in browser (embedded single-file HTML)
-airmind serve --port 8080   # OpenAI & Anthropic (/v1/messages) server + Web UI on /
-airmind --yolo              # Auto-approve write_file / edit_file / run_shell
-airmind --low-think         # Balanced low-effort <think> reasoning (default in resident mode)
-airmind --think             # Full unbounded <think> reasoning
-airmind --no-think          # Instant non-thinking replies
-airmind --gsq / --iq4 / --iq2 # Switch GSQ-RCO-IQ3_XXS (default >=24 GiB), UD-IQ4_XS, or UD-IQ2_XXS (default <=18 GiB)
-airmind --model <dir|path>  # Load a custom model subdir under models/, directory path, or .gguf shard (-m)
-airmind --no-agent          # Plain chat REPL without tools
-airmind chat -p "Hello"     # Single-turn CLI chat
-airmind --help              # All flags
-```
-
-On Metal, single-turn `chat` and `run` size their KV and indexer buffers for the tokenized prompt plus the `-n` generation budget, rounded up to 256 tokens within the host limit. Pass `-c <ctx>` to reserve a fixed window instead, for example when comparing prefill timings at the same cache size. Interactive and server sessions keep their full configured windows.
-
-<details>
-<summary><strong>Terminal CLI Agent Demo (GIF)</strong></summary>
-
-<br />
-
-<div align="center">
-  <img src="assets/demo.gif" alt="AirMind Terminal Coding Agent Demo on Apple M4" width="840" />
-</div>
-
-</details>
-
-<details>
-<summary><strong>Interactive Shortcuts & Slash Commands</strong></summary>
-
-<br />
-
-| Key / Command | Action |
-| --- | --- |
-| `Ctrl-O` / `/details` | Expand or collapse `<think>` & tool logs in-place (live or after reply) |
-| `Ctrl-V` / `/paste [q]` | Attach screenshot from macOS clipboard for vision analysis |
-| `/image <path> [q]` | Analyze a local image file (or drag & drop file into terminal) |
-| `Ctrl-C` | Interrupt current generation without losing KV cache |
-| `Shift/Opt+Enter` or `Ctrl-J` | Insert newline (multi-line paste supported via Bracketed Paste) |
-| `/think` | Cycle reasoning effort (`off` / `low` / `high`) |
-| `/agent` / `/yolo` | Toggle agent tools / auto-approval |
-| `/compact` / `/clear` | Compact history / reset conversation (keeps cached system prompt) |
-| `/stats` / `/quit` | Show speed & context stats / exit (`Ctrl-D` also exits) |
-
-</details>
-
-<details>
-<summary><strong>Build from Source (Zig 0.17.1)</strong></summary>
-
-<br />
+## Build from source
 
 Requires **macOS 14+ on Apple Silicon** and **Zig `0.17.1`** (`brew install zig`):
 
@@ -214,17 +220,7 @@ zig build                        # Offline ReleaseFast build
 zig build test                   # Run full unit test suite
 ```
 
-</details>
-
 ### Reproduce the benchmarks
-
-To compare startup latency, save a baseline binary before making changes, rebuild, then run:
-
-```zsh
-python3 scripts/bench_startup.py ./airmind-baseline ./zig-out/bin/airmind --rounds 7
-```
-
-This optional benchmark warms each binary once, alternates fresh processes, checks greedy output byte-for-byte, and reports median time to first output byte, wall/GPU prefill rates, and wall decode rate when available. It does not measure a cold disk cache. Pass `--model <path>` to pin the same weights and `--ctx 4096` to compare kernels with identical KV capacity. Without `--ctx`, compare first-byte latency as well as wall prefill: asynchronous weight preparation can overlap different amounts of initialization. `--check-power` samples macOS thermal state and Low Power Mode before and after each process and rejects a comparison if those readings change. It does not lock GPU clocks. Use `--rest 10` to leave ten seconds between processes.
 
 For a fixed regression suite on macOS (Python 3.9+, no pip packages), pass one or more binaries and the same local model directory. The example compares two builds. To test three, add a third binary before `--model`.
 
@@ -236,6 +232,25 @@ python3 scripts/bench_suite.py ./airmind-baseline ./zig-out/bin/airmind \
 ```
 
 The suite warms each binary once, rotates launch order and requires Cool thermal state with Low Power Mode off before and after each process. A power change stops the run; rerun that case after cooling. Use a new CSV filename each time. The CSV contains the measured token counts, first-byte latency, wall/GPU prefill, wall decode, peak process RSS (not total Metal memory), history-draft cycles and SHA-256 of stdout. Cases with differing output or token counts are marked `comparable=False` and excluded from median reporting. The suite exits nonzero after completing the remaining cases. Speculative cases require the local DFlash2 weights. Use `--cases mixed mixed-plain sample p8k p8k-plain` to check output sensitivity; `--cases p8k p32k p64k p128k` selects long synthetic inputs, which can take several minutes and trigger thermal pacing. See `--help` for all cases.
+
+Regenerate the decode chart from the table above with `python3 scripts/render_performance.py`.
+
+<details>
+<summary>Compare startup latency with two binaries</summary>
+
+To compare startup latency, save a baseline binary before making changes, rebuild, then run:
+
+```zsh
+python3 scripts/bench_startup.py ./airmind-baseline ./zig-out/bin/airmind --rounds 7
+```
+
+This optional benchmark warms each binary once, alternates fresh processes, checks greedy output byte-for-byte, and reports median time to first output byte, wall/GPU prefill rates, and wall decode rate when available. It does not measure a cold disk cache. Pass `--model <path>` to pin the same weights and `--ctx 4096` to compare kernels with identical KV capacity. Without `--ctx`, compare first-byte latency as well as wall prefill: asynchronous weight preparation can overlap different amounts of initialization. `--check-power` samples macOS thermal state and Low Power Mode before and after each process and rejects a comparison if those readings change. It does not lock GPU clocks. Use `--rest 10` to leave ten seconds between processes.
+
+</details>
+
+## Inside the engine
+
+AirMind reads GGUF weights directly. Its Metal kernels implement Gated DeltaNet, sparse attention, top-8 expert routing and four-stream hyper-connections. On macOS 26+, supported projections use Metal Performance Primitives. Earlier systems use the fallback kernels.
 
 <details>
 <summary>Metal kernel implementation and numerical diagnostics</summary>
@@ -276,7 +291,7 @@ src/
 ├── main.zig           # CLI entry, Apple Silicon hardware probe, built-in `airmind setup`
 ├── root.zig           # Library exports & test root
 ├── gguf.zig           # Zero-dependency multi-shard GGUF v3 parser + mmap
-├── quant.zig          # Pure-Zig CPU dequant & SIMD dot products (15 GGML formats)
+├── quant.zig          # Pure-Zig CPU dequant & SIMD dot products
 ├── quant_tables.zig   # IQ2 / IQ3 / IQ4_NL / IQ4_XS lookup tables
 ├── tokenizer.zig      # Native BPE tokenizer + Qwen4 special tokens
 ├── sampler.zig        # Zero-alloc SIMD sampler (min_p, top_p, repeat_penalty, Leviathan verify)

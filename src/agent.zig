@@ -41,6 +41,18 @@ extern "c" fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn pclose(stream: *anyopaque) c_int;
 extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, stream: *anyopaque) usize;
 extern "c" fn time(tloc: ?*i64) i64;
+extern "c" fn pipe(fds: *[2]c_int) c_int;
+extern "c" fn fork() std.c.pid_t;
+extern "c" fn setsid() std.c.pid_t;
+extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
+extern "c" fn waitpid(pid: std.c.pid_t, status: *c_int, options: c_int) std.c.pid_t;
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn usleep(usec: u32) c_int;
+extern "c" fn poll(fds: [*]std.posix.pollfd, nfds: std.posix.nfds_t, timeout: c_int) c_int;
+extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
 fn formatEpochDate(buf: *[16]u8, epoch_sec: i64, include_year: bool) []const u8 {
     // Howard Hinnant civil_from_days algorithm (exact UTC calendar date, zero libc struct_tm ABI!)
@@ -64,14 +76,14 @@ fn formatEpochDate(buf: *[16]u8, epoch_sec: i64, include_year: bool) []const u8 
 pub const AGENT_TOOLS_JSON = [_][]const u8{
     "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files (with file sizes) and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast structural outline (header comments, classes, structs, functions, headings + line numbers) for a single file OR an entire directory. Use this FIRST to understand a codebase with 10x fewer tokens before calling read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files when path is a directory, 1..40 (default 20)\"}}}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 200 (default 60)\"}},\"required\":[\"path\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 400 (default 120)\"}},\"required\":[\"path\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex). Supports optional filename glob filter and context lines.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"},\"include\":{\"type\":\"string\",\"description\":\"Optional filename glob filter, e.g. '*.zig' or '*.py'\"},\"context_lines\":{\"type\":\"integer\",\"description\":\"Optional context lines before/after each match, 0..3 (default 0)\"}},\"required\":[\"pattern\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for live information, prices, news, or documentation (no API key required).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch a public http(s) URL or JSON API and return clean readable text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"}},\"required\":[\"url\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"plot_chart\",\"description\":\"Render an inline chart (bar or line/area) from numeric data points (labels may be strings or Unix ms timestamps).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Chart title\"},\"chart_type\":{\"type\":\"string\",\"enum\":[\"bar\",\"line\"],\"description\":\"Chart style: 'bar' for bar/column charts and category comparisons, 'line' for time-series trends\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"X-axis labels (e.g. categories, dates, or Unix ms timestamps)\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Numeric values matching labels\"},\"unit\":{\"type\":\"string\",\"description\":\"Optional unit prefix/suffix (e.g. USD)\"}},\"required\":[\"title\",\"labels\",\"values\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or overwrite a file with the given full content (automatically creates missing parent directories).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"content\":{\"type\":\"string\",\"description\":\"Complete file content\"}},\"required\":[\"path\",\"content\"]}}}",
     "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace old_string with new_string in an existing file. old_string must match exactly once.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"old_string\":{\"type\":\"string\",\"description\":\"Exact existing text to replace\"},\"new_string\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"description\":\"Run a shell command in the current workspace and return combined stdout/stderr and exit code.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"}},\"required\":[\"command\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"description\":\"Run a shell command in the current workspace and return combined stdout/stderr and exit code. Supports optional timeout_sec (default 60, max 600).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Timeout in seconds, 1..600 (default 60)\"}},\"required\":[\"command\"]}}}",
 };
 
 pub fn isMutatingTool(name: []const u8) bool {
@@ -83,6 +95,205 @@ pub fn isMutatingTool(name: []const u8) bool {
 pub fn getCwdBuf(buf: []u8) []const u8 {
     const res = getcwd(buf.ptr, buf.len) orelse return ".";
     return std.mem.sliceTo(res, 0);
+}
+
+pub const FileUndoEntry = struct {
+    path: []u8,
+    existed: bool,
+    prev_bytes: []u8,
+
+    pub fn deinit(self: *FileUndoEntry, allocator: Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.prev_bytes);
+    }
+};
+
+pub const TurnUndo = struct {
+    entries: std.ArrayList(FileUndoEntry) = .empty,
+
+    pub fn deinit(self: *TurnUndo, allocator: Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    /// Snapshot the original on-disk state of `path` ONCE per turn before the first mutation.
+    pub fn recordBeforeMutate(self: *TurnUndo, allocator: Allocator, io: Io, path: []const u8) !void {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.path, path)) return; // already captured pre-turn state
+        }
+        const dup_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(dup_path);
+        if (readWholeFile(allocator, io, path, 8 * 1024 * 1024)) |orig| {
+            try self.entries.append(allocator, .{
+                .path = dup_path,
+                .existed = true,
+                .prev_bytes = orig,
+            });
+        } else |_| {
+            try self.entries.append(allocator, .{
+                .path = dup_path,
+                .existed = false,
+                .prev_bytes = try allocator.dupe(u8, ""),
+            });
+        }
+    }
+};
+
+pub const UndoStack = struct {
+    turns: std.ArrayList(TurnUndo) = .empty,
+
+    pub fn deinit(self: *UndoStack, allocator: Allocator) void {
+        for (self.turns.items) |*t| t.deinit(allocator);
+        self.turns.deinit(allocator);
+    }
+
+    pub fn pushTurn(self: *UndoStack, allocator: Allocator, turn: *TurnUndo) !void {
+        if (turn.entries.items.len == 0) {
+            turn.deinit(allocator);
+            return;
+        }
+        // Keep last 20 mutating turns to bound RAM
+        if (self.turns.items.len >= 20) {
+            var oldest = self.turns.orderedRemove(0);
+            oldest.deinit(allocator);
+        }
+        try self.turns.append(allocator, turn.*);
+        turn.* = .{};
+    }
+
+    /// Roll back all file mutations from the most recent mutating turn and return a human-readable summary.
+    pub fn undoLastTurn(self: *UndoStack, allocator: Allocator, io: Io) !?[]u8 {
+        if (self.turns.items.len == 0) return null;
+        var turn = self.turns.pop().?;
+        defer turn.deinit(allocator);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var i: usize = turn.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = turn.entries.items[i];
+            if (e.existed) {
+                writeWholeFile(io, e.path, e.prev_bytes) catch |err| {
+                    const msg = try std.fmt.allocPrint(allocator, "  ! failed to restore {s} ({s})\n", .{ e.path, @errorName(err) });
+                    defer allocator.free(msg);
+                    try out.appendSlice(allocator, msg);
+                    continue;
+                };
+                const msg = try std.fmt.allocPrint(allocator, "  <- restored {s} ({d} bytes)\n", .{ e.path, e.prev_bytes.len });
+                defer allocator.free(msg);
+                try out.appendSlice(allocator, msg);
+            } else {
+                Io.Dir.cwd().deleteFile(io, e.path) catch |err| {
+                    const msg = try std.fmt.allocPrint(allocator, "  ! failed to delete created file {s} ({s})\n", .{ e.path, @errorName(err) });
+                    defer allocator.free(msg);
+                    try out.appendSlice(allocator, msg);
+                    continue;
+                };
+                const msg = try std.fmt.allocPrint(allocator, "  <- deleted newly created {s}\n", .{e.path});
+                defer allocator.free(msg);
+                try out.appendSlice(allocator, msg);
+            }
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+};
+
+pub const ToolExecOpts = struct {
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    live_out: ?*Io.Writer = null,
+    live_theme: Theme = .{},
+    undo_turn: ?*TurnUndo = null,
+};
+
+pub const AgentPromptResult = struct {
+    prompt: []u8,
+    loaded_docs: []u8, // e.g. "AGENTS.md (1.4 KiB)" or "" if none
+
+    pub fn deinit(self: *AgentPromptResult, allocator: Allocator) void {
+        allocator.free(self.prompt);
+        allocator.free(self.loaded_docs);
+    }
+};
+
+fn appendProjectDocIfFound(
+    allocator: Allocator,
+    io: Io,
+    prompt_buf: *std.ArrayList(u8),
+    loaded_buf: *std.ArrayList(u8),
+    path: []const u8,
+    label: []const u8,
+    max_bytes: usize,
+) !bool {
+    const raw = readWholeFile(allocator, io, path, max_bytes + 4096) catch return false;
+    defer allocator.free(raw);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const take = @min(trimmed.len, max_bytes);
+    try prompt_buf.appendSlice(allocator, "\n\n<project_instructions source=\"");
+    try prompt_buf.appendSlice(allocator, label);
+    try prompt_buf.appendSlice(allocator, "\">\n");
+    try prompt_buf.appendSlice(allocator, trimmed[0..take]);
+    if (trimmed.len > take) {
+        try prompt_buf.appendSlice(allocator, "\n... [truncated]");
+    }
+    try prompt_buf.appendSlice(allocator, "\n</project_instructions>");
+    if (loaded_buf.items.len > 0) try loaded_buf.appendSlice(allocator, ", ");
+    const tag = try std.fmt.allocPrint(allocator, "{s} ({d:.1} KiB)", .{ label, @as(f64, @floatFromInt(take)) / 1024.0 });
+    defer allocator.free(tag);
+    try loaded_buf.appendSlice(allocator, tag);
+    return true;
+}
+
+/// Build the agent system prompt AND auto-discover global (`~/.airmind/AGENTS.md`) + workspace
+/// (`./AGENTS.md` or fallback `./CLAUDE.md`) instructions (capped to ~6 KiB total to stay fast on 35B models).
+pub fn buildAgentSystemPromptWithDocs(allocator: Allocator, io: Io, user_system: ?[]const u8) !AgentPromptResult {
+    var cwd_buf: [1024]u8 = undefined;
+    const cwd = getCwdBuf(&cwd_buf);
+    var date_buf: [16]u8 = undefined;
+    const today_utc = formatEpochDate(&date_buf, time(null), true);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var loaded: std.ArrayList(u8) = .empty;
+    errdefer loaded.deinit(allocator);
+
+    if (user_system) |sp| {
+        try buf.appendSlice(allocator, sp);
+        try buf.appendSlice(allocator, "\n\n");
+    }
+    try buf.appendSlice(allocator,
+        "You are AirMind, a fast local coding agent running directly on the user's machine.\n" ++
+            "Today (UTC): ",
+    );
+    try buf.appendSlice(allocator, today_utc);
+    try buf.appendSlice(allocator, "\nWorkspace: ");
+    try buf.appendSlice(allocator, cwd);
+    try buf.appendSlice(allocator,
+        "\nRules:\n" ++
+            "- Reply directly, concisely, and in the user's language.\n" ++
+            "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
+            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading, and use run_shell to build, compile, test, or run commands whenever run_shell is in <tools>.\n" ++
+            "- After editing code, run a focused build or test via run_shell to verify your change before claiming it works.\n" ++
+            "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
+    );
+
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.sliceTo(home_c, 0);
+        if (home.len > 0) {
+            const gpath = try std.fmt.allocPrint(allocator, "{s}/.airmind/AGENTS.md", .{home});
+            defer allocator.free(gpath);
+            _ = try appendProjectDocIfFound(allocator, io, &buf, &loaded, gpath, "~/.airmind/AGENTS.md", 2048);
+        }
+    }
+    const found_agents = try appendProjectDocIfFound(allocator, io, &buf, &loaded, "AGENTS.md", "AGENTS.md", 4096);
+    if (!found_agents) {
+        _ = try appendProjectDocIfFound(allocator, io, &buf, &loaded, "CLAUDE.md", "CLAUDE.md", 4096);
+    }
+
+    return .{
+        .prompt = try buf.toOwnedSlice(allocator),
+        .loaded_docs = try loaded.toOwnedSlice(allocator),
+    };
 }
 
 pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![]u8 {
@@ -111,6 +322,131 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
             "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
     );
     return buf.toOwnedSlice(allocator);
+}
+
+pub const AtExpandResult = struct {
+    prompt: []u8,
+    attached_summary: []u8, // e.g. "src/main.zig (120 lines), README.md (80 lines)" or ""
+
+    pub fn deinit(self: *AtExpandResult, allocator: Allocator) void {
+        allocator.free(self.prompt);
+        allocator.free(self.attached_summary);
+    }
+};
+
+/// Expand `@path` or `@path:start-end` mentions in a user prompt into `<attached_file>` blocks
+/// whenever the referenced file exists as a non-binary file on disk (ignores emails like `a@b.com`).
+pub fn expandAtFileMentions(allocator: Allocator, io: Io, input: []const u8) !AtExpandResult {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, input);
+
+    var summary: std.ArrayList(u8) = .empty;
+    errdefer summary.deinit(allocator);
+
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer seen.deinit(allocator);
+
+    var i: usize = 0;
+    var attached_count: usize = 0;
+    while (i < input.len and attached_count < 6) : (i += 1) {
+        if (input[i] != '@') continue;
+        // Must be at start of input or preceded by whitespace / opening punctuation (never email `foo@bar.com`)
+        if (i > 0) {
+            const prev = input[i - 1];
+            const ok_prev = (prev == ' ' or prev == '\t' or prev == '\n' or prev == '\r' or prev == '(' or prev == '[' or prev == '"' or prev == '\'');
+            if (!ok_prev) continue;
+        }
+        var end = i + 1;
+        while (end < input.len) : (end += 1) {
+            const ch = input[end];
+            if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == ',' or ch == ')' or ch == ']' or ch == '"' or ch == '\'' or ch == ';' or ch == '?') break;
+        }
+        if (end <= i + 1) continue;
+        const token = std.mem.trimEnd(u8, input[i + 1 .. end], ".,;:");
+        if (token.len == 0) continue;
+
+        // Parse optional `:start-end` or `:start` line suffix
+        var file_path = token;
+        var req_start: usize = 1;
+        var req_end: usize = std.math.maxInt(usize);
+        if (std.mem.lastIndexOfScalar(u8, token, ':')) |colon| {
+            const range_s = token[colon + 1 ..];
+            if (std.mem.indexOfScalar(u8, range_s, '-')) |dash| {
+                const a = std.fmt.parseInt(usize, range_s[0..dash], 10) catch 0;
+                const b = std.fmt.parseInt(usize, range_s[dash + 1 ..], 10) catch 0;
+                if (a >= 1 and b >= a) {
+                    file_path = token[0..colon];
+                    req_start = a;
+                    req_end = b;
+                }
+            } else if (std.fmt.parseInt(usize, range_s, 10)) |a| {
+                if (a >= 1) {
+                    file_path = token[0..colon];
+                    req_start = a;
+                    req_end = a + 119;
+                }
+            } else |_| {}
+        }
+        if (file_path.len == 0) continue;
+
+        var dup_found = false;
+        for (seen.items) |s| {
+            if (std.mem.eql(u8, s, token)) {
+                dup_found = true;
+                break;
+            }
+        }
+        if (dup_found) continue;
+
+        const st = Io.Dir.cwd().statFile(io, file_path, .{}) catch continue;
+        if (st.kind == .directory) continue;
+
+        const data = readWholeFile(allocator, io, file_path, 2 * 1024 * 1024) catch continue;
+        defer allocator.free(data);
+        const chk = @min(data.len, 1024);
+        if (std.mem.indexOfScalar(u8, data[0..chk], 0) != null) continue; // skip binary
+
+        try seen.append(allocator, token);
+        attached_count += 1;
+
+        try out.appendSlice(allocator, "\n\n<attached_file path=\"");
+        try out.appendSlice(allocator, file_path);
+        try out.appendSlice(allocator, "\">\n");
+        var total_lines: usize = 0;
+        var shown: usize = 0;
+        var added_bytes: usize = 0;
+        const max_file_bytes: usize = 12 * 1024;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            total_lines += 1;
+            if (total_lines < req_start or total_lines > req_end) continue;
+            if (added_bytes >= max_file_bytes) continue;
+            var lbuf: [24]u8 = undefined;
+            const pref = try std.fmt.bufPrint(&lbuf, "{d}:", .{total_lines});
+            try out.appendSlice(allocator, pref);
+            try out.appendSlice(allocator, line);
+            try out.append(allocator, '\n');
+            added_bytes += pref.len + line.len + 1;
+            shown += 1;
+        }
+        if (shown > 0 and req_start + shown - 1 < @min(total_lines, req_end)) {
+            const foot = try std.fmt.allocPrint(allocator, "... (showing lines {d}..{d} of {d})\n", .{ req_start, req_start + shown - 1, total_lines });
+            defer allocator.free(foot);
+            try out.appendSlice(allocator, foot);
+        }
+        try out.appendSlice(allocator, "</attached_file>");
+
+        if (summary.items.len > 0) try summary.appendSlice(allocator, ", ");
+        const stxt = try std.fmt.allocPrint(allocator, "{s} ({d}/{d} lines)", .{ file_path, shown, total_lines });
+        defer allocator.free(stxt);
+        try summary.appendSlice(allocator, stxt);
+    }
+
+    return .{
+        .prompt = try out.toOwnedSlice(allocator),
+        .attached_summary = try summary.toOwnedSlice(allocator),
+    };
 }
 
 pub const ToolExecResult = struct {
@@ -154,6 +490,10 @@ pub fn formatToolPreview(allocator: Allocator, name: []const u8, args_json: []co
             }
             if (std.mem.eql(u8, name, "run_shell")) {
                 const cmd = getStrArg(obj, "command") orelse "";
+                const tout = getIntArg(obj, "timeout_sec", 0);
+                if (tout > 0) {
+                    return std.fmt.allocPrint(allocator, "run_shell (timeout={d}s): {s}", .{ tout, cmd });
+                }
                 return std.fmt.allocPrint(allocator, "run_shell: {s}", .{cmd});
             }
             if (std.mem.eql(u8, name, "write_file")) {
@@ -173,8 +513,159 @@ pub fn formatToolPreview(allocator: Allocator, name: []const u8, args_json: []co
     return std.fmt.allocPrint(allocator, "{s}({s})", .{ name, args_json[0..trunc] });
 }
 
-/// Execute one built-in agent tool call.
+fn countNewlinesBefore(text: []const u8, byte_idx: usize) usize {
+    var n: usize = 0;
+    for (text[0..@min(byte_idx, text.len)]) |b| {
+        if (b == '\n') n += 1;
+    }
+    return n;
+}
+
+/// Render a colored Unified Diff preview for `edit_file` / `write_file` before approval (Pi-style)!
+/// Returns null for non-file tools or if arguments cannot be parsed.
+pub fn formatToolDiffPreview(allocator: Allocator, io: Io, name: []const u8, args_json: []const u8, th: Theme) !?[]u8 {
+    if (!std.mem.eql(u8, name, "edit_file") and !std.mem.eql(u8, name, "write_file")) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{ .duplicate_field_behavior = .use_last }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (std.mem.eql(u8, name, "edit_file")) {
+        const path = getStrArg(obj, "path") orelse return null;
+        const old_s = getStrArg(obj, "old_string") orelse return null;
+        const new_s = getStrArg(obj, "new_string") orelse return null;
+        if (old_s.len == 0) return null;
+
+        const orig = readWholeFile(allocator, io, path, 4 * 1024 * 1024) catch return null;
+        defer allocator.free(orig);
+
+        const first = std.mem.indexOf(u8, orig, old_s) orelse {
+            try out.appendSlice(allocator, th.dim);
+            try out.appendSlice(allocator, "  (preview note: old_string not found verbatim — edit will return nearest-line hint)\n");
+            try out.appendSlice(allocator, th.reset);
+            return try out.toOwnedSlice(allocator);
+        };
+        const start_line = countNewlinesBefore(orig, first) + 1;
+        const old_lines = countNewlinesBefore(old_s, old_s.len) + 1;
+        const new_lines = countNewlinesBefore(new_s, new_s.len) + 1;
+
+        var hdr_buf: [160]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(&hdr_buf, "  {s}@@ {s}:{d} (-{d}, +{d} lines) @@{s}\n", .{ th.cyan, path, start_line, old_lines, new_lines, th.reset });
+        try out.appendSlice(allocator, hdr);
+
+        // Show up to 2 leading context lines
+        var ctx_before: [2][]const u8 = .{ "", "" };
+        var ctx_n: usize = 0;
+        var scan_end = first;
+        // Back up to start of the line containing `first`
+        while (scan_end > 0 and orig[scan_end - 1] != '\n') : (scan_end -= 1) {}
+        if (scan_end > 0) {
+            var cur = scan_end - 1; // points at '\n' before match line
+            while (ctx_n < 2) {
+                var ls = cur;
+                while (ls > 0 and orig[ls - 1] != '\n') : (ls -= 1) {}
+                ctx_before[ctx_n] = orig[ls..cur];
+                ctx_n += 1;
+                if (ls == 0) break;
+                cur = ls - 1;
+            }
+        }
+        var ci: usize = ctx_n;
+        while (ci > 0) {
+            ci -= 1;
+            const ln_no = start_line - (ci + 1);
+            var lb: [32]u8 = undefined;
+            const lp = try std.fmt.bufPrint(&lb, "  {s}{d:>4}   ", .{ th.dim, ln_no });
+            try out.appendSlice(allocator, lp);
+            try out.appendSlice(allocator, ctx_before[ci][0..@min(ctx_before[ci].len, 140)]);
+            try out.appendSlice(allocator, th.reset);
+            try out.append(allocator, '\n');
+        }
+
+        const max_diff_lines: usize = 36;
+        var shown: usize = 0;
+        var omitted: usize = 0;
+        var old_it = std.mem.splitScalar(u8, old_s, '\n');
+        var cur_old_ln = start_line;
+        while (old_it.next()) |line| {
+            if (shown < max_diff_lines) {
+                var lb: [40]u8 = undefined;
+                const lp = try std.fmt.bufPrint(&lb, "  {s}{d:>4} - ", .{ th.red_b, cur_old_ln });
+                try out.appendSlice(allocator, lp);
+                try out.appendSlice(allocator, line[0..@min(line.len, 160)]);
+                try out.appendSlice(allocator, th.reset);
+                try out.append(allocator, '\n');
+                shown += 1;
+            } else omitted += 1;
+            cur_old_ln += 1;
+        }
+        var new_it = std.mem.splitScalar(u8, new_s, '\n');
+        var cur_new_ln = start_line;
+        while (new_it.next()) |line| {
+            if (shown < max_diff_lines) {
+                var lb: [40]u8 = undefined;
+                const lp = try std.fmt.bufPrint(&lb, "  {s}{d:>4} + ", .{ th.green_b, cur_new_ln });
+                try out.appendSlice(allocator, lp);
+                try out.appendSlice(allocator, line[0..@min(line.len, 160)]);
+                try out.appendSlice(allocator, th.reset);
+                try out.append(allocator, '\n');
+                shown += 1;
+            } else omitted += 1;
+            cur_new_ln += 1;
+        }
+        if (omitted > 0) {
+            const om = try std.fmt.allocPrint(allocator, "  {s}... (+{d} more diff lines){s}\n", .{ th.dim, omitted, th.reset });
+            defer allocator.free(om);
+            try out.appendSlice(allocator, om);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
+    // write_file preview
+    const path = getStrArg(obj, "path") orelse return null;
+    const content = getStrArg(obj, "content") orelse return null;
+    const existed = if (Io.Dir.cwd().statFile(io, path, .{})) |st| st.size else |_| null;
+    if (existed) |old_sz| {
+        const hdr = try std.fmt.allocPrint(allocator, "  {s}@@ overwrite {s}: {d} -> {d} bytes @@{s}\n", .{ th.cyan, path, old_sz, content.len, th.reset });
+        defer allocator.free(hdr);
+        try out.appendSlice(allocator, hdr);
+    } else {
+        const hdr = try std.fmt.allocPrint(allocator, "  {s}@@ new file {s} ({d} bytes) @@{s}\n", .{ th.cyan, path, content.len, th.reset });
+        defer allocator.free(hdr);
+        try out.appendSlice(allocator, hdr);
+    }
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var ln: usize = 0;
+    var extra: usize = 0;
+    while (it.next()) |line| {
+        ln += 1;
+        if (ln <= 16) {
+            var lb: [40]u8 = undefined;
+            const lp = try std.fmt.bufPrint(&lb, "  {s}{d:>4} + ", .{ th.green_b, ln });
+            try out.appendSlice(allocator, lp);
+            try out.appendSlice(allocator, line[0..@min(line.len, 140)]);
+            try out.appendSlice(allocator, th.reset);
+            try out.append(allocator, '\n');
+        } else extra += 1;
+    }
+    if (extra > 0) {
+        const om = try std.fmt.allocPrint(allocator, "  {s}... (+{d} more lines){s}\n", .{ th.dim, extra, th.reset });
+        defer allocator.free(om);
+        try out.appendSlice(allocator, om);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Execute one built-in agent tool call (default options).
 pub fn executeTool(allocator: Allocator, io: Io, name: []const u8, args_json: []const u8) !ToolExecResult {
+    return executeToolWithOpts(allocator, io, name, args_json, .{});
+}
+
+/// Execute one built-in agent tool call with optional live streaming, cancellation, and `/undo` checkpointing.
+pub fn executeToolWithOpts(allocator: Allocator, io: Io, name: []const u8, args_json: []const u8, opts: ToolExecOpts) !ToolExecResult {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{ .duplicate_field_behavior = .use_last }) catch |err| {
         return .{
             .output = try std.fmt.allocPrint(allocator, "Error: invalid JSON arguments ({s}): {s}", .{ @errorName(err), args_json }),
@@ -199,9 +690,9 @@ pub fn executeTool(allocator: Allocator, io: Io, name: []const u8, args_json: []
     if (std.mem.eql(u8, name, "web_search")) return toolWebSearch(allocator, obj);
     if (std.mem.eql(u8, name, "web_fetch")) return toolWebFetch(allocator, obj);
     if (std.mem.eql(u8, name, "plot_chart")) return toolPlotChart(allocator, obj);
-    if (std.mem.eql(u8, name, "write_file")) return toolWriteFile(allocator, io, obj);
-    if (std.mem.eql(u8, name, "edit_file")) return toolEditFile(allocator, io, obj);
-    if (std.mem.eql(u8, name, "run_shell")) return toolRunShell(allocator, obj);
+    if (std.mem.eql(u8, name, "write_file")) return toolWriteFile(allocator, io, obj, opts.undo_turn);
+    if (std.mem.eql(u8, name, "edit_file")) return toolEditFile(allocator, io, obj, opts.undo_turn);
+    if (std.mem.eql(u8, name, "run_shell")) return toolRunShell(allocator, io, obj, opts);
 
     return .{
         .output = try std.fmt.allocPrint(allocator, "Error: unknown tool '{s}'", .{name}),
@@ -568,7 +1059,7 @@ fn toolReadOutline(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolE
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    const max_total_bytes: usize = 5 * 1024;
+    const max_total_bytes: usize = 12 * 1024;
 
     if (Io.Dir.cwd().openDir(io, path, .{})) |d_ok| {
         var d = d_ok;
@@ -585,7 +1076,7 @@ fn toolReadOutline(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolE
                 try out.appendSlice(allocator, "... (outline truncated; call read_outline on a specific file)\n");
                 break;
             }
-            if (try appendFileOutline(allocator, io, &out, f, 10, max_total_bytes)) {
+            if (try appendFileOutline(allocator, io, &out, f, 28, max_total_bytes)) {
                 outlined += 1;
             }
         }
@@ -623,9 +1114,9 @@ fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
         };
     };
     const start_i = getIntArg(obj, "start_line", 1);
-    const count_i = getIntArg(obj, "line_count", 60);
+    const count_i = getIntArg(obj, "line_count", 120);
     const start_line: usize = @intCast(@max(@as(i64, 1), start_i));
-    const line_count: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, 200), count_i)));
+    const line_count: usize = @intCast(@max(@as(i64, 1), @min(@as(i64, 400), count_i)));
 
     const data = readWholeFile(allocator, io, path, 2 * 1024 * 1024) catch |err| {
         return .{
@@ -649,7 +1140,7 @@ fn toolReadFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
     errdefer out.deinit(allocator);
     var total_lines: usize = 0;
     var shown: usize = 0;
-    const max_out_bytes: usize = 4 * 1024;
+    const max_out_bytes: usize = 16 * 1024;
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |line| {
         total_lines += 1;
@@ -842,7 +1333,7 @@ fn toolGrepFiles(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var matches: usize = 0;
-    const max_matches: usize = 40;
+    const max_matches: usize = 80;
 
     if (Io.Dir.cwd().openDir(io, eff_path, .{ .iterate = true })) |d_val| {
         var dir = d_val;
@@ -856,7 +1347,7 @@ fn toolGrepFiles(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
     if (matches == 0) {
         try out.appendSlice(allocator, "(no matches)\n");
     } else if (matches >= max_matches) {
-        try out.appendSlice(allocator, "... (truncated at 40 matches)\n");
+        try out.appendSlice(allocator, "... (truncated at 80 matches)\n");
     }
     return .{
         .output = try out.toOwnedSlice(allocator),
@@ -876,7 +1367,7 @@ fn writeWholeFile(io: Io, path: []const u8, content: []const u8) !void {
     try file.writeStreamingAll(io, content);
 }
 
-fn toolWriteFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExecResult {
+fn toolWriteFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap, undo_turn: ?*TurnUndo) !ToolExecResult {
     const path = getStrArg(obj, "path") orelse {
         return .{
             .output = try allocator.dupe(u8, "Error: missing required 'path'"),
@@ -891,6 +1382,10 @@ fn toolWriteFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
             .summary = try allocator.dupe(u8, "missing content"),
         };
     };
+
+    if (undo_turn) |ut| {
+        ut.recordBeforeMutate(allocator, io, path) catch {};
+    }
 
     writeWholeFile(io, path, content) catch |err| {
         return .{
@@ -907,7 +1402,50 @@ fn toolWriteFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExe
     };
 }
 
-fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExecResult {
+/// Find the closest matching line in `orig` for the first non-empty trimmed line of `old_s`,
+/// returning a numbered ~10-line context snippet so the model can fix whitespace/typos in 1 retry!
+fn buildEditMissHint(allocator: Allocator, orig: []const u8, old_s: []const u8) !?[]u8 {
+    var needle: []const u8 = "";
+    var oit = std.mem.splitScalar(u8, old_s, '\n');
+    while (oit.next()) |ln| {
+        const t = std.mem.trim(u8, ln, " \t\r");
+        if (t.len >= 4) {
+            needle = t;
+            break;
+        }
+    }
+    if (needle.len == 0) return null;
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    var lit = std.mem.splitScalar(u8, orig, '\n');
+    while (lit.next()) |ln| try lines.append(allocator, ln);
+
+    var best_idx: ?usize = null;
+    for (lines.items, 0..) |ln, idx| {
+        if (std.mem.indexOf(u8, ln, needle) != null) {
+            best_idx = idx;
+            break;
+        }
+    }
+    const bi = best_idx orelse return null;
+    const s = if (bi >= 2) bi - 2 else 0;
+    const e = @min(lines.items.len, bi + 8);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "\nNearest match around line ");
+    var nbuf: [24]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}:\n", .{bi + 1}));
+    for (s..e) |idx| {
+        const lp = try std.fmt.bufPrint(&nbuf, "{d}:", .{idx + 1});
+        try out.appendSlice(allocator, lp);
+        try out.appendSlice(allocator, lines.items[idx][0..@min(lines.items[idx].len, 180)]);
+        try out.append(allocator, '\n');
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap, undo_turn: ?*TurnUndo) !ToolExecResult {
     const path = getStrArg(obj, "path") orelse {
         return .{
             .output = try allocator.dupe(u8, "Error: missing required 'path'"),
@@ -947,8 +1485,10 @@ fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
     defer allocator.free(orig);
 
     const first = std.mem.indexOf(u8, orig, old_s) orelse {
+        const hint_opt = buildEditMissHint(allocator, orig, old_s) catch null;
+        defer if (hint_opt) |h| allocator.free(h);
         return .{
-            .output = try std.fmt.allocPrint(allocator, "Error: old_string not found in '{s}'. Read the file again and match whitespace exactly.", .{path}),
+            .output = try std.fmt.allocPrint(allocator, "Error: old_string not found in '{s}'. Match whitespace exactly.{s}", .{ path, hint_opt orelse "" }),
             .ok = false,
             .summary = try allocator.dupe(u8, "old_string not found"),
         };
@@ -967,6 +1507,10 @@ fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolExec
     try updated.appendSlice(allocator, orig[0..first]);
     try updated.appendSlice(allocator, new_s);
     try updated.appendSlice(allocator, orig[first + old_s.len ..]);
+
+    if (undo_turn) |ut| {
+        ut.recordBeforeMutate(allocator, io, path) catch {};
+    }
 
     writeWholeFile(io, path, updated.items) catch |err| {
         return .{
@@ -999,7 +1543,7 @@ fn runCapturedPipe(allocator: Allocator, shell_cmd_z: [*:0]const u8, max_head: u
     output: []u8,
     exit_code: i32,
 } {
-    const pipe = popen(shell_cmd_z, "r") orelse {
+    const pipe_fp = popen(shell_cmd_z, "r") orelse {
         return .{
             .output = try allocator.dupe(u8, "Error: popen() failed"),
             .exit_code = -1,
@@ -1014,7 +1558,7 @@ fn runCapturedPipe(allocator: Allocator, shell_cmd_z: [*:0]const u8, max_head: u
     var chunk: [2048]u8 = undefined;
 
     while (true) {
-        const n = fread(&chunk, 1, chunk.len, pipe);
+        const n = fread(&chunk, 1, chunk.len, pipe_fp);
         if (n == 0) break;
         const slice = chunk[0..n];
         total_seen += n;
@@ -1034,7 +1578,7 @@ fn runCapturedPipe(allocator: Allocator, shell_cmd_z: [*:0]const u8, max_head: u
             }
         }
     }
-    const raw_status = pclose(pipe);
+    const raw_status = pclose(pipe_fp);
     const exit_code: i32 = if (raw_status >= 0) @divTrunc(raw_status, 256) else -1;
 
     var final_buf: std.ArrayList(u8) = .empty;
@@ -1413,7 +1957,216 @@ fn toolPlotChart(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult 
     };
 }
 
-fn toolRunShell(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
+const ShellExecResult = struct {
+    output: []u8,
+    exit_code: i32,
+    timed_out: bool = false,
+    interrupted: bool = false,
+};
+
+fn killProcessGroup(pid: std.c.pid_t) void {
+    // Signal the entire process group (-pid) created via setsid() so grandchildren also exit cleanly!
+    const sigterm: c_int = 15;
+    const sigkill: c_int = 9;
+    _ = kill(-pid, sigterm);
+    var status: c_int = 0;
+    const wnohang: c_int = 1;
+    var waited_ms: u32 = 0;
+    while (waited_ms < 200) : (waited_ms += 20) {
+        if (waitpid(pid, &status, wnohang) != 0) return;
+        _ = usleep(20_000);
+    }
+    _ = kill(-pid, sigkill);
+    _ = waitpid(pid, &status, 0);
+}
+
+fn runShellProcess(
+    allocator: Allocator,
+    io: Io,
+    cmd: []const u8,
+    timeout_sec: u32,
+    max_head: usize,
+    max_tail: usize,
+    opts: ToolExecOpts,
+) !ShellExecResult {
+    if (builtin.os.tag == .windows) {
+        const wrapped = try std.fmt.allocPrint(allocator, "{{ {s}; }} 2>&1\x00", .{cmd});
+        defer allocator.free(wrapped);
+        const r = try runCapturedPipe(allocator, @ptrCast(wrapped.ptr), max_head, max_tail);
+        return .{ .output = r.output, .exit_code = r.exit_code };
+    }
+
+    var fds: [2]c_int = .{ -1, -1 };
+    if (pipe(&fds) != 0) {
+        return .{ .output = try allocator.dupe(u8, "Error: pipe() failed"), .exit_code = -1 };
+    }
+
+    const cmd_z = try std.fmt.allocPrint(allocator, "{s}\x00", .{cmd});
+    defer allocator.free(cmd_z);
+    const cmd_cstr: [*:0]const u8 = @ptrCast(cmd_z.ptr);
+
+    const pid = fork();
+    if (pid < 0) {
+        _ = close(fds[0]);
+        _ = close(fds[1]);
+        return .{ .output = try allocator.dupe(u8, "Error: fork() failed"), .exit_code = -1 };
+    }
+    if (pid == 0) {
+        // Child: create own process group so timeout / Ctrl-C kills the whole command tree cleanly!
+        _ = setsid();
+        _ = close(fds[0]);
+        _ = dup2(fds[1], 1);
+        _ = dup2(fds[1], 2);
+        if (fds[1] > 2) _ = close(fds[1]);
+        const sh_path: [*:0]const u8 = "/bin/sh";
+        const flag_c: [*:0]const u8 = "-c";
+        const argv = [_:null]?[*:0]const u8{ sh_path, flag_c, cmd_cstr, null };
+        _ = execv(sh_path, &argv);
+        std.c._exit(127);
+    }
+
+    // Parent: close write end, set read end non-blocking, and poll every 50ms for output / timeout / Ctrl-C!
+    _ = close(fds[1]);
+    defer _ = close(fds[0]);
+
+    const f_getfl: c_int = 3;
+    const f_setfl: c_int = 4;
+    const o_nonblock: c_int = if (builtin.os.tag == .macos) 0x0004 else 0x0800;
+    const cur_flags = fcntl(fds[0], f_getfl);
+    if (cur_flags >= 0) _ = fcntl(fds[0], f_setfl, cur_flags | o_nonblock);
+
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(allocator);
+    var tail: std.ArrayList(u8) = .empty;
+    defer tail.deinit(allocator);
+    var total_seen: usize = 0;
+    var chunk: [2048]u8 = undefined;
+
+    // Live terminal streaming state (capped at 48 lines so huge builds stay tidy!)
+    var live_line_buf: std.ArrayList(u8) = .empty;
+    defer live_line_buf.deinit(allocator);
+    var live_lines_shown: usize = 0;
+    var live_overflow_notified = false;
+    const max_live_lines: usize = 48;
+
+    const t0 = Io.Clock.awake.now(io);
+    const timeout_ns: i128 = @as(i128, timeout_sec) * 1_000_000_000;
+    var timed_out = false;
+    var interrupted = false;
+    var eof = false;
+
+    while (!eof) {
+        if (opts.cancel_flag) |cf| {
+            if (cf.load(.acquire)) {
+                interrupted = true;
+                killProcessGroup(pid);
+                break;
+            }
+        }
+        const elapsed_ns: i128 = t0.durationTo(Io.Clock.awake.now(io)).nanoseconds;
+        if (elapsed_ns >= timeout_ns) {
+            timed_out = true;
+            killProcessGroup(pid);
+            break;
+        }
+
+        var pfd = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        const pr = poll(&pfd, 1, 50);
+        if (pr <= 0) continue;
+
+        while (true) {
+            const nr = read(fds[0], &chunk, chunk.len);
+            if (nr > 0) {
+                const slice = chunk[0..@intCast(nr)];
+                total_seen += slice.len;
+                if (head.items.len < max_head) {
+                    const take_h = @min(slice.len, max_head - head.items.len);
+                    try head.appendSlice(allocator, slice[0..take_h]);
+                    if (take_h < slice.len) try tail.appendSlice(allocator, slice[take_h..]);
+                } else {
+                    try tail.appendSlice(allocator, slice);
+                    if (tail.items.len > max_tail * 2) {
+                        const keep_from = tail.items.len - max_tail;
+                        std.mem.copyForwards(u8, tail.items[0..max_tail], tail.items[keep_from..]);
+                        tail.shrinkRetainingCapacity(max_tail);
+                    }
+                }
+                if (opts.live_out) |lw| {
+                    for (slice) |ch| {
+                        if (ch == '\r') continue;
+                        if (ch == '\n') {
+                            if (live_lines_shown < max_live_lines) {
+                                lw.print("  {s}| {s}{s}\n", .{ opts.live_theme.dim, live_line_buf.items[0..@min(live_line_buf.items.len, 160)], opts.live_theme.reset }) catch {};
+                                lw.flush() catch {};
+                                live_lines_shown += 1;
+                            } else if (!live_overflow_notified) {
+                                lw.print("  {s}| ... (output continues; full summary captured){s}\n", .{ opts.live_theme.dim, opts.live_theme.reset }) catch {};
+                                lw.flush() catch {};
+                                live_overflow_notified = true;
+                            }
+                            live_line_buf.clearRetainingCapacity();
+                        } else if (live_line_buf.items.len < 200) {
+                            live_line_buf.append(allocator, ch) catch {};
+                        }
+                    }
+                }
+            } else if (nr == 0) {
+                eof = true;
+                break;
+            } else {
+                // EAGAIN / EWOULDBLOCK -> wait for next poll tick
+                break;
+            }
+        }
+    }
+
+    if (opts.live_out) |lw| {
+        if (live_line_buf.items.len > 0 and live_lines_shown < max_live_lines) {
+            lw.print("  {s}| {s}{s}\n", .{ opts.live_theme.dim, live_line_buf.items[0..@min(live_line_buf.items.len, 160)], opts.live_theme.reset }) catch {};
+            lw.flush() catch {};
+        }
+    }
+
+    var exit_code: i32 = -1;
+    if (!timed_out and !interrupted) {
+        var status: c_int = 0;
+        const wr = waitpid(pid, &status, 0);
+        if (wr > 0) {
+            const sig = status & 0x7f;
+            if (sig == 0) {
+                exit_code = (status >> 8) & 0xff;
+            } else {
+                exit_code = 128 + sig;
+            }
+        }
+    } else if (timed_out) {
+        exit_code = 124;
+    } else {
+        exit_code = 130;
+    }
+
+    var final_buf: std.ArrayList(u8) = .empty;
+    errdefer final_buf.deinit(allocator);
+    try final_buf.appendSlice(allocator, head.items);
+    if (tail.items.len > max_tail) {
+        const skipped = total_seen - head.items.len - max_tail;
+        var mbuf: [96]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&mbuf, "\n... ({d} middle bytes omitted) ...\n", .{skipped});
+        try final_buf.appendSlice(allocator, msg);
+        try final_buf.appendSlice(allocator, tail.items[tail.items.len - max_tail ..]);
+    } else if (tail.items.len > 0) {
+        try final_buf.appendSlice(allocator, tail.items);
+    }
+
+    return .{
+        .output = try final_buf.toOwnedSlice(allocator),
+        .exit_code = exit_code,
+        .timed_out = timed_out,
+        .interrupted = interrupted,
+    };
+}
+
+fn toolRunShell(allocator: Allocator, io: Io, obj: std.json.ObjectMap, opts: ToolExecOpts) !ToolExecResult {
     const cmd = getStrArg(obj, "command") orelse {
         return .{
             .output = try allocator.dupe(u8, "Error: missing required 'command'"),
@@ -1421,20 +2174,30 @@ fn toolRunShell(allocator: Allocator, obj: std.json.ObjectMap) !ToolExecResult {
             .summary = try allocator.dupe(u8, "missing command"),
         };
     };
-    const wrapped = try std.fmt.allocPrint(allocator, "{{ {s}; }} 2>&1\x00", .{cmd});
-    defer allocator.free(wrapped);
-    const wrapped_z: [*:0]const u8 = @ptrCast(wrapped.ptr);
+    const raw_timeout = getIntArg(obj, "timeout_sec", 60);
+    const timeout_sec: u32 = @intCast(@max(@as(i64, 1), @min(@as(i64, 600), raw_timeout)));
 
-    // Preserve HEAD (2 KiB) + TAIL (10 KiB) so verbose install logs never hide the final command output!
-    const res = try runCapturedPipe(allocator, wrapped_z, 2048, 10240);
+    // Preserve HEAD (4 KiB) + TAIL (12 KiB) so verbose build/test logs keep both header & final errors!
+    const res = try runShellProcess(allocator, io, cmd, timeout_sec, 4096, 12288, opts);
     defer allocator.free(res.output);
 
-    const final_out = try std.fmt.allocPrint(allocator, "{s}\n[exit_code={d}]", .{ res.output, res.exit_code });
+    const final_out = if (res.timed_out)
+        try std.fmt.allocPrint(allocator, "{s}\n[timed out after {d}s, process group killed; exit_code=124]", .{ res.output, timeout_sec })
+    else if (res.interrupted)
+        try std.fmt.allocPrint(allocator, "{s}\n[interrupted by user; exit_code=130]", .{res.output})
+    else
+        try std.fmt.allocPrint(allocator, "{s}\n[exit_code={d}]", .{ res.output, res.exit_code });
     const out_len = final_out.len;
+    const summary = if (res.timed_out)
+        try std.fmt.allocPrint(allocator, "timed out after {d}s", .{timeout_sec})
+    else if (res.interrupted)
+        try allocator.dupe(u8, "interrupted by user")
+    else
+        try std.fmt.allocPrint(allocator, "exit={d}, {d} bytes", .{ res.exit_code, out_len });
     return .{
         .output = final_out,
-        .ok = (res.exit_code == 0),
-        .summary = try std.fmt.allocPrint(allocator, "exit={d}, {d} bytes", .{ res.exit_code, out_len }),
+        .ok = (res.exit_code == 0 and !res.timed_out and !res.interrupted),
+        .summary = summary,
     };
 }
 
@@ -1500,4 +2263,77 @@ test "agent tools: list_files, write_file, read_file, edit_file, grep_files, run
     try std.testing.expect(std.mem.indexOf(u8, pres.output, "+10.00%") != null);
     try std.testing.expect(std.mem.indexOf(u8, pres.output, "rendered inline") != null);
     try std.testing.expect(std.mem.indexOf(u8, pres.output, "terminal") == null);
+}
+
+test "P0 agent upgrades: run_shell timeout & cancel, diff preview, edit miss hint, /undo stack, and @path attach" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. run_shell timeout kills child process group promptly (1s timeout on sleep 5)
+    var tres = try executeTool(allocator, io, "run_shell", "{\"command\":\"sleep 5\",\"timeout_sec\":1}");
+    defer tres.deinit(allocator);
+    try std.testing.expect(!tres.ok);
+    try std.testing.expect(std.mem.indexOf(u8, tres.output, "timed out after 1s") != null);
+
+    // 2. run_shell respects atomic cancel_flag immediately
+    var cancel = std.atomic.Value(bool).init(true);
+    var cres = try executeToolWithOpts(allocator, io, "run_shell", "{\"command\":\"sleep 5\",\"timeout_sec\":10}", .{ .cancel_flag = &cancel });
+    defer cres.deinit(allocator);
+    try std.testing.expect(!cres.ok);
+    try std.testing.expect(std.mem.indexOf(u8, cres.output, "interrupted by user") != null);
+
+    // 3. TurnUndo + UndoStack restores modified files AND deletes newly created files
+    const p_existing = "/tmp/airmind_p0_existing.txt";
+    const p_created = "/tmp/airmind_p0_created.txt";
+    Io.Dir.cwd().deleteFile(io, p_existing) catch {};
+    Io.Dir.cwd().deleteFile(io, p_created) catch {};
+    try writeWholeFile(io, p_existing, "line1\n    const val = 10;\nline3\n");
+    defer Io.Dir.cwd().deleteFile(io, p_existing) catch {};
+    defer Io.Dir.cwd().deleteFile(io, p_created) catch {};
+
+    // 4. Diff preview for edit_file shows line number + removed/added lines
+    const edit_args = "{\"path\":\"/tmp/airmind_p0_existing.txt\",\"old_string\":\"    const val = 10;\",\"new_string\":\"    const val = 42;\"}";
+    const diff_opt = try formatToolDiffPreview(allocator, io, "edit_file", edit_args, .{});
+    defer if (diff_opt) |d| allocator.free(d);
+    try std.testing.expect(diff_opt != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_opt.?, "-     const val = 10;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_opt.?, "+     const val = 42;") != null);
+
+    // 5. Fuzzy miss hint when whitespace differs
+    var mres = try executeTool(allocator, io, "edit_file", "{\"path\":\"/tmp/airmind_p0_existing.txt\",\"old_string\":\"const val = 10;\\nmissing\",\"new_string\":\"x\"}");
+    defer mres.deinit(allocator);
+    try std.testing.expect(!mres.ok);
+    try std.testing.expect(std.mem.indexOf(u8, mres.output, "Nearest match around line 2:") != null);
+
+    // 6. Execute mutations under TurnUndo then revert via UndoStack
+    var undo_stack = UndoStack{};
+    defer undo_stack.deinit(allocator);
+    {
+        var turn = TurnUndo{};
+        defer undo_stack.pushTurn(allocator, &turn) catch turn.deinit(allocator);
+
+        var e1 = try executeToolWithOpts(allocator, io, "edit_file", edit_args, .{ .undo_turn = &turn });
+        defer e1.deinit(allocator);
+        try std.testing.expect(e1.ok);
+
+        var w1 = try executeToolWithOpts(allocator, io, "write_file", "{\"path\":\"/tmp/airmind_p0_created.txt\",\"content\":\"brand new\\n\"}", .{ .undo_turn = &turn });
+        defer w1.deinit(allocator);
+        try std.testing.expect(w1.ok);
+    }
+    const undo_msg = (try undo_stack.undoLastTurn(allocator, io)).?;
+    defer allocator.free(undo_msg);
+    try std.testing.expect(std.mem.indexOf(u8, undo_msg, "restored /tmp/airmind_p0_existing.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, undo_msg, "deleted newly created /tmp/airmind_p0_created.txt") != null);
+
+    const restored = try readWholeFile(allocator, io, p_existing, 1024);
+    defer allocator.free(restored);
+    try std.testing.expectEqualStrings("line1\n    const val = 10;\nline3\n", restored);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, p_created, .{}));
+
+    // 7. @path expansion attaches real files with line ranges and ignores emails
+    var at_res = try expandAtFileMentions(allocator, io, "Email user@example.com about @/tmp/airmind_p0_existing.txt:2-3 please");
+    defer at_res.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "<attached_file path=\"/tmp/airmind_p0_existing.txt\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "2:    const val = 10;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "example.com\">") == null);
 }

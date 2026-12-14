@@ -3162,16 +3162,19 @@ pub fn runRepl(
     };
 
     const resetSystemPrompt = struct {
-        fn init(alloc: Allocator, hist: *std.ArrayList(ChatMessage), sp: ?[]const u8, is_agent: bool) !void {
+        fn init(alloc: Allocator, io_arg: Io, hist: *std.ArrayList(ChatMessage), sp: ?[]const u8, is_agent: bool) ![]u8 {
             if (is_agent) {
-                const asp = try agent.buildAgentSystemPrompt(alloc, sp);
-                try hist.append(alloc, .{ .role = "system", .content = asp });
+                const apr = try agent.buildAgentSystemPromptWithDocs(alloc, io_arg, sp);
+                try hist.append(alloc, .{ .role = "system", .content = apr.prompt });
+                return apr.loaded_docs;
             } else if (sp) |s| {
                 try hist.append(alloc, .{ .role = "system", .content = try alloc.dupe(u8, s) });
             }
+            return try alloc.dupe(u8, "");
         }
     }.init;
-    try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+    const loaded_docs_str = try resetSystemPrompt(allocator, io, &history, system_prompt, agent_mode);
+    defer allocator.free(loaded_docs_str);
 
     var synced_hist_len: usize = 0;
     var need_close_assistant: bool = false;
@@ -3215,7 +3218,7 @@ pub fn runRepl(
         \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
         \\{s}Workspace:{s} {s}
         \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-        \\{s}Commands: /agent | /yolo | /think | /power | /details | /paste | /image <path> | /compact | /clear | /stats | /quit (Ctrl-O: details, Ctrl-V: paste image){s}
+        \\{s}Commands: /agent | /yolo | /think | /power | /undo | /details | /paste | /image <path> | /compact | /clear | /stats | /quit (@path attaches file, Ctrl-O: details){s}
         \\
     , .{
         th.cyan_b, th.reset, th.dim,
@@ -3229,7 +3232,13 @@ pub fn runRepl(
         th.dim, th.reset, th.blue, th.reset, th.dim, th.reset, th.gold_b, th.reset, th.dim, th.reset,
         th.dim, th.reset,
     });
+    if (loaded_docs_str.len > 0) {
+        try out.print("{s}Instructions:{s} {s}{s}{s}\n", .{ th.dim, th.reset, th.teal, loaded_docs_str, th.reset });
+    }
     try out.flush();
+
+    var undo_stack = agent.UndoStack{};
+    defer undo_stack.deinit(allocator);
 
     var stdin_buf: [4096]u8 = undefined;
     var stdin_reader_impl: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
@@ -3411,7 +3420,8 @@ pub fn runRepl(
             need_close_assistant = false;
             interrupt_close_prefix = "";
             freeChatHistory(allocator, &history);
-            try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+            const _d1 = try resetSystemPrompt(allocator, io, &history, system_prompt, agent_mode);
+            allocator.free(_d1);
             if (agent_mode) {
                 const pre_p = try formatChatPromptWithEffort(allocator, history.items, &agent.AGENT_TOOLS_JSON, effort);
                 defer allocator.free(pre_p);
@@ -3449,7 +3459,8 @@ pub fn runRepl(
             synced_hist_len = 0;
             need_close_assistant = false;
             freeChatHistory(allocator, &history);
-            try resetSystemPrompt(allocator, &history, system_prompt, agent_mode);
+            const _d2 = try resetSystemPrompt(allocator, io, &history, system_prompt, agent_mode);
+            allocator.free(_d2);
             try out.print("[agent tools: {s} (context reset)]\n", .{if (agent_mode) "on" else "off"});
             try out.flush();
             continue;
@@ -3491,6 +3502,18 @@ pub fn runRepl(
             try out.flush();
             continue;
         }
+        if (std.mem.eql(u8, trimmed, "/undo")) {
+            if (try undo_stack.undoLastTurn(allocator, io)) |summary| {
+                defer allocator.free(summary);
+                try out.print("{s}[undo]{s} Reverted last turn's file edits:\n{s}{s}{s}", .{
+                    th.gold_b, th.reset, th.green_b, summary, th.reset,
+                });
+            } else {
+                try out.print("{s}[undo]{s} Nothing to undo.\n", .{ th.dim, th.reset });
+            }
+            try out.flush();
+            continue;
+        }
         if (std.mem.eql(u8, trimmed, "/compact")) {
             const b1 = try compactHistoryStage(allocator, &history, true);
             session.reset();
@@ -3517,7 +3540,7 @@ pub fn runRepl(
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/help")) {
-            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /details (or Ctrl-O: toggle thinking & tool details), /paste (or Ctrl-V: attach clipboard image), /image <path> [question], /compact, /clear, /stats, /quit\n");
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /power, /undo (revert last turn's file edits), /details (or Ctrl-O: toggle thinking & tool details), /paste (or Ctrl-V: attach clipboard image), /image <path> [question], @path[:start-end] (attach file inline), /compact, /clear, /stats, /quit\n");
             try out.flush();
             continue;
         }
@@ -3624,10 +3647,16 @@ pub fn runRepl(
             }
         }
 
+        var at_expanded = try agent.expandAtFileMentions(allocator, io, effective_prompt);
+        defer at_expanded.deinit(allocator);
+        if (at_expanded.attached_summary.len > 0) {
+            try out.print("{s}[attached]{s} {s}{s}{s}\n", .{ th.cyan, th.reset, th.dim, at_expanded.attached_summary, th.reset });
+            try out.flush();
+        }
         const user_msg_content = if (builtin.os.tag == .macos and pending_img != null)
-            try std.fmt.allocPrint(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n{s}", .{effective_prompt})
+            try std.fmt.allocPrint(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n{s}", .{at_expanded.prompt})
         else
-            try allocator.dupe(u8, effective_prompt);
+            try allocator.dupe(u8, at_expanded.prompt);
         try history.append(allocator, .{ .role = "user", .content = user_msg_content });
         last_turn_trace.clearRetainingCapacity();
         turn_screen_buf.clearRetainingCapacity();
@@ -3638,7 +3667,10 @@ pub fn runRepl(
         _ = &repl_params_turn_reset;
         g_repl_interrupted.store(false, .release);
 
-        const max_tool_steps: usize = if (agent_mode) 12 else 1;
+        var turn_undo = agent.TurnUndo{};
+        defer undo_stack.pushTurn(allocator, &turn_undo) catch turn_undo.deinit(allocator);
+
+        const max_tool_steps: usize = if (agent_mode) 40 else 1;
         var step_idx: usize = 0;
         var total_tool_calls: usize = 0;
         var readonly_calls: usize = 0;
@@ -4344,7 +4376,11 @@ pub fn runRepl(
                 if (agent.isMutatingTool(tc.name) and !yolo_mode) {
                     key_watcher.pause();
                     defer key_watcher.resumeWatch();
-                    const app_hdr = try std.fmt.allocPrint(allocator, "{s}[approve]{s} {s}\n  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{ th.gold_b, th.reset, preview, th.cyan, th.reset });
+                    const diff_prev = agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, th) catch null;
+                    defer if (diff_prev) |dp| allocator.free(dp);
+                    const app_hdr = try std.fmt.allocPrint(allocator, "{s}[approve]{s} {s}\n{s}  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{
+                        th.gold_b, th.reset, preview, diff_prev orelse "", th.cyan, th.reset,
+                    });
                     defer allocator.free(app_hdr);
                     try out.writeAll(app_hdr);
                     try out.flush();
@@ -4387,7 +4423,20 @@ pub fn runRepl(
                         .content = try allocator.dupe(u8, "Error: tool execution declined by user."),
                     });
                 } else {
-                    var res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
+                    if (yolo_mode and (std.mem.eql(u8, tc.name, "edit_file") or std.mem.eql(u8, tc.name, "write_file"))) {
+                        if (agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, th) catch null) |dp| {
+                            defer allocator.free(dp);
+                            try out.writeAll(dp);
+                            try turn_screen_buf.appendSlice(allocator, dp);
+                            try out.flush();
+                        }
+                    }
+                    var res = try agent.executeToolWithOpts(allocator, io, tc.name, tc.arguments_json, .{
+                        .cancel_flag = &g_repl_interrupted,
+                        .live_out = if (std.mem.eql(u8, tc.name, "run_shell")) out else null,
+                        .live_theme = th,
+                        .undo_turn = &turn_undo,
+                    });
                     defer res.deinit(allocator);
                     // Sync any live Ctrl-O toggle that fired while the tool was running!
                     show_details = key_watcher.desiredDetails();
@@ -4454,11 +4503,19 @@ pub fn runRepl(
                         try turn_compact_buf.appendSlice(allocator, "\n");
                     }
                     try out.flush();
-                    // Prevent runaway read loops (tighter on 12K 16GB Macs, roomier on 64K 48GB Macs)
+                    // FreeHand-style resource meter + soft read-loop guard on the final tool result of each step
                     const is_last_tc = (tc_i + 1 == parsed_reply.tool_calls.len);
-                    const readonly_cap: usize = if (session.max_ctx >= 32768) 8 else 5;
+                    const readonly_cap: usize = if (session.max_ctx >= 32768) 18 else 8;
+                    const cur_pos = session.currentPos();
+                    const ctx_pct: usize = if (session.max_ctx > 0) (cur_pos * 100) / session.max_ctx else 0;
                     const tool_content = if (is_last_tc and readonly_calls >= readonly_cap and !agent.isMutatingTool(tc.name))
-                        try std.fmt.allocPrint(allocator, "{s}\n\n[Note: You have already read {d} items in this turn. Synthesize your answer directly now without calling read_file again unless strictly necessary.]", .{ res.output, readonly_calls })
+                        try std.fmt.allocPrint(allocator, "{s}\n[meter: step {d}/{d} | ctx {d}/{d} ({d}%)]\n[Note: You have already read {d} items in this turn. Synthesize your answer or proceed to edits/verification now.]", .{
+                            res.output, step_idx + 1, max_tool_steps, cur_pos, session.max_ctx, ctx_pct, readonly_calls,
+                        })
+                    else if (is_last_tc)
+                        try std.fmt.allocPrint(allocator, "{s}\n[meter: step {d}/{d} | ctx {d}/{d} ({d}%)]", .{
+                            res.output, step_idx + 1, max_tool_steps, cur_pos, session.max_ctx, ctx_pct,
+                        })
                     else
                         try allocator.dupe(u8, res.output);
                     try history.append(allocator, .{
@@ -6649,7 +6706,7 @@ fn handleWebAgent(
     const use_tools = jsonBool(obj, "tools", true);
     const allow_write = jsonBool(obj, "allow_write", false);
     const write_just_enabled = jsonBool(obj, "write_just_enabled", false);
-    const max_steps: usize = @min(jsonUsize(obj, "max_steps", 10), 16);
+    const max_steps: usize = @min(jsonUsize(obj, "max_steps", 20), 32);
 
     var params = base_params;
     if (obj.get("power")) |pv| {
@@ -6693,8 +6750,9 @@ fn handleWebAgent(
             "Web UI note: You are running inside the AirMind Web UI with Write/Shell mode ON. You HAVE full access to `write_file`, `edit_file`, and `run_shell`—use `run_shell` to compile, build, test, or run shell commands (e.g. xmake, zig build, make, pytest); never claim you lack shell access even if an earlier turn ran in read-only mode. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly—do not call `plot_chart` or create files unless the user explicitly asks to save a file."
         else
             "Web UI note: You are running inside the AirMind Web UI with Write/Shell mode OFF (read-only). `write_file`, `edit_file`, and `run_shell` are disabled until the user clicks `Write/Shell · Off` in the bottom bar to turn it On. Use `plot_chart` ONLY for numeric time-series/price/metric charts requested by the current turn (NEVER re-call `plot_chart` from earlier turns). For illustrations, scenes, diagrams, or animations (e.g. animals, bikes, interactive demos), output a fenced ```svg or ```html code block directly.";
-        const asp = try agent.buildAgentSystemPrompt(allocator, web_hint);
-        try msgs.append(allocator, .{ .role = "system", .content = asp });
+        const apr = try agent.buildAgentSystemPromptWithDocs(allocator, io, web_hint);
+        allocator.free(apr.loaded_docs);
+        try msgs.append(allocator, .{ .role = "system", .content = apr.prompt });
     }
 
     var latest_img_bytes: ?[]u8 = null;

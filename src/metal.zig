@@ -151,18 +151,18 @@ pub fn thermalStateLabel(st: u8) []const u8 {
 /// Proportional Apple Silicon thermal governor (`sleep = gpu_ms * rest_ratio`):
 /// - `max`: 100% duty (0ms sleep), full-throttle benchmarks.
 /// - `auto`:
-///   * Nominal (cool): 0ms overhead, up to 2048-tok prefill, full speed!
-///   * Fair (warm): keeps foreground Decode at 100% full speed (0ms sleep!) while lightly smoothing
-///     Prefill spikes (at most 1024 tokens per chunk + 0.20x rest).
-///   * Serious (hot) / Critical: gently paces both prefill and decode to protect lap/fan comfort.
-///   * Note: macOS Low Power Mode ALREADY cuts GPU V^2*f in hardware (~55% less heat at ~75-85 tok/s),
+///   * Nominal (cool) & Fair (warm): 100% full speed (0ms sleep, full prefill chunks) — actively
+///     cooled MacBook Pro/Studio fans and Apple SMC DVFS handle normal warm workloads without
+///     wasting 20% wall time on software sleeps.
+///   * Serious (hot) / Critical: gently paces prefill and decode to protect fanless MacBook Air
+///     chassis comfort and keep macOS WindowServer responsive under extreme sustained load.
+///   * Note: macOS Low Power Mode ALREADY cuts GPU V^2*f in hardware (~55% less heat),
 ///     so we do NOT double-throttle it with extra software sleep while cool/warm!
 pub fn computeThermalPacing(mode: ThermalMode, state: u8, low_power: bool) ThermalPacing {
     _ = low_power;
     if (mode == .max) return .{};
     if (state >= 3) return .{ .decode_rest_ratio = 1.0, .prefill_rest_ratio = 0.8, .min_decode_sleep_ms = 28, .prefill_chunk_cap = 512 };
     if (state == 2) return .{ .decode_rest_ratio = 0.35, .prefill_rest_ratio = 0.40, .min_decode_sleep_ms = 10, .prefill_chunk_cap = 512 };
-    if (state == 1) return .{ .decode_rest_ratio = 0.0, .prefill_rest_ratio = 0.20, .min_decode_sleep_ms = 0, .prefill_chunk_cap = 1024 };
     return .{};
 }
 
@@ -6288,30 +6288,29 @@ test "isSupportedGpuQuant covers all 18 GGML formats and rejects unsupported one
     try std.testing.expect(!isSupportedGpuQuant(.tq1_0));
 }
 
-test "computeThermalPacing keeps Decode full-speed when Cool/Warm and smooths Prefill spikes under heat" {
+test "computeThermalPacing keeps Cool/Warm 100% full-speed and only paces under Serious/Critical heat" {
     // Max mode is always completely unthrottled (100% duty)
     const p_max = computeThermalPacing(.max, 3, true);
     try std.testing.expectEqual(@as(u32, 0), p_max.decodeSleepMs(0.030));
     try std.testing.expectEqual(@as(u32, 0), p_max.prefillSleepMs(0.500));
     try std.testing.expectEqual(PREFILL_CHUNK, p_max.prefill_chunk_cap);
 
-    // Auto when cool (even under macOS Low Power Mode hardware DVFS): 0ms software sleep!
+    // Auto when cool or warm (even under macOS Low Power Mode hardware DVFS): 0ms software sleep!
     const p_auto_cool = computeThermalPacing(.auto, 0, false);
     const p_auto_lp = computeThermalPacing(.auto, 0, true);
+    const p_auto_fair = computeThermalPacing(.auto, 1, false);
     try std.testing.expectEqual(@as(u32, 0), p_auto_cool.decodeSleepMs(0.030));
     try std.testing.expectEqual(@as(u32, 0), p_auto_lp.decodeSleepMs(0.030));
-    try std.testing.expectEqual(PREFILL_CHUNK, p_auto_cool.prefill_chunk_cap);
-
-    // Fair (warm): foreground decode stays 0ms full speed, while 50W prefill keeps efficient 1024-tok chunks + light 0.20x smoothing
-    const p_auto_fair = computeThermalPacing(.auto, 1, false);
     try std.testing.expectEqual(@as(u32, 0), p_auto_fair.decodeSleepMs(0.030));
-    try std.testing.expect(p_auto_fair.prefillSleepMs(0.500) >= 80 and p_auto_fair.prefill_chunk_cap == 1024);
+    try std.testing.expectEqual(@as(u32, 0), p_auto_fair.prefillSleepMs(0.500));
+    try std.testing.expectEqual(PREFILL_CHUNK, p_auto_cool.prefill_chunk_cap);
+    try std.testing.expectEqual(PREFILL_CHUNK, p_auto_fair.prefill_chunk_cap);
 
     // Serious (hot) and Critical: escalate smoothly on both prefill and decode
     const p_hot = computeThermalPacing(.auto, 2, false);
     const p_crit = computeThermalPacing(.auto, 3, false);
     try std.testing.expectEqual(512, p_hot.prefill_chunk_cap);
     try std.testing.expectEqual(512, p_crit.prefill_chunk_cap);
-    try std.testing.expect(p_hot.decodeSleepMs(0.030) >= 10 and p_hot.prefillSleepMs(0.500) > p_auto_fair.prefillSleepMs(0.500));
+    try std.testing.expect(p_hot.decodeSleepMs(0.030) >= 10 and p_hot.prefillSleepMs(0.500) >= 150);
     try std.testing.expect(p_crit.decodeSleepMs(0.030) > p_hot.decodeSleepMs(0.030));
 }

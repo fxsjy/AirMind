@@ -418,9 +418,14 @@ pub const ParsedAssistantReply = struct {
 /// or an inline backtick span (` ... `), so prose/documentation examples mentioning `<tool_call>`
 /// are never misinterpreted as live tool invocations.
 fn isInsideMarkdownCode(buf: []const u8, target: usize) bool {
+    // Never let an unclosed code fence or backtick inside hidden `<think>...</think>` bleed
+    // into the visible reply and trick streaming into leaking a genuine `<tool_call>`!
+    var i: usize = 0;
+    if (std.mem.indexOf(u8, buf[0..target], "</think>")) |th_end| {
+        i = th_end + "</think>".len;
+    }
     var in_fence = false;
     var in_inline = false;
-    var i: usize = 0;
     while (i < target) {
         if (!in_inline and i + 2 < target and buf[i] == '`' and buf[i + 1] == '`' and buf[i + 2] == '`') {
             in_fence = !in_fence;
@@ -7536,6 +7541,17 @@ test "findRealToolCallTag ignores <tool_call> inside inline backticks and fenced
     const fenced_then_real = "Example:\n```xml\n<tool_call>\n<function=Fake>\n</tool_call>\n```\nNow calling:\n<tool_call>\n<function=Read>\n<parameter=path>\na.zig\n</parameter>\n</function>\n</tool_call>";
     const pos = findRealToolCallTag(fenced_then_real, 0).?;
     try std.testing.expect(std.mem.startsWith(u8, fenced_then_real[pos..], "<tool_call>\n<function=Read>"));
+
+    // Unclosed code fence or inline backtick inside `<think>...</think>` must NEVER mask a real `<tool_call>` after `</think>`!
+    const think_unclosed_fence = "Let me check:\n```html\n<svg></think>\n<tool_call>\n<function=read_file>\n</function>\n</tool_call>";
+    const after_think = std.mem.indexOf(u8, think_unclosed_fence, "</think>").? + "</think>".len;
+    const tc_pos = findRealToolCallTag(think_unclosed_fence, after_think).?;
+    try std.testing.expect(std.mem.startsWith(u8, think_unclosed_fence[tc_pos..], "<tool_call>"));
+
+    const think_unclosed_tick = "check `pelican-bike/index.html</think><tool_call>\n<function=read_file>\n</function>\n</tool_call>";
+    const after_think2 = std.mem.indexOf(u8, think_unclosed_tick, "</think>").? + "</think>".len;
+    const tc_pos2 = findRealToolCallTag(think_unclosed_tick, after_think2).?;
+    try std.testing.expect(std.mem.startsWith(u8, think_unclosed_tick[tc_pos2..], "<tool_call>"));
 }
 
 test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {

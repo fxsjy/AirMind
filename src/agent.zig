@@ -74,16 +74,16 @@ fn formatEpochDate(buf: *[16]u8, epoch_sec: i64, include_year: bool) []const u8 
 
 /// Compact Qwen4-native OpenAI function schemas for the built-in local coding + web agent.
 pub const AGENT_TOOLS_JSON = [_][]const u8{
-    "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files (with file sizes) and directories under a path (skips .git, .zig-cache, node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Max recursion depth 1..5 (default 3)\"}}}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast structural outline (header comments, classes, structs, functions, headings + line numbers) for a single file OR an entire directory. Use this FIRST to understand a codebase with 10x fewer tokens before calling read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or directory path (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files when path is a directory, 1..40 (default 20)\"}}}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read compact line-numbered text from a specific file range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start line (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Lines to read, max 400 (default 120)\"}},\"required\":[\"path\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search files recursively for literal text (not regex). Supports optional filename glob filter and context lines.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Exact literal substring to find\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default '.')\"},\"include\":{\"type\":\"string\",\"description\":\"Optional filename glob filter, e.g. '*.zig' or '*.py'\"},\"context_lines\":{\"type\":\"integer\",\"description\":\"Optional context lines before/after each match, 0..3 (default 0)\"}},\"required\":[\"pattern\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for live information, prices, news, or documentation (no API key required).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch a public http(s) URL or JSON API and return clean readable text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"}},\"required\":[\"url\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"plot_chart\",\"description\":\"Render an inline chart (bar or line/area) from numeric data points (labels may be strings or Unix ms timestamps).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Chart title\"},\"chart_type\":{\"type\":\"string\",\"enum\":[\"bar\",\"line\"],\"description\":\"Chart style: 'bar' for bar/column charts and category comparisons, 'line' for time-series trends\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"X-axis labels (e.g. categories, dates, or Unix ms timestamps)\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Numeric values matching labels\"},\"unit\":{\"type\":\"string\",\"description\":\"Optional unit prefix/suffix (e.g. USD)\"}},\"required\":[\"title\",\"labels\",\"values\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or overwrite a file with the given full content (automatically creates missing parent directories).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"content\":{\"type\":\"string\",\"description\":\"Complete file content\"}},\"required\":[\"path\",\"content\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace old_string with new_string in an existing file. old_string must match exactly once.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"old_string\":{\"type\":\"string\",\"description\":\"Exact existing text to replace\"},\"new_string\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}",
-    "{\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"description\":\"Run a shell command in the current workspace and return combined stdout/stderr and exit code. Supports optional timeout_sec (default 60, max 600).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Timeout in seconds, 1..600 (default 60)\"}},\"required\":[\"command\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and directories under path (skips .git/.zig-cache/node_modules).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Dir (default '.')\"},\"max_depth\":{\"type\":\"integer\",\"description\":\"Depth 1..5 (default 3)\"}}}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_outline\",\"description\":\"Fast symbol/heading outline with line numbers for a file or dir. Use before read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File or dir (default '.')\"},\"max_files\":{\"type\":\"integer\",\"description\":\"Max files 1..40 (default 20)\"}}}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read line-numbered text from a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\",\"description\":\"1-based start (default 1)\"},\"line_count\":{\"type\":\"integer\",\"description\":\"Max 400 (default 120)\"}},\"required\":[\"path\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Recursive literal substring search (not regex).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"File or dir (default '.')\"},\"include\":{\"type\":\"string\",\"description\":\"Filename glob e.g. '*.zig'\"},\"context_lines\":{\"type\":\"integer\",\"description\":\"0..3 (default 0)\"}},\"required\":[\"pattern\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for live facts, docs, or news.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch a public http(s) URL or JSON API as text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"plot_chart\",\"description\":\"Render an inline bar or line chart from numeric series.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"chart_type\":{\"type\":\"string\",\"enum\":[\"bar\",\"line\"]},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"unit\":{\"type\":\"string\"}},\"required\":[\"title\",\"labels\",\"values\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or overwrite a file (auto-creates parent dirs). Use for new files or full rewrites.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Exact substring replace in an existing file (unique unless replace_all=true).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace every occurrence (default false)\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}",
+    "{\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"description\":\"Run a shell command in workspace (combined stdout/stderr + exit code; large output saved to /tmp log).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"1..600s (default 60)\"}},\"required\":[\"command\"]}}}",
 };
 
 pub fn isMutatingTool(name: []const u8) bool {
@@ -245,8 +245,169 @@ fn appendProjectDocIfFound(
     return true;
 }
 
+pub const SkillEntry = struct {
+    name: []u8,
+    description: []u8,
+    path: []u8,
+
+    pub fn deinit(self: *const SkillEntry, allocator: Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.description);
+        allocator.free(self.path);
+    }
+};
+
+/// Parse `name:` and `description:` from optional YAML frontmatter (`--- ... ---`) or first lines of `SKILL.md`.
+fn parseSkillMetadata(allocator: Allocator, content: []const u8, fallback_name: []const u8) !struct { name: []u8, description: []u8 } {
+    var name: ?[]const u8 = null;
+    var desc: ?[]const u8 = null;
+
+    const trimmed = std.mem.trimStart(u8, content, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "---")) {
+        var rest = trimmed[3..];
+        if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+            rest = rest[nl + 1 ..];
+            var it = std.mem.splitScalar(u8, rest, '\n');
+            while (it.next()) |line_raw| {
+                const line = std.mem.trim(u8, line_raw, " \t\r");
+                if (std.mem.eql(u8, line, "---")) break;
+                if (std.mem.startsWith(u8, line, "name:")) {
+                    const v = std.mem.trim(u8, line["name:".len..], " \t\"'");
+                    if (v.len > 0) name = v;
+                } else if (std.mem.startsWith(u8, line, "description:")) {
+                    const v = std.mem.trim(u8, line["description:".len..], " \t\"'");
+                    if (v.len > 0) desc = v;
+                }
+            }
+        }
+    }
+    if (desc == null) {
+        var it = std.mem.splitScalar(u8, trimmed, '\n');
+        var in_fm = std.mem.startsWith(u8, trimmed, "---");
+        var first_line = true;
+        while (it.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t\r");
+            if (first_line) {
+                first_line = false;
+                if (in_fm) continue;
+            }
+            if (in_fm) {
+                if (std.mem.eql(u8, line, "---")) in_fm = false;
+                continue;
+            }
+            if (line.len == 0 or line[0] == '#') continue;
+            desc = line;
+            break;
+        }
+    }
+    const final_name = name orelse fallback_name;
+    const raw_desc = desc orelse "Workspace skill instructions";
+    const cap_desc = raw_desc[0..@min(raw_desc.len, 160)];
+    return .{
+        .name = try allocator.dupe(u8, final_name),
+        .description = try allocator.dupe(u8, cap_desc),
+    };
+}
+
+fn scanSkillsRoot(allocator: Allocator, io: Io, root_dir: []const u8, out: *std.ArrayList(SkillEntry)) !void {
+    var dir = Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (out.items.len >= 20) break;
+
+        const skill_path = try std.fmt.allocPrint(allocator, "{s}/{s}/SKILL.md", .{ root_dir, entry.name });
+        errdefer allocator.free(skill_path);
+        const raw = readWholeFile(allocator, io, skill_path, 64 * 1024) catch {
+            allocator.free(skill_path);
+            continue;
+        };
+        defer allocator.free(raw);
+
+        const meta = try parseSkillMetadata(allocator, raw, entry.name);
+        // Deduplicate by skill name (workspace-local overrides global)
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing.name, meta.name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            allocator.free(meta.name);
+            allocator.free(meta.description);
+            allocator.free(skill_path);
+            continue;
+        }
+        try out.append(allocator, .{
+            .name = meta.name,
+            .description = meta.description,
+            .path = skill_path,
+        });
+    }
+}
+
+/// Discover `SKILL.md` files under `.airmind/skills/`, `./skills/`, and `~/.airmind/skills/` (Pi-compatible).
+pub fn discoverSkills(allocator: Allocator, io: Io) ![]SkillEntry {
+    var list: std.ArrayList(SkillEntry) = .empty;
+    errdefer {
+        for (list.items) |*s| s.deinit(allocator);
+        list.deinit(allocator);
+    }
+    try scanSkillsRoot(allocator, io, ".airmind/skills", &list);
+    try scanSkillsRoot(allocator, io, "skills", &list);
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.sliceTo(home_c, 0);
+        if (home.len > 0) {
+            const gdir = try std.fmt.allocPrint(allocator, "{s}/.airmind/skills", .{home});
+            defer allocator.free(gdir);
+            try scanSkillsRoot(allocator, io, gdir, &list);
+        }
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+/// Load the full instructions of a discovered skill by name (capped at 12 KiB).
+pub fn loadSkillBody(allocator: Allocator, io: Io, skill_name: []const u8) !?[]u8 {
+    const skills = try discoverSkills(allocator, io);
+    defer {
+        for (skills) |*s| s.deinit(allocator);
+        allocator.free(skills);
+    }
+    for (skills) |s| {
+        if (std.ascii.eqlIgnoreCase(s.name, skill_name)) {
+            const raw = readWholeFile(allocator, io, s.path, 64 * 1024) catch return null;
+            defer allocator.free(raw);
+            const cap = @min(raw.len, 12 * 1024);
+            return try std.fmt.allocPrint(allocator, "<skill name=\"{s}\" path=\"{s}\">\n{s}\n</skill>", .{
+                s.name, s.path, raw[0..cap],
+            });
+        }
+    }
+    return null;
+}
+
+/// Zero-fork, <0.1ms git branch detector by reading `.git/HEAD` directly (for compact REPL status bar).
+pub fn detectGitBranch(allocator: Allocator, io: Io) ?[]u8 {
+    const raw = readWholeFile(allocator, io, ".git/HEAD", 512) catch return null;
+    defer allocator.free(raw);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const prefix = "ref: refs/heads/";
+    if (std.mem.startsWith(u8, trimmed, prefix)) {
+        return allocator.dupe(u8, trimmed[prefix.len..]) catch null;
+    }
+    if (trimmed.len >= 7) {
+        return allocator.dupe(u8, trimmed[0..7]) catch null;
+    }
+    return null;
+}
+
 /// Build the agent system prompt AND auto-discover global (`~/.airmind/AGENTS.md`) + workspace
-/// (`./AGENTS.md` or fallback `./CLAUDE.md`) instructions (capped to ~6 KiB total to stay fast on 35B models).
+/// (`./AGENTS.md` or fallback `./CLAUDE.md`) instructions + Pi-compatible `SKILL.md` skills!
 pub fn buildAgentSystemPromptWithDocs(allocator: Allocator, io: Io, user_system: ?[]const u8) !AgentPromptResult {
     var cwd_buf: [1024]u8 = undefined;
     const cwd = getCwdBuf(&cwd_buf);
@@ -266,15 +427,16 @@ pub fn buildAgentSystemPromptWithDocs(allocator: Allocator, io: Io, user_system:
             "Today (UTC): ",
     );
     try buf.appendSlice(allocator, today_utc);
-    try buf.appendSlice(allocator, "\nWorkspace: ");
+    try buf.appendSlice(allocator, "\nOS: " ++ @tagName(builtin.os.tag) ++ " (" ++ @tagName(builtin.cpu.arch) ++ ") | Shell: /bin/sh\nWorkspace: ");
     try buf.appendSlice(allocator, cwd);
     try buf.appendSlice(allocator,
         "\nRules:\n" ++
-            "- Reply directly, concisely, and in the user's language.\n" ++
-            "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
-            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading, and use run_shell to build, compile, test, or run commands whenever run_shell is in <tools>.\n" ++
-            "- After editing code, run a focused build or test via run_shell to verify your change before claiming it works.\n" ++
-            "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
+            "- Reply directly, concisely, and in the user's language; show exact file paths when summarizing work.\n" ++
+            "- Use tools only when needed: answer general questions and short snippets directly in text. Do not run shell `cat` just to echo files you edited.\n" ++
+            "- Explore with list_files/read_outline/grep_files before read_file; always read files before editing.\n" ++
+            "- Use edit_file for surgical edits (set replace_all=true for renames); use write_file only for new files or full rewrites.\n" ++
+            "- After editing code, run a focused build or test via run_shell to verify before claiming it works.\n" ++
+            "- For live facts, docs, or metrics, use web_search/web_fetch (and plot_chart for numeric charts); never fabricate values unseen in tool output.",
     );
 
     if (std.c.getenv("HOME")) |home_c| {
@@ -288,6 +450,26 @@ pub fn buildAgentSystemPromptWithDocs(allocator: Allocator, io: Io, user_system:
     const found_agents = try appendProjectDocIfFound(allocator, io, &buf, &loaded, "AGENTS.md", "AGENTS.md", 4096);
     if (!found_agents) {
         _ = try appendProjectDocIfFound(allocator, io, &buf, &loaded, "CLAUDE.md", "CLAUDE.md", 4096);
+    }
+
+    // Append compact on-demand `<available_skills>` index if any SKILL.md files exist (zero token cost when none!)
+    const skills = discoverSkills(allocator, io) catch &.{};
+    defer {
+        for (skills) |*s| s.deinit(allocator);
+        allocator.free(skills);
+    }
+    if (skills.len > 0) {
+        try buf.appendSlice(allocator, "\n\n<available_skills>\nTo use a skill when relevant, call read_file on its SKILL.md path:\n");
+        for (skills) |sk| {
+            const line = try std.fmt.allocPrint(allocator, "- {s}: {s} (path: {s})\n", .{ sk.name, sk.description, sk.path });
+            defer allocator.free(line);
+            try buf.appendSlice(allocator, line);
+        }
+        try buf.appendSlice(allocator, "</available_skills>");
+        if (loaded.items.len > 0) try loaded.appendSlice(allocator, ", ");
+        const stag = try std.fmt.allocPrint(allocator, "{d} skill{s}", .{ skills.len, if (skills.len == 1) "" else "s" });
+        defer allocator.free(stag);
+        try loaded.appendSlice(allocator, stag);
     }
 
     return .{
@@ -312,14 +494,16 @@ pub fn buildAgentSystemPrompt(allocator: Allocator, user_system: ?[]const u8) ![
             "Today (UTC): ",
     );
     try buf.appendSlice(allocator, today_utc);
-    try buf.appendSlice(allocator, "\nWorkspace: ");
+    try buf.appendSlice(allocator, "\nOS: " ++ @tagName(builtin.os.tag) ++ " (" ++ @tagName(builtin.cpu.arch) ++ ") | Shell: /bin/sh\nWorkspace: ");
     try buf.appendSlice(allocator, cwd);
     try buf.appendSlice(allocator,
         "\nRules:\n" ++
-            "- Reply directly, concisely, and in the user's language.\n" ++
-            "- Use tools only when needed: answer general questions, creative writing, translations, and short code snippets directly in text. Only call write_file/edit_file when the user asks to create, edit, or save a file/project/demo (write_file auto-creates parent directories).\n" ++
-            "- For codebase exploration, use list_files/read_outline/grep_files before read_file; prefer file tools over run_shell for reading, and use run_shell to build, compile, test, or run commands whenever run_shell is in <tools>.\n" ++
-            "- For live facts, prices, news, or weather, use web_search/web_fetch (for crypto trends, Binance klines + plot_chart); never fabricate values not seen in tool output.",
+            "- Reply directly, concisely, and in the user's language; show exact file paths when summarizing work.\n" ++
+            "- Use tools only when needed: answer general questions and short snippets directly in text. Do not run shell `cat` just to echo files you edited.\n" ++
+            "- Explore with list_files/read_outline/grep_files before read_file; always read files before editing.\n" ++
+            "- Use edit_file for surgical edits (set replace_all=true for renames); use write_file only for new files or full rewrites.\n" ++
+            "- After editing code, run a focused build or test via run_shell to verify before claiming it works.\n" ++
+            "- For live facts, docs, or metrics, use web_search/web_fetch (and plot_chart for numeric charts); never fabricate values unseen in tool output.",
     );
     return buf.toOwnedSlice(allocator);
 }
@@ -551,9 +735,21 @@ pub fn formatToolDiffPreview(allocator: Allocator, io: Io, name: []const u8, arg
         const start_line = countNewlinesBefore(orig, first) + 1;
         const old_lines = countNewlinesBefore(old_s, old_s.len) + 1;
         const new_lines = countNewlinesBefore(new_s, new_s.len) + 1;
+        const rep_all = if (obj.get("replace_all")) |rv| (rv == .bool and rv.bool) else false;
+        var match_count: usize = 1;
+        if (rep_all) {
+            var sp = first + old_s.len;
+            while (std.mem.indexOf(u8, orig[sp..], old_s)) |rel| {
+                match_count += 1;
+                sp += rel + old_s.len;
+            }
+        }
 
-        var hdr_buf: [160]u8 = undefined;
-        const hdr = try std.fmt.bufPrint(&hdr_buf, "  {s}@@ {s}:{d} (-{d}, +{d} lines) @@{s}\n", .{ th.cyan, path, start_line, old_lines, new_lines, th.reset });
+        var hdr_buf: [200]u8 = undefined;
+        const hdr = if (rep_all and match_count > 1)
+            try std.fmt.bufPrint(&hdr_buf, "  {s}@@ {s}:{d} (-{d}, +{d} lines, replace_all: {d} occurrences) @@{s}\n", .{ th.cyan, path, start_line, old_lines, new_lines, match_count, th.reset })
+        else
+            try std.fmt.bufPrint(&hdr_buf, "  {s}@@ {s}:{d} (-{d}, +{d} lines) @@{s}\n", .{ th.cyan, path, start_line, old_lines, new_lines, th.reset });
         try out.appendSlice(allocator, hdr);
 
         // Show up to 2 leading context lines
@@ -1076,7 +1272,7 @@ fn toolReadOutline(allocator: Allocator, io: Io, obj: std.json.ObjectMap) !ToolE
                 try out.appendSlice(allocator, "... (outline truncated; call read_outline on a specific file)\n");
                 break;
             }
-            if (try appendFileOutline(allocator, io, &out, f, 28, max_total_bytes)) {
+            if (try appendFileOutline(allocator, io, &out, f, 40, max_total_bytes)) {
                 outlined += 1;
             }
         }
@@ -1493,9 +1689,10 @@ fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap, undo_turn
             .summary = try allocator.dupe(u8, "old_string not found"),
         };
     };
-    if (std.mem.indexOf(u8, orig[first + old_s.len ..], old_s) != null) {
+    const replace_all = if (obj.get("replace_all")) |rv| (rv == .bool and rv.bool) else false;
+    if (!replace_all and std.mem.indexOf(u8, orig[first + old_s.len ..], old_s) != null) {
         return .{
-            .output = try std.fmt.allocPrint(allocator, "Error: old_string matches multiple locations in '{s}'. Include more surrounding context.", .{path}),
+            .output = try std.fmt.allocPrint(allocator, "Error: old_string matches multiple locations in '{s}'. Include more surrounding context or pass replace_all=true.", .{path}),
             .ok = false,
             .summary = try allocator.dupe(u8, "ambiguous match"),
         };
@@ -1503,10 +1700,23 @@ fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap, undo_turn
 
     var updated: std.ArrayList(u8) = .empty;
     defer updated.deinit(allocator);
-    try updated.ensureTotalCapacity(allocator, orig.len - old_s.len + new_s.len);
-    try updated.appendSlice(allocator, orig[0..first]);
-    try updated.appendSlice(allocator, new_s);
-    try updated.appendSlice(allocator, orig[first + old_s.len ..]);
+    var replaced_n: usize = 0;
+    if (replace_all) {
+        var cur_off: usize = 0;
+        while (std.mem.indexOf(u8, orig[cur_off..], old_s)) |rel| {
+            try updated.appendSlice(allocator, orig[cur_off .. cur_off + rel]);
+            try updated.appendSlice(allocator, new_s);
+            cur_off += rel + old_s.len;
+            replaced_n += 1;
+        }
+        try updated.appendSlice(allocator, orig[cur_off..]);
+    } else {
+        try updated.ensureTotalCapacity(allocator, orig.len - old_s.len + new_s.len);
+        try updated.appendSlice(allocator, orig[0..first]);
+        try updated.appendSlice(allocator, new_s);
+        try updated.appendSlice(allocator, orig[first + old_s.len ..]);
+        replaced_n = 1;
+    }
 
     if (undo_turn) |ut| {
         ut.recordBeforeMutate(allocator, io, path) catch {};
@@ -1520,6 +1730,13 @@ fn toolEditFile(allocator: Allocator, io: Io, obj: std.json.ObjectMap, undo_turn
         };
     };
 
+    if (replaced_n > 1) {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "Edited {s} (replaced {d} occurrences, new size {d} bytes)", .{ path, replaced_n, updated.items.len }),
+            .ok = true,
+            .summary = try std.fmt.allocPrint(allocator, "edited {s} ({d}x)", .{ path, replaced_n }),
+        };
+    }
     return .{
         .output = try std.fmt.allocPrint(allocator, "Edited {s} (replaced {d} bytes with {d} bytes, new size {d} bytes)", .{ path, old_s.len, new_s.len, updated.items.len }),
         .ok = true,
@@ -1980,6 +2197,8 @@ fn killProcessGroup(pid: std.c.pid_t) void {
     _ = waitpid(pid, &status, 0);
 }
 
+var g_shell_log_seq = std.atomic.Value(u32).init(0);
+
 fn runShellProcess(
     allocator: Allocator,
     io: Io,
@@ -2039,6 +2258,10 @@ fn runShellProcess(
     defer head.deinit(allocator);
     var tail: std.ArrayList(u8) = .empty;
     defer tail.deinit(allocator);
+    // Keep up to 2 MiB of full output in RAM so truncated logs spill to `/tmp/airmind_shell_*.log` (Pi-style!)
+    var full_spill: std.ArrayList(u8) = .empty;
+    defer full_spill.deinit(allocator);
+    const max_spill_bytes: usize = 2 * 1024 * 1024;
     var total_seen: usize = 0;
     var chunk: [2048]u8 = undefined;
 
@@ -2079,6 +2302,10 @@ fn runShellProcess(
             if (nr > 0) {
                 const slice = chunk[0..@intCast(nr)];
                 total_seen += slice.len;
+                if (full_spill.items.len < max_spill_bytes) {
+                    const take_sp = @min(slice.len, max_spill_bytes - full_spill.items.len);
+                    full_spill.appendSlice(allocator, slice[0..take_sp]) catch {};
+                }
                 if (head.items.len < max_head) {
                     const take_h = @min(slice.len, max_head - head.items.len);
                     try head.appendSlice(allocator, slice[0..take_h]);
@@ -2150,9 +2377,22 @@ fn runShellProcess(
     try final_buf.appendSlice(allocator, head.items);
     if (tail.items.len > max_tail) {
         const skipped = total_seen - head.items.len - max_tail;
-        var mbuf: [96]u8 = undefined;
-        const msg = try std.fmt.bufPrint(&mbuf, "\n... ({d} middle bytes omitted) ...\n", .{skipped});
-        try final_buf.appendSlice(allocator, msg);
+        const seq = g_shell_log_seq.fetchAdd(1, .monotonic);
+        const spill_path = try std.fmt.allocPrint(allocator, "/tmp/airmind_shell_{d}_{d}.log", .{ time(null), seq });
+        defer allocator.free(spill_path);
+        var spilled = false;
+        if (writeWholeFile(io, spill_path, full_spill.items)) |_| {
+            spilled = true;
+        } else |_| {}
+        if (spilled) {
+            const msg = try std.fmt.allocPrint(allocator, "\n... ({d} middle bytes omitted; full output saved to {s} — use read_file or grep_files if needed) ...\n", .{ skipped, spill_path });
+            defer allocator.free(msg);
+            try final_buf.appendSlice(allocator, msg);
+        } else {
+            var mbuf: [96]u8 = undefined;
+            const msg = try std.fmt.bufPrint(&mbuf, "\n... ({d} middle bytes omitted) ...\n", .{skipped});
+            try final_buf.appendSlice(allocator, msg);
+        }
         try final_buf.appendSlice(allocator, tail.items[tail.items.len - max_tail ..]);
     } else if (tail.items.len > 0) {
         try final_buf.appendSlice(allocator, tail.items);
@@ -2336,4 +2576,44 @@ test "P0 agent upgrades: run_shell timeout & cancel, diff preview, edit miss hin
     try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "<attached_file path=\"/tmp/airmind_p0_existing.txt\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "2:    const val = 10;") != null);
     try std.testing.expect(std.mem.indexOf(u8, at_res.prompt, "example.com\">") == null);
+
+    // 8. SKILL.md YAML frontmatter metadata parsing & zero-fork git branch detection
+    const sk_doc = "---\nname: zig-perf\ndescription: Profile and optimize Metal shaders\n---\n# Zig Perf\nStep 1: run --profile\n";
+    const meta = try parseSkillMetadata(allocator, sk_doc, "fallback");
+    defer {
+        allocator.free(meta.name);
+        allocator.free(meta.description);
+    }
+    try std.testing.expectEqualStrings("zig-perf", meta.name);
+    try std.testing.expectEqualStrings("Profile and optimize Metal shaders", meta.description);
+
+    // Running inside AirMind git repo should detect a non-empty branch or SHA
+    const br = detectGitBranch(allocator, io);
+    defer if (br) |b| allocator.free(b);
+    try std.testing.expect(br != null and br.?.len > 0);
+
+    // 9. edit_file replace_all=true replaces every occurrence cleanly
+    const p_rep = "/tmp/airmind_p2_replace_all.txt";
+    try writeWholeFile(io, p_rep, "foo = 1\nbar = foo + foo\n");
+    defer Io.Dir.cwd().deleteFile(io, p_rep) catch {};
+    var ra_res = try executeTool(allocator, io, "edit_file", "{\"path\":\"/tmp/airmind_p2_replace_all.txt\",\"old_string\":\"foo\",\"new_string\":\"baz\",\"replace_all\":true}");
+    defer ra_res.deinit(allocator);
+    try std.testing.expect(ra_res.ok);
+    const ra_txt = try readWholeFile(allocator, io, p_rep, 1024);
+    defer allocator.free(ra_txt);
+    try std.testing.expectEqualStrings("baz = 1\nbar = baz + baz\n", ra_txt);
+
+    // 10. run_shell large output (>16 KiB) spills full log to `/tmp/airmind_shell_*.log`
+    var big_sh = try executeTool(allocator, io, "run_shell", "{\"command\":\"python3 -c 'print(\\\"LINE_\\\" + \\\"x\\\"*200)' && python3 -c 'for i in range(400): print(f\\\"L{i:04d}: \\\" + \\\"a\\\"*60)'\"}");
+    defer big_sh.deinit(allocator);
+    try std.testing.expect(big_sh.ok);
+    const saved_marker = "full output saved to ";
+    const sm_idx = std.mem.indexOf(u8, big_sh.output, saved_marker).?;
+    const path_start = sm_idx + saved_marker.len;
+    const path_end = std.mem.indexOf(u8, big_sh.output[path_start..], " ").? + path_start;
+    const spill_file = big_sh.output[path_start..path_end];
+    defer Io.Dir.cwd().deleteFile(io, spill_file) catch {};
+    const spilled_data = try readWholeFile(allocator, io, spill_file, 1024 * 1024);
+    defer allocator.free(spilled_data);
+    try std.testing.expect(std.mem.indexOf(u8, spilled_data, "L0200:") != null);
 }

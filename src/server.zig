@@ -2626,10 +2626,12 @@ const LiveKeyWatcher = struct {
     paused_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     in_stream_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     details_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    steer_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
 
     fn start(self: *LiveKeyWatcher, initial_details: bool) void {
         self.details_flag.store(initial_details, .release);
+        self.steer_flag.store(false, .release);
         self.stop_flag.store(false, .release);
         self.paused_flag.store(false, .release);
         self.in_stream_flag.store(false, .release);
@@ -2672,6 +2674,12 @@ const LiveKeyWatcher = struct {
                         if (next) "expanded" else "collapsed",
                     });
                 }
+            } else if (ch[0] == 0x09) {
+                // `Tab`: live mid-turn Steering (pause active step cleanly, keep GPU KV cache warm, inject user course-correction!)
+                if (!self.steer_flag.swap(true, .acq_rel)) {
+                    g_repl_interrupted.store(true, .release);
+                    std.debug.print("\r\x1b[K\x1b[38;5;214m[steer: pausing step for live instruction...]\x1b[0m\n", .{});
+                }
             }
         }
     }
@@ -2682,6 +2690,10 @@ const LiveKeyWatcher = struct {
 
     fn desiredDetails(self: *const LiveKeyWatcher) bool {
         return self.details_flag.load(.acquire);
+    }
+
+    fn takeSteer(self: *LiveKeyWatcher) bool {
+        return self.steer_flag.swap(false, .acq_rel);
     }
 
     fn pause(self: *LiveKeyWatcher) void {
@@ -3236,6 +3248,9 @@ pub fn saveSessionJsonl(
         try writeJsonString(w, m.role);
         try w.writeAll(",\"content\":");
         try writeJsonString(w, m.content);
+        if (m.image_pad_count > 1) {
+            try w.print(",\"image_tokens\":{d}", .{m.image_pad_count});
+        }
         if (m.tool_calls.len > 0) {
             try w.writeAll(",\"tool_calls\":[");
             for (m.tool_calls, 0..) |tc, ti| {
@@ -3332,10 +3347,12 @@ pub fn loadSessionJsonl(
                     }
                 }
             }
+            const img_toks: usize = if (obj.get("image_tokens")) |itv| (if (itv == .integer and itv.integer > 0) @intCast(itv.integer) else 0) else 0;
             try history.append(allocator, .{
                 .role = role_static,
                 .content = try allocator.dupe(u8, content_s),
                 .tool_calls = tc_list,
+                .image_pad_count = img_toks,
             });
             msg_count += 1;
         }
@@ -3830,7 +3847,7 @@ pub fn runReplWithOpts(
             \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
             \\{s}Workspace:{s} {s}
             \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-            \\{s}Commands: /agent | /yolo | /think | /power | /undo | /resume | /fork | /compact | /clear | /details | /paste | /stats | /quit (@path attaches file){s}
+            \\{s}Commands: /agent | /yolo | /think | /power | /undo | /resume | /fork | /skills | /compact | /clear | /quit (@path file, Tab: steer, Ctrl-O: details){s}
             \\
         , .{
             th.cyan_b, th.reset, th.dim,
@@ -3902,6 +3919,26 @@ pub fn runReplWithOpts(
             if (trimmed.len == 0) break;
         } else {
             try out.writeAll("\n");
+            // Compact Pi-style status bar (git branch, context usage, thinking effort, power mode, session id)
+            const cur_pos_sb = session.currentPos();
+            const ctx_pct_sb: usize = if (session.max_ctx > 0) (cur_pos_sb * 100) / session.max_ctx else 0;
+            const git_br = agent.detectGitBranch(allocator, io);
+            defer if (git_br) |gb| allocator.free(gb);
+            if (git_br) |gb| {
+                try out.print("{s}── git:{s} · ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · power:{s} · {s} ──{s}\n", .{
+                    th.dim, gb,
+                    @as(f64, @floatFromInt(cur_pos_sb)) / 1000.0,
+                    @as(f64, @floatFromInt(session.max_ctx)) / 1000.0,
+                    ctx_pct_sb, effort.label(), thermal_mode.label(), current_session_id, th.reset,
+                });
+            } else {
+                try out.print("{s}── ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · power:{s} · {s} ──{s}\n", .{
+                    th.dim,
+                    @as(f64, @floatFromInt(cur_pos_sb)) / 1000.0,
+                    @as(f64, @floatFromInt(session.max_ctx)) / 1000.0,
+                    ctx_pct_sb, effort.label(), thermal_mode.label(), current_session_id, th.reset,
+                });
+            }
             try out.flush();
             const has_img_attached = if (builtin.os.tag == .macos) (pending_img != null) else false;
             const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}{s}", .{
@@ -4256,14 +4293,50 @@ pub fn runReplWithOpts(
             try out.flush();
             continue;
         }
+        if (std.mem.eql(u8, trimmed, "/skills")) {
+            const skills = try agent.discoverSkills(allocator, io);
+            defer {
+                for (skills) |*sk| sk.deinit(allocator);
+                allocator.free(skills);
+            }
+            if (skills.len == 0) {
+                try out.print("{s}[skills]{s} No SKILL.md found (checked .airmind/skills/, skills/, ~/.airmind/skills/).\n", .{ th.dim, th.reset });
+            } else {
+                try out.print("{s}[skills]{s} Discovered {d} skill(s):\n", .{ th.cyan_b, th.reset, skills.len });
+                for (skills) |sk| {
+                    try out.print("  {s}{s}{s} — {s} {s}({s}){s}\n", .{ th.teal, sk.name, th.reset, sk.description, th.dim, sk.path, th.reset });
+                }
+                try out.print("{s}Use `/skill <name> <task>` to invoke a skill explicitly (or let the agent load it on demand).{s}\n", .{ th.dim, th.reset });
+            }
+            try out.flush();
+            continue;
+        }
+        var skill_expanded_prompt: ?[]u8 = null;
+        defer if (skill_expanded_prompt) |sp| allocator.free(sp);
+        if (std.mem.startsWith(u8, trimmed, "/skill ")) {
+            const rest = std.mem.trim(u8, trimmed["/skill ".len..], " \t");
+            const sp_idx = std.mem.indexOfAny(u8, rest, " \t");
+            const sk_name = if (sp_idx) |si| rest[0..si] else rest;
+            const sk_task = if (sp_idx) |si| std.mem.trim(u8, rest[si + 1 ..], " \t") else "Follow the skill instructions above and let me know when ready.";
+            if (try agent.loadSkillBody(allocator, io, sk_name)) |body| {
+                defer allocator.free(body);
+                skill_expanded_prompt = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ body, sk_task });
+                try ui_out.print("{s}[skill]{s} Loaded {s}{s}{s}\n", .{ th.cyan_b, th.reset, th.teal, sk_name, th.reset });
+                try ui_out.flush();
+            } else {
+                try out.print("{s}[skill]{s} Skill '{s}' not found. Run `/skills` to list available skills.\n", .{ th.red_b, th.reset, sk_name });
+                try out.flush();
+                continue;
+            }
+        }
         if (std.mem.eql(u8, trimmed, "/help")) {
-            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /power, /undo (revert last turn's file edits), /resume [#|id] (list or switch saved sessions), /fork [title] (branch session keeping GPU cache warm), /compact (LLM semantic summary), /clear (new session), /details (Ctrl-O), /paste (Ctrl-V), /image <path>, @path[:start-end], /stats, /quit\n");
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve), /think, /power, /undo (revert last turn's edits), /resume [#|id], /fork [title], /skills, /skill <name> <task>, /compact (LLM semantic summary), /clear, /details (Ctrl-O), Tab (live mid-turn steer), /paste (Ctrl-V), @path[:start-end], /stats, /quit\n");
             try out.flush();
             continue;
         }
 
         // Multimodal image commands: `/paste [question]`, `/image <path> [question]`, or dragging an image file path directly!
-        var effective_prompt: []const u8 = trimmed;
+        var effective_prompt: []const u8 = skill_expanded_prompt orelse trimmed;
         if (builtin.os.tag == .macos) {
             const is_paste_cmd = std.mem.eql(u8, trimmed, "/paste") or std.mem.startsWith(u8, trimmed, "/paste ");
             const is_image_cmd = std.mem.startsWith(u8, trimmed, "/image ");
@@ -4394,6 +4467,7 @@ pub fn runReplWithOpts(
             try std.fmt.allocPrint(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n{s}", .{at_expanded.prompt})
         else
             try allocator.dupe(u8, at_expanded.prompt);
+        const turn_user_msg_idx = history.items.len;
         try history.append(allocator, .{ .role = "user", .content = user_msg_content });
         last_turn_trace.clearRetainingCapacity();
         turn_screen_buf.clearRetainingCapacity();
@@ -4476,6 +4550,7 @@ pub fn runReplWithOpts(
             } else {
                 prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                 prompt_ids = try session.tok.encode(allocator, prompt_str);
+                try expandHistoricalImagePads(allocator, session.tok, history.items, &prompt_ids, session.max_ctx);
             }
 
             // Hysteresis auto-compaction: trigger at 82% of max_ctx, compact down to <=55% so we don't thrash every turn!
@@ -4492,6 +4567,7 @@ pub fn runReplWithOpts(
                 allocator.free(prompt_ids);
                 prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                 prompt_ids = try session.tok.encode(allocator, prompt_str);
+                try expandHistoricalImagePads(allocator, session.tok, history.items, &prompt_ids, session.max_ctx);
 
                 // Stage 2: drop oldest non-system turns until comfortable (<= low_target = 55% of max_ctx!)
                 var drops: usize = 0;
@@ -4502,6 +4578,7 @@ pub fn runReplWithOpts(
                     allocator.free(prompt_ids);
                     prompt_str = try formatChatPromptWithEffort(allocator, history.items, tools_slice, effort);
                     prompt_ids = try session.tok.encode(allocator, prompt_str);
+                    try expandHistoricalImagePads(allocator, session.tok, history.items, &prompt_ids, session.max_ctx);
                 }
                 if (prompt_ids.len < before_toks) {
                     std.debug.print("\n{s}[airmind-agent] Context auto-compacted: {d} -> {d}/{d} tok{s}\n", .{
@@ -4542,6 +4619,9 @@ pub fn runReplWithOpts(
                         @memcpy(expanded[img_pos + emb.n_tokens ..], prompt_ids[img_pos + 1 ..]);
                         allocator.free(prompt_ids);
                         prompt_ids = expanded;
+                        if (turn_user_msg_idx < history.items.len) {
+                            history.items[turn_user_msg_idx].image_pad_count = emb.n_tokens;
+                        }
                         if (session.gpu_eng) |*gpu| {
                             gpu.setEmbeddingOverride(img_pos, emb.n_tokens, emb.data);
                         }
@@ -4910,14 +4990,15 @@ pub fn runReplWithOpts(
             last_stats = st;
 
             if (std.mem.eql(u8, st.finish_reason, "interrupted") or isReplInterrupted()) {
+                const is_steer = !is_headless and key_watcher.takeSteer();
                 g_repl_interrupted.store(false, .release);
                 if (!in_tool_call and streamed_len < raw_reply.items.len) {
-                    try out.writeAll(raw_reply.items[streamed_len..]);
+                    try ui_out.writeAll(raw_reply.items[streamed_len..]);
                 }
                 const prefill_finished = (session.fed_tokens.items.len >= prompt_ids.len);
                 if (!prefill_finished and session.fed_tokens.items.len == pre_fed_len) {
                     // Interrupted before a single new token entered the GPU: drop unsubmitted user msg & keep 100% cache intact!
-                    if (step_idx == 0 and history.items.len > 1) {
+                    if (!is_steer and step_idx == 0 and history.items.len > 1) {
                         freeChatMessage(allocator, history.pop().?);
                     }
                 } else {
@@ -4931,8 +5012,7 @@ pub fn runReplWithOpts(
                         try allocator.dupe(u8, "[interrupted by user]");
                     try history.append(allocator, .{ .role = "assistant", .content = saved_reply });
 
-                    // Preserve 100% of GPU KV+GDN cache across Ctrl-C!
-                    // Next turn appends a clean closing suffix onto `session.fed_tokens` instead of wiping & re-prefilling history!
+                    // Preserve 100% of GPU KV+GDN cache across Ctrl-C / Tab steer!
                     if (prefill_finished) {
                         synced_hist_len = history.items.len;
                         need_close_assistant = true;
@@ -4943,14 +5023,33 @@ pub fn runReplWithOpts(
                         else
                             "\n[interrupted by user]";
                     } else {
-                        // Mid-prefill interrupt after >=1 chunk: close partial user turn cleanly so prior cache stays valid!
                         synced_hist_len = history.items.len;
                         need_close_assistant = true;
                         interrupt_close_prefix = "\n[interrupted by user]<|im_end|>\n<|im_start|>assistant\n<think></think>\nInterrupted.";
                     }
                 }
-                try out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
-                try out.flush();
+                if (is_steer) {
+                    key_watcher.pause();
+                    defer key_watcher.resumeWatch();
+                    try out.print("\n{s}Steer>{s} ", .{ th.gold_b, th.reset });
+                    try out.flush();
+                    var steer_buf: std.ArrayList(u8) = .empty;
+                    defer steer_buf.deinit(allocator);
+                    const eof_s = try readLineRaw(allocator, stdin, &steer_buf);
+                    const steer_txt = std.mem.trim(u8, steer_buf.items, " \t\r\n");
+                    if (!eof_s and steer_txt.len > 0) {
+                        const steer_msg = try std.fmt.allocPrint(allocator, "[User steering instruction mid-turn]: {s}", .{steer_txt});
+                        try history.append(allocator, .{ .role = "user", .content = steer_msg });
+                        try out.print("{s}[steering applied — continuing on warm KV cache]{s}\n", .{ th.cyan, th.reset });
+                        try out.flush();
+                        continue;
+                    }
+                    try out.print("{s}[steer cancelled — back to prompt]{s}\n", .{ th.dim, th.reset });
+                    try out.flush();
+                    break;
+                }
+                try ui_out.print("\n{s}[interrupted — back to prompt]{s}\n", .{ th.gold_b, th.reset });
+                try ui_out.flush();
                 break;
             }
             // Normal non-interrupted completion clears any prior interrupt closing prefix
@@ -5700,6 +5799,37 @@ pub fn runServe(
 /// - Multiple concurrent sessions: `yieldSlice()` atomically queues at the tail of the FIFO
 ///   ticket line before handing off the GPU so every active browser tab / Claude Code subagent
 ///   gets fair round-robin turns with zero starvation and zero double-unlock risk.
+const WebUndoStore = struct {
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stack: agent.UndoStack = .{},
+
+    fn acquire(self: *WebUndoStore) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn release(self: *WebUndoStore) void {
+        self.locked.store(false, .release);
+    }
+    fn depth(self: *WebUndoStore) usize {
+        self.acquire();
+        defer self.release();
+        return self.stack.turns.items.len;
+    }
+    fn push(self: *WebUndoStore, allocator: Allocator, turn: *agent.TurnUndo) void {
+        self.acquire();
+        defer self.release();
+        self.stack.pushTurn(allocator, turn) catch turn.deinit(allocator);
+    }
+    fn undoLast(self: *WebUndoStore, allocator: Allocator, io: Io) !?[]u8 {
+        self.acquire();
+        defer self.release();
+        return try self.stack.undoLastTurn(allocator, io);
+    }
+};
+
+var g_web_undo = WebUndoStore{};
+
 const GpuLock = struct {
     next_ticket: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     serving_ticket: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -6098,10 +6228,32 @@ fn handleConnection(
         try writeJsonString(jw, base_params.thermal_mode.label());
         try jw.writeAll(",\"thermal\":");
         try writeJsonString(jw, thermalLabel(currentThermalState()));
-        try jw.print(",\"low_power\":{s},\"streaming\":{s}}}", .{
+        try jw.print(",\"low_power\":{s},\"streaming\":{s},\"undo_depth\":{d}}}", .{
             if (currentLowPowerMode()) "true" else "false",
             if (session.isStreamingMode()) "true" else "false",
+            g_web_undo.depth(),
         });
+        try sendJsonResponse(w, "200 OK", aw.written());
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/undo")) {
+        const summary_opt = g_web_undo.undoLast(allocator, io) catch |err| {
+            const em = try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\",\"undo_depth\":{d}}}", .{ @errorName(err), g_web_undo.depth() });
+            defer allocator.free(em);
+            try sendJsonResponse(w, "500 Internal Server Error", em);
+            return;
+        };
+        defer if (summary_opt) |s| allocator.free(s);
+        var aw: Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        if (summary_opt) |s| {
+            try aw.writer.writeAll("{\"ok\":true,\"summary\":");
+            try writeJsonString(&aw.writer, s);
+            try aw.writer.print(",\"undo_depth\":{d}}}", .{g_web_undo.depth()});
+        } else {
+            try aw.writer.writeAll("{\"ok\":false,\"summary\":\"Nothing to undo.\",\"undo_depth\":0}");
+        }
         try sendJsonResponse(w, "200 OK", aw.written());
         return;
     }
@@ -7743,6 +7895,8 @@ fn handleWebAgent(
     };
 
     const initial_msgs_len = msgs.items.len;
+    var web_turn_undo = agent.TurnUndo{};
+    defer g_web_undo.push(allocator, &web_turn_undo);
     var step_i: usize = 0;
     while (step_i < max_steps) : (step_i += 1) {
         const fitted = try fitHttpChatPromptToCtxWithEffort(allocator, session.tok, msgs.items, tools_slice, effort, session.max_ctx);
@@ -7909,6 +8063,8 @@ fn handleWebAgent(
             var tool_ok = false;
             var tool_summary: []u8 = undefined;
             var tool_output: []u8 = undefined;
+            var tool_diff: ?[]u8 = null;
+            defer if (tool_diff) |td| allocator.free(td);
 
             if (agent.isMutatingTool(tc.name) and !allow_write) {
                 tool_ok = false;
@@ -7919,7 +8075,12 @@ fn handleWebAgent(
                     .{tc.name},
                 );
             } else {
-                const res = try agent.executeTool(allocator, io, tc.name, tc.arguments_json);
+                if (std.mem.eql(u8, tc.name, "edit_file") or std.mem.eql(u8, tc.name, "write_file")) {
+                    tool_diff = agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, .{}) catch null;
+                }
+                const res = try agent.executeToolWithOpts(allocator, io, tc.name, tc.arguments_json, .{
+                    .undo_turn = &web_turn_undo,
+                });
                 tool_ok = res.ok;
                 tool_summary = res.summary;
                 tool_output = res.output;
@@ -7937,6 +8098,11 @@ fn handleWebAgent(
             try writeJsonString(w, tool_summary);
             try w.writeAll(",\"output\":");
             try writeJsonString(w, tool_output[0..out_cap]);
+            if (tool_diff) |td| {
+                const diff_cap = validUtf8PrefixLen(td[0..@min(td.len, 4000)]);
+                try w.writeAll(",\"diff\":");
+                try writeJsonString(w, td[0..diff_cap]);
+            }
             try w.writeAll("}\n\n");
             try w.flush();
 
@@ -8029,8 +8195,9 @@ fn handleWebAgent(
     const pre_tps = if (total_prefill_ms > 0) @as(f64, @floatFromInt(total_prefill)) / (total_prefill_ms / 1000.0) else 0.0;
     const dec_tps = if (total_decode_ms > 0) @as(f64, @floatFromInt(total_completion)) / (total_decode_ms / 1000.0) else 0.0;
     const cur_ts = @max(peak_thermal, currentThermalState());
+    const undo_depth_now = g_web_undo.depth() + @as(usize, if (web_turn_undo.entries.items.len > 0) 1 else 0);
     try w.print(
-        "event: stats\ndata: {{\"cached\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"completion_tokens\":{d},\"decode_tps\":{d:.1},\"spec_accepted\":{d},\"ctx_used\":{d},\"max_ctx\":{d},\"tools_run\":{d},\"thermal\":\"{s}\",\"thermal_paced\":{s},\"low_power\":{s}}}\n\n" ++
+        "event: stats\ndata: {{\"cached\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"completion_tokens\":{d},\"decode_tps\":{d:.1},\"spec_accepted\":{d},\"ctx_used\":{d},\"max_ctx\":{d},\"tools_run\":{d},\"thermal\":\"{s}\",\"thermal_paced\":{s},\"low_power\":{s},\"undo_depth\":{d}}}\n\n" ++
             "event: done\ndata: {{\"finish_reason\":\"{s}\"}}\n\n",
         .{
             total_cached,
@@ -8045,6 +8212,7 @@ fn handleWebAgent(
             thermalLabel(cur_ts),
             if (any_thermal_paced) "true" else "false",
             if (currentLowPowerMode()) "true" else "false",
+            undo_depth_now,
             last_finish,
         },
     );

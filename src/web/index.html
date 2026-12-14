@@ -313,6 +313,22 @@
   .trace-tool .tl-ok { color: var(--ok); }
   .trace-tool .tl-err { color: var(--danger); }
   .trace-tool .tl-out { color: var(--ink-3); font-size: 10.8px; white-space: pre-wrap; max-height: 90px; overflow-y: auto; }
+  .trace-tool .tl-diff {
+    margin-top: 4px; padding: 6px 8px; border-radius: 6px; background: var(--code-bg);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 10.8px; line-height: 1.45;
+    max-height: 220px; overflow: auto; white-space: pre;
+  }
+  .tl-diff .dl-h { color: var(--accent); font-weight: 500; }
+  .tl-diff .dl-add { display: block; background: rgba(48, 209, 88, 0.13); color: var(--ok); }
+  .tl-diff .dl-del { display: block; background: rgba(255, 69, 58, 0.13); color: var(--danger); }
+  .tl-diff .dl-ctx { display: block; color: var(--ink-3); }
+  .undo-pill {
+    display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px;
+    border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface);
+    color: var(--ink-2); font-size: 11.5px; font-weight: 500; cursor: pointer; transition: all 0.14s;
+  }
+  .undo-pill:hover { color: var(--ink); border-color: var(--accent); }
+  .undo-pill.hidden { display: none; }
 
   /* Markdown Prose */
   .prose { font-size: 14.5px; line-height: 1.72; color: var(--ink); word-break: break-word; }
@@ -469,6 +485,7 @@
     </div>
 
     <div class="h-right">
+      <button class="undo-pill hidden" id="undoPill" onclick="triggerUndo()" title="Revert last AI file edit turn (/undo)">↺ Undo <span id="undoCount"></span></button>
       <span class="thermal-pill" id="thermalPill" onclick="cyclePower()" style="cursor:pointer" title="Click to toggle Power Mode (Auto / Max)"><span class="thermal-dot"></span><span id="thermalText">warm</span></span>
       <div class="telemetry" title="Real-time Apple Metal decode speed">
         <svg class="spark" viewBox="0 0 46 14"><path id="sparkPath" d="M1 12 L45 12"/></svg>
@@ -1138,6 +1155,7 @@ function renderTurnEl(turn, idx) {
       (turn.tools || []).map(tl =>
         `<div class="trace-tool"><div class="tl-head"><span><span class="${tl.pending ? '' : (tl.ok ? 'tl-ok' : 'tl-err')}">${tl.pending ? '⋯' : (tl.ok ? '✓' : '✕')}</span> <b>${esc(tl.name)}</b> ${esc(tl.preview || '')}</span>` +
         `<span style="color:var(--ink-3)">${tl.pending ? 'running' : (tl.summary || (tl.ms + 'ms'))}</span></div>` +
+        (tl.diff ? renderDiffBlock(tl.diff) : '') +
         (tl.output ? `<div class="tl-out">${esc(tl.output)}</div>` : '') +
         `</div>`
       ).join('') +
@@ -1436,8 +1454,9 @@ async function submitFrom(which) {
             const tl = turn.tools[turn.tools.length - 1];
             if (tl && tl.name === d.name && tl.pending) {
               tl.pending = false; tl.ok = d.ok; tl.summary = d.summary; tl.output = d.output; tl.ms = d.ms;
+              if (d.diff) tl.diff = d.diff;
             } else {
-              turn.tools.push({ name: d.name, pending: false, ok: d.ok, summary: d.summary, output: d.output, ms: d.ms });
+              turn.tools.push({ name: d.name, pending: false, ok: d.ok, summary: d.summary, output: d.output, diff: d.diff || '', ms: d.ms });
             }
             turn.statusText = 'Synthesizing answer...';
             scheduleRender(true);
@@ -1453,6 +1472,7 @@ async function submitFrom(which) {
             turn.stats = d;
             if (d.thermal) state.thermal = d.thermal;
             if (typeof d.low_power === 'boolean') state.lowPower = d.low_power;
+            if (typeof d.undo_depth === 'number') updateUndoPill(d.undo_depth);
             updateOptLabels();
             if (d.decode_tps > 0) pushTps(d.decode_tps);
             $('dCtx').textContent = `${fmtK(d.ctx_used)} / ${fmtK(d.max_ctx)}`;
@@ -1479,12 +1499,53 @@ async function submitFrom(which) {
   }
 }
 
+function renderDiffBlock(raw) {
+  const lines = String(raw || '').split('\n');
+  const html = lines.map(ln => {
+    if (!ln) return '';
+    if (ln.trimStart().startsWith('@@')) return `<span class="dl-h">${esc(ln)}</span>`;
+    if (/^\s*\d+\s*\+\s/.test(ln) || ln.startsWith('+')) return `<span class="dl-add">${esc(ln)}</span>`;
+    if (/^\s*\d+\s*-\s/.test(ln) || ln.startsWith('-')) return `<span class="dl-del">${esc(ln)}</span>`;
+    return `<span class="dl-ctx">${esc(ln)}</span>`;
+  }).filter(Boolean).join('');
+  return html ? `<div class="tl-diff">${html}</div>` : '';
+}
+
+function updateUndoPill(depth) {
+  const pill = $('undoPill');
+  const cnt = $('undoCount');
+  if (!pill) return;
+  const n = Number(depth || 0);
+  if (n > 0) {
+    pill.classList.remove('hidden');
+    if (cnt) cnt.textContent = `(${n})`;
+  } else {
+    pill.classList.add('hidden');
+  }
+}
+
+async function triggerUndo() {
+  try {
+    const r = await fetch('/api/undo', { method: 'POST' });
+    const d = await r.json();
+    updateUndoPill(d.undo_depth || 0);
+    if (d.ok) {
+      alert('Reverted last AI file edit turn:\n' + (d.summary || ''));
+    } else {
+      alert(d.summary || d.error || 'Nothing to undo.');
+    }
+  } catch (e) {
+    alert('Undo failed: ' + e.message);
+  }
+}
+
 async function fetchStatus() {
   try {
     const r = await fetch('/api/status');
     if (!r.ok) return;
     const s = await r.json();
     state.status = s;
+    if (typeof s.undo_depth === 'number') updateUndoPill(s.undo_depth);
     if (s.default_think) state.think = s.default_think;
     if (s.default_power === 'max') {
       state.power = 'max';

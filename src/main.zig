@@ -1339,6 +1339,10 @@ pub fn main(init: std.process.Init) !u8 {
         var agent_mode = !is_serve;
         var yolo_mode = false;
         var thermal_mode: airmind.server.ThermalMode = .auto;
+        var resume_latest = false;
+        var resume_id: ?[]const u8 = null;
+        var headless_prompt: ?[]const u8 = null;
+        var max_tool_steps: usize = 40;
 
         var i: usize = arg_start;
         while (i < args.len) : (i += 1) {
@@ -1432,6 +1436,20 @@ pub fn main(init: std.process.Init) !u8 {
                 agent_mode = false;
             } else if (std.mem.eql(u8, a, "--yolo")) {
                 yolo_mode = true;
+            } else if (std.mem.eql(u8, a, "--continue")) {
+                resume_latest = true;
+            } else if (std.mem.eql(u8, a, "--resume")) {
+                if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+                    i += 1;
+                    resume_id = args[i];
+                } else {
+                    resume_latest = true;
+                }
+            } else if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--prompt")) {
+                headless_prompt = requireArgValue(args, &i, a) orelse return 2;
+            } else if (std.mem.eql(u8, a, "--max-steps")) {
+                const v = requireArgValue(args, &i, a) orelse return 2;
+                max_tool_steps = @max(@as(usize, 1), parseIntFlag(usize, a, v) orelse return 2);
             } else if (std.mem.eql(u8, a, "--no-warmup")) {
                 do_warmup = false;
             } else if (std.mem.eql(u8, a, "--cache-mb")) {
@@ -1638,7 +1656,12 @@ pub fn main(init: std.process.Init) !u8 {
             }
             try airmind.server.runServeWithOptions(gpa, io, &session, host, port, serve_params, effort == .off, model_name, is_ui);
         } else {
-            try airmind.server.runRepl(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp);
+            try airmind.server.runReplWithOpts(gpa, io, &session, out, params, effort, system_prompt, agent_mode, yolo_mode, model_fp, .{
+                .resume_latest = resume_latest,
+                .resume_id = resume_id,
+                .headless_prompt = headless_prompt,
+                .max_tool_steps = max_tool_steps,
+            });
         }
         return 0;
     }
@@ -1678,6 +1701,8 @@ fn printUsage(out: *Io.Writer) !void {
         \\
         \\Usage (auto-detects Apple Silicon RAM/P-cores and ./models or ~/.airmind/models shards):
         \\  airmind [options]                     Launch built-in local coding agent directly (default!)
+        \\  airmind -p "<task>" [--yolo]          Headless single-shot coding agent (progress on stderr, clean answer on stdout)
+        \\  airmind --continue / --resume [id]    Resume the last (or named) saved session for the current workspace
         \\  airmind setup [--gsq|--iq2|--iq4|--dry-run] Download optimal Qwen4-35B-A3B shards for this Mac into ~/.airmind/models
         \\  airmind agent / repl [options]        Same as bare `airmind` (interactive agent REPL)
         \\  airmind ui    [--port 8080] [options] Launch local Web UI in browser (zero-dep embedded HTML + Agent)
@@ -1697,7 +1722,11 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --think/--no-think Toggle full Qwen4 <think> reasoning on/off
         \\  --deep            Enable 512-token bounded high-effort <think> reasoning mode
         \\  --agent/--no-agent Toggle built-in agent tools in repl (default: on in repl/agent)
-        \\  --yolo            Auto-approve mutating tools (write_file/edit_file/run_shell) in repl
+        \\  --yolo            Auto-approve mutating tools (write_file/edit_file/run_shell) in repl / -p mode
+        \\  -p, --prompt <S>  Run one headless agent turn and print only the final answer to stdout
+        \\  --continue        Resume the latest saved session in this workspace (~/.airmind/sessions/)
+        \\  --resume [id]     Resume a specific session ID (or latest if omitted)
+        \\  --max-steps <N>   Max tool-calling steps per turn (default: 40)
         \\  --think-budget <N> Cap <think> reasoning tokens before cleanly closing </think>
         \\  --min-p <f>       Min-P sampling noise filter (auto: 0.05)
         \\  --repeat-penalty <f> Sliding-window repetition penalty (auto: 1.05 on IQ2, 1.02 on IQ4)

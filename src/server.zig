@@ -3130,6 +3130,481 @@ fn readLineInteractive(
     }
 }
 
+pub const ReplOpts = struct {
+    resume_latest: bool = false,
+    resume_id: ?[]const u8 = null,
+    headless_prompt: ?[]const u8 = null,
+    max_tool_steps: usize = 40,
+};
+
+pub const SessionSummary = struct {
+    id: []u8,
+    file_path: []u8,
+    title: []u8,
+    created_ts: i64,
+    msg_count: usize,
+
+    pub fn deinit(self: *const SessionSummary, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.file_path);
+        allocator.free(self.title);
+    }
+};
+
+pub fn sessionDirForCwd(allocator: Allocator, cwd: []const u8) ![]u8 {
+    var h = std.hash.Fnv1a_64.init();
+    h.update(cwd);
+    const hash_v = h.final();
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.sliceTo(home_c, 0);
+        if (home.len > 0) {
+            return std.fmt.allocPrint(allocator, "{s}/.airmind/sessions/{x:0>16}", .{ home, hash_v });
+        }
+    }
+    return std.fmt.allocPrint(allocator, "/tmp/.airmind_sessions/{x:0>16}", .{hash_v});
+}
+
+fn generateSessionId(allocator: Allocator, ts: i64, salt: u64) ![]u8 {
+    var h = std.hash.Fnv1a_64.init();
+    h.update(std.mem.asBytes(&ts));
+    h.update(std.mem.asBytes(&salt));
+    const tag: u16 = @truncate(h.final());
+    return std.fmt.allocPrint(allocator, "{d}-{x:0>4}", .{ ts, tag });
+}
+
+fn extractSessionTitle(allocator: Allocator, history: []const ChatMessage, override_title: ?[]const u8) ![]u8 {
+    if (override_title) |ov| {
+        const t = std.mem.trim(u8, ov, " \t\r\n");
+        if (t.len > 0) {
+            const cap = validUtf8PrefixLen(t[0..@min(t.len, 72)]);
+            return allocator.dupe(u8, t[0..cap]);
+        }
+    }
+    for (history) |m| {
+        if (!std.mem.eql(u8, m.role, "user")) continue;
+        // Strip appended `<attached_file ...>` blocks when forming short session title
+        const raw = if (std.mem.indexOf(u8, m.content, "\n\n<attached_file ")) |ai| m.content[0..ai] else m.content;
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (t.len == 0) continue;
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(allocator);
+        for (t) |ch| {
+            if (clean.items.len >= 72) break;
+            try clean.append(allocator, if (ch == '\n' or ch == '\r' or ch == '\t') ' ' else ch);
+        }
+        const safe = validUtf8PrefixLen(clean.items);
+        return allocator.dupe(u8, clean.items[0..safe]);
+    }
+    return allocator.dupe(u8, "(untitled session)");
+}
+
+/// Persist all non-system messages in `history` to `<dir_path>/<session_id>.jsonl`.
+pub fn saveSessionJsonl(
+    allocator: Allocator,
+    io: Io,
+    dir_path: []const u8,
+    session_id: []const u8,
+    cwd: []const u8,
+    created_ts: i64,
+    history: []const ChatMessage,
+    override_title: ?[]const u8,
+) !void {
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+    const file_path = try std.fmt.allocPrint(allocator, "{s}/{s}.jsonl", .{ dir_path, session_id });
+    defer allocator.free(file_path);
+
+    const title = try extractSessionTitle(allocator, history, override_title);
+    defer allocator.free(title);
+
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    // Line 1: session metadata
+    try w.writeAll("{\"type\":\"meta\",\"v\":1,\"id\":");
+    try writeJsonString(w, session_id);
+    try w.writeAll(",\"cwd\":");
+    try writeJsonString(w, cwd);
+    try w.print(",\"created\":{d},\"title\":", .{created_ts});
+    try writeJsonString(w, title);
+    try w.writeAll("}\n");
+
+    // Lines 2+: conversation messages (skipping system prompt so fresh AGENTS.md is always injected on resume)
+    for (history) |m| {
+        if (std.mem.eql(u8, m.role, "system")) continue;
+        try w.writeAll("{\"type\":\"msg\",\"role\":");
+        try writeJsonString(w, m.role);
+        try w.writeAll(",\"content\":");
+        try writeJsonString(w, m.content);
+        if (m.tool_calls.len > 0) {
+            try w.writeAll(",\"tool_calls\":[");
+            for (m.tool_calls, 0..) |tc, ti| {
+                if (ti > 0) try w.writeAll(",");
+                try w.writeAll("{\"name\":");
+                try writeJsonString(w, tc.name);
+                try w.writeAll(",\"arguments_json\":");
+                try writeJsonString(w, tc.arguments_json);
+                try w.writeAll("}");
+            }
+            try w.writeAll("]");
+        }
+        try w.writeAll("}\n");
+    }
+
+    var file = try Io.Dir.cwd().createFile(io, file_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, aw.written());
+}
+
+/// Load a saved JSONL session file and append its messages onto `history` (preserving tool_calls!).
+pub fn loadSessionJsonl(
+    allocator: Allocator,
+    io: Io,
+    file_path: []const u8,
+    history: *std.ArrayList(ChatMessage),
+) !SessionSummary {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(raw);
+
+    var id: []u8 = try allocator.dupe(u8, std.fs.path.stem(file_path));
+    errdefer allocator.free(id);
+    var title: []u8 = try allocator.dupe(u8, "(untitled session)");
+    errdefer allocator.free(title);
+    var created_ts: i64 = 0;
+    var msg_count: usize = 0;
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const typ = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+
+        if (std.mem.eql(u8, typ, "meta")) {
+            if (obj.get("id")) |iv| if (iv == .string and iv.string.len > 0) {
+                allocator.free(id);
+                id = try allocator.dupe(u8, iv.string);
+            };
+            if (obj.get("title")) |tv| if (tv == .string and tv.string.len > 0) {
+                allocator.free(title);
+                title = try allocator.dupe(u8, tv.string);
+            };
+            if (obj.get("created")) |cv| if (cv == .integer) {
+                created_ts = cv.integer;
+            };
+        } else if (std.mem.eql(u8, typ, "msg")) {
+            const role_s = if (obj.get("role")) |rv| (if (rv == .string) rv.string else "") else "";
+            const content_s = if (obj.get("content")) |cv| (if (cv == .string) cv.string else "") else "";
+            const role_static: []const u8 = if (std.mem.eql(u8, role_s, "user"))
+                "user"
+            else if (std.mem.eql(u8, role_s, "assistant"))
+                "assistant"
+            else if (std.mem.eql(u8, role_s, "tool"))
+                "tool"
+            else
+                continue;
+
+            var tc_list: []ToolCallMsg = &.{};
+            if (obj.get("tool_calls")) |tcv| {
+                if (tcv == .array and tcv.array.items.len > 0) {
+                    var arr = try allocator.alloc(ToolCallMsg, tcv.array.items.len);
+                    var n_ok: usize = 0;
+                    for (tcv.array.items) |item| {
+                        if (item != .object) continue;
+                        const nm = if (item.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                        const ag = if (item.object.get("arguments_json")) |av| (if (av == .string) av.string else "{}") else "{}";
+                        if (nm.len == 0) continue;
+                        arr[n_ok] = .{
+                            .name = try allocator.dupe(u8, nm),
+                            .arguments_json = try allocator.dupe(u8, ag),
+                        };
+                        n_ok += 1;
+                    }
+                    if (n_ok == arr.len) {
+                        tc_list = arr;
+                    } else if (n_ok > 0) {
+                        tc_list = try allocator.realloc(arr, n_ok);
+                    } else {
+                        allocator.free(arr);
+                    }
+                }
+            }
+            try history.append(allocator, .{
+                .role = role_static,
+                .content = try allocator.dupe(u8, content_s),
+                .tool_calls = tc_list,
+            });
+            msg_count += 1;
+        }
+    }
+
+    return .{
+        .id = id,
+        .file_path = try allocator.dupe(u8, file_path),
+        .title = title,
+        .created_ts = created_ts,
+        .msg_count = msg_count,
+    };
+}
+
+/// List saved sessions in `dir_path`, sorted newest-first.
+pub fn listSessionsForDir(allocator: Allocator, io: Io, dir_path: []const u8) ![]SessionSummary {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return try allocator.alloc(SessionSummary, 0);
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+        try names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    // Descending sort by `<ts>-<hex>.jsonl` filename puts newest sessions first
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn cmp(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, b, a) == .lt;
+        }
+    }.cmp);
+
+    var res: std.ArrayList(SessionSummary) = .empty;
+    errdefer {
+        for (res.items) |*s| s.deinit(allocator);
+        res.deinit(allocator);
+    }
+    const max_scan = @min(names.items.len, 30);
+    for (names.items[0..max_scan]) |fname| {
+        const fpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, fname });
+        errdefer allocator.free(fpath);
+        const raw = Io.Dir.cwd().readFileAlloc(io, fpath, allocator, .limited(16 * 1024 * 1024)) catch {
+            allocator.free(fpath);
+            continue;
+        };
+        defer allocator.free(raw);
+
+        var id: []u8 = try allocator.dupe(u8, std.fs.path.stem(fname));
+        var title: []u8 = try allocator.dupe(u8, "(untitled session)");
+        var created_ts: i64 = 0;
+        var msg_count: usize = 0;
+        var line_it = std.mem.splitScalar(u8, raw, '\n');
+        var line_no: usize = 0;
+        while (line_it.next()) |lr| {
+            const line = std.mem.trim(u8, lr, " \t\r");
+            if (line.len == 0) continue;
+            if (line_no == 0) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, line, .{})) |p| {
+                    defer p.deinit();
+                    if (p.value == .object) {
+                        if (p.value.object.get("id")) |iv| if (iv == .string and iv.string.len > 0) {
+                            allocator.free(id);
+                            id = try allocator.dupe(u8, iv.string);
+                        };
+                        if (p.value.object.get("title")) |tv| if (tv == .string and tv.string.len > 0) {
+                            allocator.free(title);
+                            title = try allocator.dupe(u8, tv.string);
+                        };
+                        if (p.value.object.get("created")) |cv| if (cv == .integer) {
+                            created_ts = cv.integer;
+                        };
+                    }
+                } else |_| {}
+            } else if (std.mem.indexOf(u8, line, "\"type\":\"msg\"") != null) {
+                msg_count += 1;
+            }
+            line_no += 1;
+        }
+        try res.append(allocator, .{
+            .id = id,
+            .file_path = fpath,
+            .title = title,
+            .created_ts = created_ts,
+            .msg_count = msg_count,
+        });
+    }
+    return try res.toOwnedSlice(allocator);
+}
+
+const SemanticCompactResult = struct {
+    compacted_msgs: usize,
+    kept_msgs: usize,
+    freed_bytes: usize,
+    summary_preview: []u8,
+    used_llm: bool,
+
+    fn deinit(self: *SemanticCompactResult, allocator: Allocator) void {
+        allocator.free(self.summary_preview);
+    }
+};
+
+/// Real LLM-backed semantic compaction (Pi-style): summarizes older conversation turns via the local
+/// Qwen4 model while keeping the most recent 4 messages verbatim, preserving file paths, edits, and decisions.
+/// Falls back cleanly to mechanical compaction if history is short or generation yields empty text.
+fn semanticCompactHistory(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    history: *std.ArrayList(ChatMessage),
+    base_params: GenParams,
+) !SemanticCompactResult {
+    const start_idx: usize = if (history.items.len > 0 and std.mem.eql(u8, history.items[0].role, "system")) 1 else 0;
+    const conv_len = history.items.len - start_idx;
+    if (conv_len <= 5) {
+        const freed = try compactHistoryStage(allocator, history, true);
+        session.reset();
+        return .{
+            .compacted_msgs = 0,
+            .kept_msgs = history.items.len,
+            .freed_bytes = freed,
+            .summary_preview = try allocator.dupe(u8, ""),
+            .used_llm = false,
+        };
+    }
+
+    // Keep the most recent 4 messages verbatim (never starting on an orphaned `role: "tool"` message)
+    var split_idx: usize = history.items.len - 4;
+    while (split_idx > start_idx + 1 and std.mem.eql(u8, history.items[split_idx].role, "tool")) {
+        split_idx -= 1;
+    }
+    if (split_idx <= start_idx + 1) {
+        const freed = try compactHistoryStage(allocator, history, true);
+        session.reset();
+        return .{
+            .compacted_msgs = 0,
+            .kept_msgs = history.items.len,
+            .freed_bytes = freed,
+            .summary_preview = try allocator.dupe(u8, ""),
+            .used_llm = false,
+        };
+    }
+
+    // Build bounded transcript (<= 14 KiB) of `history[start_idx..split_idx]`
+    var old_bytes: usize = 0;
+    var transcript: std.ArrayList(u8) = .empty;
+    defer transcript.deinit(allocator);
+    const max_transcript_bytes: usize = 14 * 1024;
+    for (history.items[start_idx..split_idx]) |m| {
+        old_bytes += m.content.len;
+        if (transcript.items.len >= max_transcript_bytes) continue;
+        try transcript.appendSlice(allocator, "[");
+        try transcript.appendSlice(allocator, m.role);
+        try transcript.appendSlice(allocator, "] ");
+        const cap_m = validUtf8PrefixLen(m.content[0..@min(m.content.len, 900)]);
+        try transcript.appendSlice(allocator, m.content[0..cap_m]);
+        if (cap_m < m.content.len) try transcript.appendSlice(allocator, " ...[truncated]");
+        for (m.tool_calls) |tc| {
+            old_bytes += tc.arguments_json.len;
+            const cap_a = validUtf8PrefixLen(tc.arguments_json[0..@min(tc.arguments_json.len, 200)]);
+            try transcript.appendSlice(allocator, "\n  tool_call: ");
+            try transcript.appendSlice(allocator, tc.name);
+            try transcript.appendSlice(allocator, "(");
+            try transcript.appendSlice(allocator, tc.arguments_json[0..cap_a]);
+            try transcript.appendSlice(allocator, ")");
+        }
+        try transcript.append(allocator, '\n');
+    }
+
+    const comp_prompt_user = try std.fmt.allocPrint(allocator,
+        \\Summarize the conversation transcript below into a compact structured handoff note so work can continue without losing context.
+        \\Include exact bullet sections:
+        \\1. Goal & User Requests
+        \\2. Files Read / Modified (exact paths & key symbols)
+        \\3. Key Findings, Fixes & Decisions
+        \\4. Current Status & Next Steps
+        \\Keep it factual, concise (under 300 words), and in the same language as the user.
+        \\
+        \\--- TRANSCRIPT ---
+        \\{s}
+    , .{transcript.items});
+    defer allocator.free(comp_prompt_user);
+
+    const comp_msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "You are a precise technical summarizer for a coding agent." },
+        .{ .role = "user", .content = comp_prompt_user },
+    };
+    const comp_prompt = try formatChatPromptWithEffort(allocator, &comp_msgs, &.{}, .off);
+    defer allocator.free(comp_prompt);
+    const comp_ids = try session.tok.encode(allocator, comp_prompt);
+    defer allocator.free(comp_ids);
+
+    // Run local model on clean state to produce semantic summary
+    session.reset();
+    var comp_params = base_params;
+    comp_params.max_tokens = 640;
+    comp_params.temperature = 0.0;
+    comp_params.repeat_penalty = 1.05;
+    comp_params.think_budget = 0;
+
+    var summary_raw: std.ArrayList(u8) = .empty;
+    defer summary_raw.deinit(allocator);
+    const CompCb = struct {
+        alloc: Allocator,
+        buf: *std.ArrayList(u8),
+        fn onChunk(ctx: @This(), chunk: []const u8) !void {
+            try ctx.buf.appendSlice(ctx.alloc, chunk);
+        }
+    };
+    _ = session.generate(io, comp_ids, comp_params, CompCb{ .alloc = allocator, .buf = &summary_raw }, CompCb.onChunk) catch {
+        const freed = try compactHistoryStage(allocator, history, true);
+        session.reset();
+        return .{
+            .compacted_msgs = 0,
+            .kept_msgs = history.items.len,
+            .freed_bytes = freed,
+            .summary_preview = try allocator.dupe(u8, ""),
+            .used_llm = false,
+        };
+    };
+    session.reset();
+
+    const split_s = splitThinkReply(summary_raw.items, false);
+    const clean_summary = std.mem.trim(u8, split_s.visible, " \t\r\n");
+    if (clean_summary.len < 16) {
+        const freed = try compactHistoryStage(allocator, history, true);
+        return .{
+            .compacted_msgs = 0,
+            .kept_msgs = history.items.len,
+            .freed_bytes = freed,
+            .summary_preview = try allocator.dupe(u8, ""),
+            .used_llm = false,
+        };
+    }
+
+    const n_compacted = split_idx - start_idx;
+    const summary_msg = try std.fmt.allocPrint(allocator, "[Compacted conversation summary covering {d} earlier messages]\n{s}", .{ n_compacted, clean_summary });
+    errdefer allocator.free(summary_msg);
+    const ack_msg = try allocator.dupe(u8, "Understood. I have the compacted context summary and will continue seamlessly from here.");
+    errdefer allocator.free(ack_msg);
+
+    // Rebuild history: [system?] + [summary user, ack assistant] + verbatim tail [split_idx..]
+    var new_hist: std.ArrayList(ChatMessage) = .empty;
+    errdefer new_hist.deinit(allocator);
+    if (start_idx == 1) try new_hist.append(allocator, history.items[0]);
+    try new_hist.append(allocator, .{ .role = "user", .content = summary_msg });
+    try new_hist.append(allocator, .{ .role = "assistant", .content = ack_msg });
+    for (history.items[split_idx..]) |m| try new_hist.append(allocator, m);
+
+    for (history.items[start_idx..split_idx]) |m| freeChatMessage(allocator, m);
+    history.deinit(allocator);
+    history.* = new_hist;
+
+    const new_bytes = summary_msg.len + ack_msg.len;
+    const freed_bytes = if (old_bytes > new_bytes) old_bytes - new_bytes else 0;
+    const prev_cap = validUtf8PrefixLen(clean_summary[0..@min(clean_summary.len, 240)]);
+    return .{
+        .compacted_msgs = n_compacted,
+        .kept_msgs = history.items.len,
+        .freed_bytes = freed_bytes,
+        .summary_preview = try allocator.dupe(u8, clean_summary[0..prev_cap]),
+        .used_llm = true,
+    };
+}
+
 pub fn runRepl(
     allocator: Allocator,
     io: Io,
@@ -3142,6 +3617,27 @@ pub fn runRepl(
     initial_yolo: bool,
     model_fp: u64,
 ) !void {
+    return runReplWithOpts(allocator, io, session, out, base_params, initial_effort, system_prompt, initial_agent_mode, initial_yolo, model_fp, .{});
+}
+
+pub fn runReplWithOpts(
+    allocator: Allocator,
+    io: Io,
+    session: *Session,
+    out: *Io.Writer,
+    base_params: GenParams,
+    initial_effort: ReasoningEffort,
+    system_prompt: ?[]const u8,
+    initial_agent_mode: bool,
+    initial_yolo: bool,
+    model_fp: u64,
+    opts: ReplOpts,
+) !void {
+    const is_headless = (opts.headless_prompt != null);
+    var err_buf: [4096]u8 = undefined;
+    var stderr_writer_impl: Io.File.Writer = .init(.stderr(), io, &err_buf);
+    // In headless `-p` mode: all banners/tools/diffs/stats go to `stderr` so `stdout` is 100% clean final text!
+    const ui_out: *Io.Writer = if (is_headless) &stderr_writer_impl.interface else out;
     var effort = initial_effort;
     var agent_mode = initial_agent_mode;
     var yolo_mode = initial_yolo;
@@ -3216,31 +3712,80 @@ pub fn runRepl(
         }
     }
 
-    const th = agent.Theme.detect(1);
+    const th = agent.Theme.detect(if (is_headless) 2 else 1);
     var cwd_buf: [512]u8 = undefined;
     const cwd_str = agent.getCwdBuf(&cwd_buf);
-    try out.print(
-        \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
-        \\{s}Workspace:{s} {s}
-        \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
-        \\{s}Commands: /agent | /yolo | /think | /power | /undo | /details | /paste | /image <path> | /compact | /clear | /stats | /quit (@path attaches file, Ctrl-O: details){s}
-        \\
-    , .{
-        th.cyan_b, th.reset, th.dim,
-        if (session.use_gpu) "metal" else "cpu",
-        session.max_ctx,
-        effort.label(),
-        if (agent_mode) "on" else "off",
-        if (yolo_mode) "on" else "off",
-        th.reset,
-        th.dim, th.reset, cwd_str,
-        th.dim, th.reset, th.blue, th.reset, th.dim, th.reset, th.gold_b, th.reset, th.dim, th.reset,
-        th.dim, th.reset,
-    });
-    if (loaded_docs_str.len > 0) {
-        try out.print("{s}Instructions:{s} {s}{s}{s}\n", .{ th.dim, th.reset, th.teal, loaded_docs_str, th.reset });
+
+    const session_dir = try sessionDirForCwd(allocator, cwd_str);
+    defer allocator.free(session_dir);
+    var current_session_created: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
+    var current_session_id: []u8 = try generateSessionId(allocator, current_session_created, model_fp);
+    defer allocator.free(current_session_id);
+    var current_session_title: ?[]u8 = null;
+    defer if (current_session_title) |t| allocator.free(t);
+
+    // Optional `--continue` / `--resume [id]` startup session restoration
+    if (opts.resume_latest or opts.resume_id != null) {
+        const saved = listSessionsForDir(allocator, io, session_dir) catch &.{};
+        defer {
+            for (saved) |*s| s.deinit(allocator);
+            allocator.free(saved);
+        }
+        var target_idx: ?usize = null;
+        if (opts.resume_id) |rid| {
+            for (saved, 0..) |s, si| {
+                if (std.mem.eql(u8, s.id, rid) or std.mem.startsWith(u8, s.id, rid)) {
+                    target_idx = si;
+                    break;
+                }
+            }
+        } else if (saved.len > 0) {
+            target_idx = 0;
+        }
+        if (target_idx) |ti| {
+            var loaded = loadSessionJsonl(allocator, io, saved[ti].file_path, &history) catch null;
+            if (loaded) |*lm| {
+                defer lm.deinit(allocator);
+                allocator.free(current_session_id);
+                current_session_id = try allocator.dupe(u8, lm.id);
+                if (lm.created_ts > 0) current_session_created = lm.created_ts;
+                synced_hist_len = 0;
+                need_close_assistant = false;
+                try ui_out.print("{s}[resumed]{s} session {s}{s}{s} ({d} msgs) — \"{s}\"\n", .{
+                    th.cyan_b, th.reset, th.teal, lm.id, th.reset, lm.msg_count, lm.title,
+                });
+                try ui_out.flush();
+            }
+        } else if (opts.resume_id) |rid| {
+            try ui_out.print("{s}[resume]{s} session '{s}' not found in this workspace; starting fresh.\n", .{ th.gold_b, th.reset, rid });
+            try ui_out.flush();
+        }
     }
-    try out.flush();
+
+    if (!is_headless) {
+        try out.print(
+            \\{s}AirMind{s} local coding agent REPL {s}(backend={s}, ctx={d}, think={s}, agent={s}, yolo={s}){s}
+            \\{s}Workspace:{s} {s}
+            \\{s}Tools:{s} {s}list_files, read_outline, read_file, grep_files, web_search, web_fetch, plot_chart{s} {s}(auto){s} | {s}write_file, edit_file, run_shell{s} {s}(approve){s}
+            \\{s}Commands: /agent | /yolo | /think | /power | /undo | /resume | /fork | /compact | /clear | /details | /paste | /stats | /quit (@path attaches file){s}
+            \\
+        , .{
+            th.cyan_b, th.reset, th.dim,
+            if (session.use_gpu) "metal" else "cpu",
+            session.max_ctx,
+            effort.label(),
+            if (agent_mode) "on" else "off",
+            if (yolo_mode) "on" else "off",
+            th.reset,
+            th.dim, th.reset, cwd_str,
+            th.dim, th.reset, th.blue, th.reset, th.dim, th.reset, th.gold_b, th.reset, th.dim, th.reset,
+            th.dim, th.reset,
+        });
+        if (loaded_docs_str.len > 0) {
+            try out.print("{s}Instructions:{s} {s}{s}{s}\n", .{ th.dim, th.reset, th.teal, loaded_docs_str, th.reset });
+        }
+        try out.flush();
+    }
 
     var undo_stack = agent.UndoStack{};
     defer undo_stack.deinit(allocator);
@@ -3281,132 +3826,134 @@ pub fn runRepl(
     const img_max_pixels: u32 = if (session.max_ctx >= 32768) 1_572_864 else 1_048_576;
 
     var prompt_buf: [80]u8 = undefined;
+    var headless_ran: bool = false;
     while (true) {
-        try out.writeAll("\n");
-        try out.flush();
-        const has_img_attached = if (builtin.os.tag == .macos) (pending_img != null) else false;
-        const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}{s}", .{
-            th.purple_b,
-            if (agent_mode) "Agent" else "You",
-            if (has_img_attached) " [img]> " else "> ",
-            th.reset,
-        });
-
-        const rl_res = try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items);
-        if (rl_res == .eof) {
-            try out.writeAll("\nBye.\n");
+        var trimmed: []const u8 = "";
+        if (is_headless) {
+            if (headless_ran) break;
+            headless_ran = true;
+            trimmed = std.mem.trim(u8, opts.headless_prompt.?, " \t\r\n");
+            if (trimmed.len == 0) break;
+        } else {
+            try out.writeAll("\n");
             try out.flush();
-            break;
-        }
-        if (rl_res == .paste_image) {
-            if (builtin.os.tag == .macos) {
-                if (session.gpu_eng) |*gpu| {
-                    if (vis_enc == null) {
-                        if (vision.discoverMmprojPath(allocator, io)) |mp| {
-                            defer allocator.free(mp);
-                            vis_enc = vision.VisionEncoder.init(allocator, io, gpu, mp) catch |err| blk_ve: {
-                                try out.print("{s}[vision error] Failed to load {s}: {s}{s}\n", .{ th.red_b, mp, @errorName(err), th.reset });
-                                break :blk_ve null;
-                            };
-                        } else {
-                            try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: airmind setup --mmproj{s}\n", .{ th.gold_b, th.reset });
+            const has_img_attached = if (builtin.os.tag == .macos) (pending_img != null) else false;
+            const prompt_label = try std.fmt.bufPrint(&prompt_buf, "{s}{s}{s}{s}", .{
+                th.purple_b,
+                if (agent_mode) "Agent" else "You",
+                if (has_img_attached) " [img]> " else "> ",
+                th.reset,
+            });
+
+            const rl_res = try readLineInteractive(allocator, stdin, out, prompt_label, &line_buf, cmd_history.items);
+            if (rl_res == .eof) {
+                try out.writeAll("\nBye.\n");
+                try out.flush();
+                break;
+            }
+            if (rl_res == .paste_image) {
+                if (builtin.os.tag == .macos) {
+                    if (session.gpu_eng) |*gpu| {
+                        if (vis_enc == null) {
+                            if (vision.discoverMmprojPath(allocator, io)) |mp| {
+                                defer allocator.free(mp);
+                                vis_enc = vision.VisionEncoder.init(allocator, io, gpu, mp) catch |err| blk_ve: {
+                                    try out.print("{s}[vision error] Failed to load {s}: {s}{s}\n", .{ th.red_b, mp, @errorName(err), th.reset });
+                                    break :blk_ve null;
+                                };
+                            } else {
+                                try out.print("{s}[vision] mmproj-F16.gguf not found. Download it with: airmind setup --mmproj{s}\n", .{ th.gold_b, th.reset });
+                            }
                         }
-                    }
-                    if (vis_enc) |*ve| {
-                        if (ve.encodeClipboard(img_max_pixels)) |emb| {
-                            if (pending_img) |*old| old.deinit(allocator);
-                            pending_img = emb;
-                            try out.print("{s}[image attached: clipboard {d}x{d} -> {d} vision tokens ({d:.0}ms); type your question and press Enter]{s}\n", .{
-                                th.cyan, emb.img_w, emb.img_h, emb.n_tokens, emb.encode_ms, th.reset,
-                            });
-                        } else |err| {
-                            try out.print("{s}[vision] Clipboard has no image ({s}). Copy an image/screenshot first, or drag an image file path here.{s}\n", .{
-                                th.gold_b, @errorName(err), th.reset,
-                            });
+                        if (vis_enc) |*ve| {
+                            if (ve.encodeClipboard(img_max_pixels)) |emb| {
+                                if (pending_img) |*old| old.deinit(allocator);
+                                pending_img = emb;
+                                try out.print("{s}[image attached: clipboard {d}x{d} -> {d} vision tokens ({d:.0}ms); type your question and press Enter]{s}\n", .{
+                                    th.cyan, emb.img_w, emb.img_h, emb.n_tokens, emb.encode_ms, th.reset,
+                                });
+                            } else |err| {
+                                try out.print("{s}[vision] Clipboard has no image ({s}). Copy an image/screenshot first, or drag an image file path here.{s}\n", .{
+                                    th.gold_b, @errorName(err), th.reset,
+                                });
+                            }
                         }
+                    } else {
+                        try out.print("{s}[vision] Image analysis requires Metal GPU mode.{s}\n", .{ th.gold_b, th.reset });
                     }
                 } else {
-                    try out.print("{s}[vision] Image analysis requires Metal GPU mode.{s}\n", .{ th.gold_b, th.reset });
+                    try out.writeAll("[vision] Clipboard image paste is supported on macOS Metal builds.\n");
                 }
-            } else {
-                try out.writeAll("[vision] Clipboard image paste is supported on macOS Metal builds.\n");
+                try out.flush();
+                continue;
             }
-            try out.flush();
-            continue;
-        }
-        if (rl_res == .toggle_details) {
-            show_details = !show_details;
-            const ts = getTerminalSize();
-            const is_tty_out = (builtin.os.tag != .windows and std.c.isatty(1) != 0);
-            const prompt_pad_rows: usize = if (line_buf.items.len == 0) 1 else 2;
-            if (!show_details and expanded_prompt_rows > 0 and is_tty_out) {
-                // In-place collapse of a freshly expanded `Last Turn Execution Details` block
-                const up_rows = expanded_prompt_rows + prompt_pad_rows;
-                if (up_rows < ts.rows) {
-                    try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
-                }
-                expanded_prompt_rows = 0;
-            } else if (!show_details and last_turn_inline_rows > 0 and is_tty_out) {
-                // In-place collapse of the just-finished turn that had inline [thinking] / tool output boxes!
-                // Rewrites the turn cleanly in compact form (tool 1-liners + final answer + stats), hiding details.
-                const up_rows = last_turn_inline_rows + prompt_pad_rows;
-                if (up_rows < ts.rows) {
-                    try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
-                    try out.writeAll(turn_compact_buf.items);
-                }
-                last_turn_inline_rows = 0;
-                expanded_prompt_rows = 0;
-            } else {
-                expanded_prompt_rows = 0;
-            }
-            if (show_details) {
-                var blk_aw: Io.Writer.Allocating = .init(allocator);
-                defer blk_aw.deinit();
-                try blk_aw.writer.print("{s}[execution details (Ctrl-O): expanded]{s}\n", .{ th.cyan, th.reset });
-                if (last_turn_trace.items.len > 0) {
-                    try blk_aw.writer.print("{s}── Last Turn Execution Details ──{s}\n", .{ th.dim, th.reset });
-                    // Cap displayed trace to half-screen (<=18 rows) so the previous answer stays visible above AND Ctrl-O always collapses cleanly in-place!
-                    const max_trace_rows: usize = @min(@as(usize, 18), if (ts.rows > 12) ts.rows / 2 else 6);
-                    var used_rows: usize = 0;
-                    var hidden_lines: usize = 0;
-                    var lit = std.mem.splitScalar(u8, last_turn_trace.items, '\n');
-                    while (lit.next()) |ln| {
-                        // Skip trailing empty element after final '\n'
-                        if (ln.len == 0 and lit.peek() == null) break;
-                        const ln_rows: usize = calcVisualPos(0, ln, ts.cols).row + 1;
-                        if (used_rows + ln_rows <= max_trace_rows) {
-                            try blk_aw.writer.writeAll(ln);
-                            try blk_aw.writer.writeAll("\x1b[0m\n");
-                            used_rows += ln_rows;
-                        } else {
-                            hidden_lines += 1;
-                        }
+            if (rl_res == .toggle_details) {
+                show_details = !show_details;
+                const ts = getTerminalSize();
+                const is_tty_out = (builtin.os.tag != .windows and std.c.isatty(1) != 0);
+                const prompt_pad_rows: usize = if (line_buf.items.len == 0) 1 else 2;
+                if (!show_details and expanded_prompt_rows > 0 and is_tty_out) {
+                    const up_rows = expanded_prompt_rows + prompt_pad_rows;
+                    if (up_rows < ts.rows) {
+                        try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
                     }
-                    if (hidden_lines > 0) {
-                        try blk_aw.writer.print("{s}... (+{d} more lines clipped to fit terminal height){s}\n", .{ th.dim, hidden_lines, th.reset });
+                    expanded_prompt_rows = 0;
+                } else if (!show_details and last_turn_inline_rows > 0 and is_tty_out) {
+                    const up_rows = last_turn_inline_rows + prompt_pad_rows;
+                    if (up_rows < ts.rows) {
+                        try out.print("\x1b[{d}A\r\x1b[J", .{up_rows});
+                        try out.writeAll(turn_compact_buf.items);
                     }
-                    try blk_aw.writer.print("{s}─────────────────────────────────{s}\n", .{ th.dim, th.reset });
+                    last_turn_inline_rows = 0;
+                    expanded_prompt_rows = 0;
                 } else {
-                    try blk_aw.writer.print("{s}(no execution details recorded yet; future turns will stream thinking & tool outputs){s}\n", .{ th.dim, th.reset });
+                    expanded_prompt_rows = 0;
                 }
-                const rendered = blk_aw.written();
-                try out.writeAll(rendered);
-                const vis_rows = calcVisualPos(0, rendered, ts.cols).row;
-                if (is_tty_out and vis_rows > 0) {
-                    expanded_prompt_rows = @min(vis_rows, if (ts.rows > 3) ts.rows - 3 else 1);
+                if (show_details) {
+                    var blk_aw: Io.Writer.Allocating = .init(allocator);
+                    defer blk_aw.deinit();
+                    try blk_aw.writer.print("{s}[execution details (Ctrl-O): expanded]{s}\n", .{ th.cyan, th.reset });
+                    if (last_turn_trace.items.len > 0) {
+                        try blk_aw.writer.print("{s}── Last Turn Execution Details ──{s}\n", .{ th.dim, th.reset });
+                        const max_trace_rows: usize = @min(@as(usize, 18), if (ts.rows > 12) ts.rows / 2 else 6);
+                        var used_rows: usize = 0;
+                        var hidden_lines: usize = 0;
+                        var lit = std.mem.splitScalar(u8, last_turn_trace.items, '\n');
+                        while (lit.next()) |ln| {
+                            if (ln.len == 0 and lit.peek() == null) break;
+                            const ln_rows: usize = calcVisualPos(0, ln, ts.cols).row + 1;
+                            if (used_rows + ln_rows <= max_trace_rows) {
+                                try blk_aw.writer.writeAll(ln);
+                                try blk_aw.writer.writeAll("\x1b[0m\n");
+                                used_rows += ln_rows;
+                            } else {
+                                hidden_lines += 1;
+                            }
+                        }
+                        if (hidden_lines > 0) {
+                            try blk_aw.writer.print("{s}... (+{d} more lines clipped to fit terminal height){s}\n", .{ th.dim, hidden_lines, th.reset });
+                        }
+                        try blk_aw.writer.print("{s}─────────────────────────────────{s}\n", .{ th.dim, th.reset });
+                    } else {
+                        try blk_aw.writer.print("{s}(no execution details recorded yet; future turns will stream thinking & tool outputs){s}\n", .{ th.dim, th.reset });
+                    }
+                    const rendered = blk_aw.written();
+                    try out.writeAll(rendered);
+                    const vis_rows = calcVisualPos(0, rendered, ts.cols).row;
+                    if (is_tty_out and vis_rows > 0) {
+                        expanded_prompt_rows = @min(vis_rows, if (ts.rows > 3) ts.rows - 3 else 1);
+                    }
+                } else {
+                    try out.print("{s}[execution details (Ctrl-O): collapsed]{s}\n", .{ th.cyan, th.reset });
                 }
-            } else {
-                try out.print("{s}[execution details (Ctrl-O): collapsed]{s}\n", .{ th.cyan, th.reset });
+                try out.flush();
+                continue;
             }
-            try out.flush();
-            continue;
+            expanded_prompt_rows = 0;
+            last_turn_inline_rows = 0;
+            trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
+            if (trimmed.len == 0) continue;
         }
-        // Any non-toggle input clears the in-place collapse anchors
-        expanded_prompt_rows = 0;
-        last_turn_inline_rows = 0;
-
-        const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
-        if (trimmed.len == 0) continue;
         if (cmd_history.items.len == 0 or !std.mem.eql(u8, cmd_history.items[cmd_history.items.len - 1], trimmed)) {
             if (cmd_history.items.len >= 50) {
                 allocator.free(cmd_history.orderedRemove(0));
@@ -3439,7 +3986,15 @@ pub fn runRepl(
                     synced_hist_len = history.items.len;
                 }
             }
-            try out.writeAll("[context cleared (system cache ready)]\n");
+            // Start a fresh session ID so `/clear` never overwrites the previous saved JSONL session!
+            current_session_created = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
+            allocator.free(current_session_id);
+            current_session_id = try generateSessionId(allocator, current_session_created, model_fp ^ @as(u64, @intCast(cmd_history.items.len)));
+            if (current_session_title) |t| {
+                allocator.free(t);
+                current_session_title = null;
+            }
+            try out.print("[context cleared — new session {s} (system cache ready)]\n", .{current_session_id});
             try out.flush();
             continue;
         }
@@ -3519,13 +4074,103 @@ pub fn runRepl(
             try out.flush();
             continue;
         }
+        if (std.mem.eql(u8, trimmed, "/resume") or std.mem.startsWith(u8, trimmed, "/resume ")) {
+            const arg = if (trimmed.len > "/resume".len) std.mem.trim(u8, trimmed["/resume".len..], " \t") else "";
+            const saved = try listSessionsForDir(allocator, io, session_dir);
+            defer {
+                for (saved) |*s| s.deinit(allocator);
+                allocator.free(saved);
+            }
+            if (arg.len == 0) {
+                if (saved.len == 0) {
+                    try out.print("{s}[sessions]{s} No saved sessions in this workspace yet.\n", .{ th.dim, th.reset });
+                } else {
+                    try out.print("{s}[sessions]{s} Saved sessions in this workspace (active: {s}{s}{s}):\n", .{ th.cyan_b, th.reset, th.teal, current_session_id, th.reset });
+                    const lim = @min(saved.len, 10);
+                    for (saved[0..lim], 0..) |s, si| {
+                        const marker: []const u8 = if (std.mem.eql(u8, s.id, current_session_id)) "*" else " ";
+                        try out.print("  {s}{s}#{d:<2} {s}{s}{s}  ({d} msgs)  {s}\n", .{
+                            marker, th.gold_b, si + 1, th.teal, s.id, th.reset, s.msg_count, s.title,
+                        });
+                    }
+                    try out.print("{s}Use `/resume <#|id>` to switch, or `airmind --continue` on next launch.{s}\n", .{ th.dim, th.reset });
+                }
+                try out.flush();
+                continue;
+            }
+            var target_idx: ?usize = null;
+            if (std.fmt.parseInt(usize, arg, 10)) |num| {
+                if (num >= 1 and num <= saved.len) target_idx = num - 1;
+            } else |_| {
+                for (saved, 0..) |s, si| {
+                    if (std.mem.eql(u8, s.id, arg) or std.mem.startsWith(u8, s.id, arg)) {
+                        target_idx = si;
+                        break;
+                    }
+                }
+            }
+            if (target_idx) |ti| {
+                session.reset();
+                synced_hist_len = 0;
+                need_close_assistant = false;
+                interrupt_close_prefix = "";
+                freeChatHistory(allocator, &history);
+                const _dr = try resetSystemPrompt(allocator, io, &history, system_prompt, agent_mode);
+                allocator.free(_dr);
+                var lm = try loadSessionJsonl(allocator, io, saved[ti].file_path, &history);
+                defer lm.deinit(allocator);
+                allocator.free(current_session_id);
+                current_session_id = try allocator.dupe(u8, lm.id);
+                if (lm.created_ts > 0) current_session_created = lm.created_ts;
+                if (current_session_title) |t| {
+                    allocator.free(t);
+                    current_session_title = null;
+                }
+                try out.print("{s}[resumed]{s} session {s}{s}{s} ({d} msgs) — \"{s}\"\n", .{
+                    th.cyan_b, th.reset, th.teal, lm.id, th.reset, lm.msg_count, lm.title,
+                });
+            } else {
+                try out.print("{s}[resume]{s} Session '{s}' not found. Run `/resume` to list.\n", .{ th.red_b, th.reset, arg });
+            }
+            try out.flush();
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/fork") or std.mem.startsWith(u8, trimmed, "/fork ")) {
+            const fork_title = if (trimmed.len > "/fork".len) std.mem.trim(u8, trimmed["/fork".len..], " \t") else "";
+            const now_ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
+            const new_id = try generateSessionId(allocator, now_ts, model_fp ^ @as(u64, @intCast(history.items.len * 131 + 17)));
+            allocator.free(current_session_id);
+            current_session_id = new_id;
+            current_session_created = now_ts;
+            if (current_session_title) |t| {
+                allocator.free(t);
+                current_session_title = null;
+            }
+            if (fork_title.len > 0) current_session_title = try allocator.dupe(u8, fork_title);
+            // Save forked branch immediately while keeping live GPU KV/GDN cache 100% WARM (0ms recompute)!
+            saveSessionJsonl(allocator, io, session_dir, current_session_id, cwd_str, current_session_created, history.items, current_session_title) catch {};
+            try out.print("{s}[forked]{s} New branch session {s}{s}{s} ({d} msgs, GPU KV cache kept warm)\n", .{
+                th.cyan_b, th.reset, th.teal, current_session_id, th.reset, if (history.items.len > 0) history.items.len - 1 else 0,
+            });
+            try out.flush();
+            continue;
+        }
         if (std.mem.eql(u8, trimmed, "/compact")) {
-            const b1 = try compactHistoryStage(allocator, &history, true);
-            session.reset();
+            try out.print("{s}[compact]{s} Summarizing earlier turns via local model...\n", .{ th.cyan, th.reset });
+            try out.flush();
+            var cr = try semanticCompactHistory(allocator, io, session, &history, base_params);
+            defer cr.deinit(allocator);
             synced_hist_len = 0;
             need_close_assistant = false;
             interrupt_close_prefix = "";
-            try out.print("[compacted history: freed ~{d} bytes, {d} messages kept]\n", .{ b1, history.items.len });
+            saveSessionJsonl(allocator, io, session_dir, current_session_id, cwd_str, current_session_created, history.items, current_session_title) catch {};
+            if (cr.used_llm) {
+                try out.print("{s}[compact]{s} Summarized {d} earlier messages into semantic handoff (freed ~{d} bytes, {d} msgs kept)\n{s}  Preview: {s}{s}\n", .{
+                    th.green_b, th.reset, cr.compacted_msgs, cr.freed_bytes, cr.kept_msgs, th.dim, cr.summary_preview, th.reset,
+                });
+            } else {
+                try out.print("[compacted history: freed ~{d} bytes, {d} messages kept]\n", .{ cr.freed_bytes, cr.kept_msgs });
+            }
             try out.flush();
             continue;
         }
@@ -3545,7 +4190,7 @@ pub fn runRepl(
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/help")) {
-            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /power, /undo (revert last turn's file edits), /details (or Ctrl-O: toggle thinking & tool details), /paste (or Ctrl-V: attach clipboard image), /image <path> [question], @path[:start-end] (attach file inline), /compact, /clear, /stats, /quit\n");
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve writes/shell), /think, /power, /undo (revert last turn's file edits), /resume [#|id] (list or switch saved sessions), /fork [title] (branch session keeping GPU cache warm), /compact (LLM semantic summary), /clear (new session), /details (Ctrl-O), /paste (Ctrl-V), /image <path>, @path[:start-end], /stats, /quit\n");
             try out.flush();
             continue;
         }
@@ -3652,11 +4297,31 @@ pub fn runRepl(
             }
         }
 
+        // Auto-compact at 85% context window via local LLM semantic summary before starting a new turn!
+        if (session.max_ctx > 0 and session.currentPos() >= (session.max_ctx * 85) / 100 and history.items.len > 6) {
+            try ui_out.print("{s}[auto-compact]{s} Context reached {d}/{d} (>=85%) — summarizing earlier turns...\n", .{
+                th.gold_b, th.reset, session.currentPos(), session.max_ctx,
+            });
+            try ui_out.flush();
+            var acr = semanticCompactHistory(allocator, io, session, &history, base_params) catch null;
+            if (acr) |*cr| {
+                defer cr.deinit(allocator);
+                synced_hist_len = 0;
+                need_close_assistant = false;
+                interrupt_close_prefix = "";
+                saveSessionJsonl(allocator, io, session_dir, current_session_id, cwd_str, current_session_created, history.items, current_session_title) catch {};
+                try ui_out.print("{s}[auto-compact]{s} Summarized {d} messages (freed ~{d} bytes, {d} msgs kept).\n", .{
+                    th.green_b, th.reset, cr.compacted_msgs, cr.freed_bytes, cr.kept_msgs,
+                });
+                try ui_out.flush();
+            }
+        }
+
         var at_expanded = try agent.expandAtFileMentions(allocator, io, effective_prompt);
         defer at_expanded.deinit(allocator);
         if (at_expanded.attached_summary.len > 0) {
-            try out.print("{s}[attached]{s} {s}{s}{s}\n", .{ th.cyan, th.reset, th.dim, at_expanded.attached_summary, th.reset });
-            try out.flush();
+            try ui_out.print("{s}[attached]{s} {s}{s}{s}\n", .{ th.cyan, th.reset, th.dim, at_expanded.attached_summary, th.reset });
+            try ui_out.flush();
         }
         const user_msg_content = if (builtin.os.tag == .macos and pending_img != null)
             try std.fmt.allocPrint(allocator, "<|vision_start|><|image_pad|><|vision_end|>\n{s}", .{at_expanded.prompt})
@@ -3675,7 +4340,7 @@ pub fn runRepl(
         var turn_undo = agent.TurnUndo{};
         defer undo_stack.pushTurn(allocator, &turn_undo) catch turn_undo.deinit(allocator);
 
-        const max_tool_steps: usize = if (agent_mode) 40 else 1;
+        const max_tool_steps: usize = if (agent_mode) opts.max_tool_steps else 1;
         var step_idx: usize = 0;
         var total_tool_calls: usize = 0;
         var readonly_calls: usize = 0;
@@ -3691,10 +4356,12 @@ pub fn runRepl(
 
         // Watch for live `Ctrl-O` (toggle execution details mid-turn) via background 20ms poll thread!
         var key_watcher = LiveKeyWatcher{};
-        key_watcher.start(show_details);
+        if (!is_headless) key_watcher.start(show_details);
         defer {
-            show_details = key_watcher.desiredDetails();
-            key_watcher.deinit();
+            if (!is_headless) {
+                show_details = key_watcher.desiredDetails();
+                key_watcher.deinit();
+            }
         }
 
         while (step_idx < max_tool_steps) : (step_idx += 1) {
@@ -4126,7 +4793,7 @@ pub fn runRepl(
             // Keep in_stream_flag=false during prefill so background thread gives <=20ms feedback!
             key_watcher.setStreaming(false);
             const st = try session.generate(io, prompt_ids, repl_params, ReplCb{
-                .out = out,
+                .out = ui_out,
                 .io = io,
                 .raw_reply = &raw_reply,
                 .allocator = allocator,
@@ -4294,16 +4961,25 @@ pub fn runRepl(
                     continue;
                 }
                 if (in_tool_call and (std.mem.eql(u8, st.finish_reason, "length") or hit_repeat)) {
-                    try out.print("\n{s}[warning] tool_call stopped ({s}); try default mode or split the file into smaller steps.{s}\n", .{
+                    try ui_out.print("\n{s}[warning] tool_call stopped ({s}); try default mode or split the file into smaller steps.{s}\n", .{
                         th.red_b, st.finish_reason, th.reset,
                     });
                 } else if (!in_tool_call and streamed_len < raw_reply.items.len) {
                     const rem = raw_reply.items[streamed_len..];
                     const clean_rem = if (in_think) std.mem.trim(u8, rem, " \t\r\n") else rem;
                     if (clean_rem.len > 0) {
-                        try out.writeAll(clean_rem);
+                        try ui_out.writeAll(clean_rem);
                         try turn_screen_buf.appendSlice(allocator, clean_rem);
                         try turn_compact_buf.appendSlice(allocator, clean_rem);
+                    }
+                }
+                if (is_headless) {
+                    // Emit clean final assistant response ONLY on stdout so `airmind -p "..."` is pipe-friendly!
+                    const final_vis = std.mem.trim(u8, parsed_reply.visible_text, " \t\r\n");
+                    if (final_vis.len > 0) {
+                        try out.writeAll(final_vis);
+                        try out.writeAll("\n");
+                        try out.flush();
                     }
                 }
                 try history.append(allocator, .{ .role = "assistant", .content = try allocator.dupe(u8, raw_reply.items) });
@@ -4314,6 +4990,8 @@ pub fn runRepl(
                     synced_hist_len = 0;
                     need_close_assistant = false;
                 }
+                // Persist completed turn to `~/.airmind/sessions/<cwd-hash>/<id>.jsonl` for `--continue` / `/resume`!
+                saveSessionJsonl(allocator, io, session_dir, current_session_id, cwd_str, current_session_created, history.items, current_session_title) catch {};
                 const pre_tps = if (turn_prefill_ms > 0) @as(f64, @floatFromInt(turn_prefill)) / (turn_prefill_ms / 1000.0) else 0.0;
                 const dec_tps = if (turn_decode_ms > 0) @as(f64, @floatFromInt(turn_completion)) / (turn_decode_ms / 1000.0) else 0.0;
                 var st_aw: Io.Writer.Allocating = .init(allocator);
@@ -4327,13 +5005,13 @@ pub fn runRepl(
                 try st_aw.writer.print(" | tools {d} | ctx {d}/{d}]{s}\n", .{
                     total_tool_calls, session.currentPos(), session.max_ctx, th.reset,
                 });
-                try out.writeAll(st_aw.written());
+                try ui_out.writeAll(st_aw.written());
                 try turn_screen_buf.appendSlice(allocator, st_aw.written());
                 try turn_compact_buf.appendSlice(allocator, st_aw.written());
-                if (turn_had_inline_details) {
+                if (turn_had_inline_details and !is_headless) {
                     last_turn_inline_rows = calcVisualPos(0, turn_screen_buf.items, getTerminalSize().cols).row;
                 }
-                try out.flush();
+                try ui_out.flush();
                 break;
             }
 
@@ -4378,73 +5056,90 @@ pub fn runRepl(
                 defer allocator.free(preview);
 
                 var approved = true;
+                var headless_declined = false;
                 if (agent.isMutatingTool(tc.name) and !yolo_mode) {
-                    key_watcher.pause();
-                    defer key_watcher.resumeWatch();
-                    const diff_prev = agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, th) catch null;
-                    defer if (diff_prev) |dp| allocator.free(dp);
-                    const app_hdr = try std.fmt.allocPrint(allocator, "{s}[approve]{s} {s}\n{s}  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{
-                        th.gold_b, th.reset, preview, diff_prev orelse "", th.cyan, th.reset,
-                    });
-                    defer allocator.free(app_hdr);
-                    try out.writeAll(app_hdr);
-                    try out.flush();
-                    var ans_buf: std.ArrayList(u8) = .empty;
-                    defer ans_buf.deinit(allocator);
-                    const eof_ans = try readLineRaw(allocator, stdin, &ans_buf);
-                    const ans = std.mem.trim(u8, ans_buf.items, " \t\r\n");
-                    try turn_screen_buf.appendSlice(allocator, app_hdr);
-                    try turn_screen_buf.appendSlice(allocator, ans);
-                    try turn_screen_buf.appendSlice(allocator, "\n");
-                    try turn_compact_buf.appendSlice(allocator, app_hdr);
-                    try turn_compact_buf.appendSlice(allocator, ans);
-                    try turn_compact_buf.appendSlice(allocator, "\n");
-                    if (!eof_ans and ans.len > 0 and (ans[0] == 'a' or ans[0] == 'A')) {
-                        yolo_mode = true;
-                        approved = true;
-                    } else if (!eof_ans and ans.len > 0 and (ans[0] == 'y' or ans[0] == 'Y')) {
-                        approved = true;
-                    } else {
+                    if (is_headless) {
                         approved = false;
+                        headless_declined = true;
+                        const tool_hdr = try std.fmt.allocPrint(allocator, "{s}[blocked]{s} {s} (pass --yolo for writes/shell in -p mode)\n", .{ th.gold_b, th.reset, preview });
+                        defer allocator.free(tool_hdr);
+                        try ui_out.writeAll(tool_hdr);
+                        try ui_out.flush();
+                    } else {
+                        key_watcher.pause();
+                        defer key_watcher.resumeWatch();
+                        const diff_prev = agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, th) catch null;
+                        defer if (diff_prev) |dp| allocator.free(dp);
+                        const app_hdr = try std.fmt.allocPrint(allocator, "{s}[approve]{s} {s}\n{s}  {s}Allow? [y]es / [n]o / [a]lways:{s} ", .{
+                            th.gold_b, th.reset, preview, diff_prev orelse "", th.cyan, th.reset,
+                        });
+                        defer allocator.free(app_hdr);
+                        try out.writeAll(app_hdr);
+                        try out.flush();
+                        var ans_buf: std.ArrayList(u8) = .empty;
+                        defer ans_buf.deinit(allocator);
+                        const eof_ans = try readLineRaw(allocator, stdin, &ans_buf);
+                        const ans = std.mem.trim(u8, ans_buf.items, " \t\r\n");
+                        try turn_screen_buf.appendSlice(allocator, app_hdr);
+                        try turn_screen_buf.appendSlice(allocator, ans);
+                        try turn_screen_buf.appendSlice(allocator, "\n");
+                        try turn_compact_buf.appendSlice(allocator, app_hdr);
+                        try turn_compact_buf.appendSlice(allocator, ans);
+                        try turn_compact_buf.appendSlice(allocator, "\n");
+                        if (!eof_ans and ans.len > 0 and (ans[0] == 'a' or ans[0] == 'A')) {
+                            yolo_mode = true;
+                            approved = true;
+                        } else if (!eof_ans and ans.len > 0 and (ans[0] == 'y' or ans[0] == 'Y')) {
+                            approved = true;
+                        } else {
+                            approved = false;
+                        }
                     }
                 } else {
                     const tool_hdr = try std.fmt.allocPrint(allocator, "{s}[tool]{s} {s}\n", .{ th.gold_b, th.reset, preview });
                     defer allocator.free(tool_hdr);
-                    try out.writeAll(tool_hdr);
+                    try ui_out.writeAll(tool_hdr);
                     try turn_screen_buf.appendSlice(allocator, tool_hdr);
                     try turn_compact_buf.appendSlice(allocator, tool_hdr);
-                    try out.flush();
+                    try ui_out.flush();
                 }
 
                 if (!approved) {
-                    const dec_ln = try std.fmt.allocPrint(allocator, "  {s}-> declined by user{s}\n", .{ th.red_b, th.reset });
+                    const dec_ln = try std.fmt.allocPrint(allocator, "  {s}-> {s}{s}\n", .{
+                        th.red_b,
+                        if (headless_declined) "declined (pass --yolo in -p mode)" else "declined by user",
+                        th.reset,
+                    });
                     defer allocator.free(dec_ln);
-                    try out.writeAll(dec_ln);
+                    try ui_out.writeAll(dec_ln);
                     try turn_screen_buf.appendSlice(allocator, dec_ln);
                     try turn_compact_buf.appendSlice(allocator, dec_ln);
-                    try out.flush();
+                    try ui_out.flush();
                     try history.append(allocator, .{
                         .role = "tool",
-                        .content = try allocator.dupe(u8, "Error: tool execution declined by user."),
+                        .content = try allocator.dupe(u8, if (headless_declined)
+                            "Error: mutating tool declined in headless -p mode (re-run with --yolo to allow writes/shell)."
+                        else
+                            "Error: tool execution declined by user."),
                     });
                 } else {
                     if (yolo_mode and (std.mem.eql(u8, tc.name, "edit_file") or std.mem.eql(u8, tc.name, "write_file"))) {
                         if (agent.formatToolDiffPreview(allocator, io, tc.name, tc.arguments_json, th) catch null) |dp| {
                             defer allocator.free(dp);
-                            try out.writeAll(dp);
+                            try ui_out.writeAll(dp);
                             try turn_screen_buf.appendSlice(allocator, dp);
-                            try out.flush();
+                            try ui_out.flush();
                         }
                     }
                     var res = try agent.executeToolWithOpts(allocator, io, tc.name, tc.arguments_json, .{
                         .cancel_flag = &g_repl_interrupted,
-                        .live_out = if (std.mem.eql(u8, tc.name, "run_shell")) out else null,
+                        .live_out = if (std.mem.eql(u8, tc.name, "run_shell")) ui_out else null,
                         .live_theme = th,
                         .undo_turn = &turn_undo,
                     });
                     defer res.deinit(allocator);
                     // Sync any live Ctrl-O toggle that fired while the tool was running!
-                    show_details = key_watcher.desiredDetails();
+                    if (!is_headless) show_details = key_watcher.desiredDetails();
                     const res_ln = try std.fmt.allocPrint(allocator, "  {s}-> {s}:{s} {s}{s}{s}\n", .{
                         if (res.ok) th.green_b else th.red_b,
                         if (res.ok) "ok" else "err",
@@ -4454,7 +5149,7 @@ pub fn runRepl(
                         th.reset,
                     });
                     defer allocator.free(res_ln);
-                    try out.writeAll(res_ln);
+                    try ui_out.writeAll(res_ln);
                     try turn_screen_buf.appendSlice(allocator, res_ln);
                     try turn_compact_buf.appendSlice(allocator, res_ln);
                     // Record full tool call + output into `last_turn_trace` for Ctrl-O toggle, and print inline if expanded!
@@ -4497,9 +5192,9 @@ pub fn runRepl(
                         }
                     }
                     if (res.display) |disp| {
-                        try out.writeAll("\n");
-                        try out.writeAll(disp);
-                        try out.writeAll("\n");
+                        try ui_out.writeAll("\n");
+                        try ui_out.writeAll(disp);
+                        try ui_out.writeAll("\n");
                         try turn_screen_buf.appendSlice(allocator, "\n");
                         try turn_screen_buf.appendSlice(allocator, disp);
                         try turn_screen_buf.appendSlice(allocator, "\n");
@@ -4507,7 +5202,7 @@ pub fn runRepl(
                         try turn_compact_buf.appendSlice(allocator, disp);
                         try turn_compact_buf.appendSlice(allocator, "\n");
                     }
-                    try out.flush();
+                    try ui_out.flush();
                     // FreeHand-style resource meter + soft read-loop guard on the final tool result of each step
                     const is_last_tc = (tc_i + 1 == parsed_reply.tool_calls.len);
                     const readonly_cap: usize = if (session.max_ctx >= 32768) 18 else 8;
@@ -7552,6 +8247,59 @@ test "findRealToolCallTag ignores <tool_call> inside inline backticks and fenced
     const after_think2 = std.mem.indexOf(u8, think_unclosed_tick, "</think>").? + "</think>".len;
     const tc_pos2 = findRealToolCallTag(think_unclosed_tick, after_think2).?;
     try std.testing.expect(std.mem.startsWith(u8, think_unclosed_tick[tc_pos2..], "<tool_call>"));
+}
+
+test "JSONL session persistence round-trips messages, tool_calls, title, and newest-first listing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const test_dir = "/tmp/airmind_test_sessions_p1";
+    Io.Dir.cwd().deleteTree(io, test_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, test_dir) catch {};
+
+    const tc_arr = [_]ToolCallMsg{
+        .{ .name = "read_file", .arguments_json = "{\"path\":\"src/main.zig\"}" },
+    };
+    const msgs_a = [_]ChatMessage{
+        .{ .role = "system", .content = "system prompt skipped on disk" },
+        .{ .role = "user", .content = "Fix the bug in src/main.zig\n\n<attached_file path=\"a.zig\">...</attached_file>" },
+        .{ .role = "assistant", .content = "Inspecting file...", .tool_calls = &tc_arr },
+        .{ .role = "tool", .content = "1:const x = 1;" },
+        .{ .role = "assistant", .content = "Fixed cleanly!" },
+    };
+    try saveSessionJsonl(allocator, io, test_dir, "1700000100-aaaa", "/tmp/ws", 1700000100, &msgs_a, null);
+
+    const msgs_b = [_]ChatMessage{
+        .{ .role = "user", .content = "Second newer session" },
+        .{ .role = "assistant", .content = "Ready!" },
+    };
+    try saveSessionJsonl(allocator, io, test_dir, "1700000200-bbbb", "/tmp/ws", 1700000200, &msgs_b, null);
+
+    const listed = try listSessionsForDir(allocator, io, test_dir);
+    defer {
+        for (listed) |*s| s.deinit(allocator);
+        allocator.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    // Newest session must come first!
+    try std.testing.expectEqualStrings("1700000200-bbbb", listed[0].id);
+    try std.testing.expectEqual(@as(usize, 2), listed[0].msg_count);
+    try std.testing.expectEqualStrings("1700000100-aaaa", listed[1].id);
+    try std.testing.expectEqual(@as(usize, 4), listed[1].msg_count);
+    try std.testing.expectEqualStrings("Fix the bug in src/main.zig", listed[1].title);
+
+    var loaded_hist: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        freeChatHistory(allocator, &loaded_hist);
+        loaded_hist.deinit(allocator);
+    }
+    var meta = try loadSessionJsonl(allocator, io, listed[1].file_path, &loaded_hist);
+    defer meta.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), loaded_hist.items.len);
+    try std.testing.expectEqualStrings("user", loaded_hist.items[0].role);
+    try std.testing.expectEqual(@as(usize, 1), loaded_hist.items[1].tool_calls.len);
+    try std.testing.expectEqualStrings("read_file", loaded_hist.items[1].tool_calls[0].name);
+    try std.testing.expectEqualStrings("Fixed cleanly!", loaded_hist.items[3].content);
 }
 
 test "hasPriorPlotChart detects duplicate chart replay across earlier turns" {

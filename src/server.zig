@@ -15,34 +15,6 @@ const dflash2 = if (builtin.os.tag == .macos) @import("dflash2.zig") else struct
 
 extern "c" fn usleep(usec: u32) c_int;
 
-pub const ThermalMode = enum {
-    auto,
-    max,
-
-    pub fn label(self: ThermalMode) []const u8 {
-        return switch (self) {
-            .auto => "auto",
-            .max => "max",
-        };
-    }
-
-    pub fn parse(raw: []const u8) ?ThermalMode {
-        if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
-        if (std.ascii.eqlIgnoreCase(raw, "max") or std.ascii.eqlIgnoreCase(raw, "off")) return .max;
-        return null;
-    }
-};
-
-fn sleepThermalMs(ms: u32, check_interrupt: bool) void {
-    var rem: u32 = ms;
-    while (rem > 0) {
-        if (check_interrupt and isReplInterrupted()) return;
-        const step: u32 = @min(rem, @as(u32, 10));
-        _ = usleep(step * 1000);
-        rem -= step;
-    }
-}
-
 fn currentThermalState() u8 {
     if (builtin.os.tag == .macos) return metal.thermalState();
     return 0;
@@ -72,7 +44,6 @@ pub const GenParams = struct {
     mtp_k: usize = 2,
     use_spec: bool = true,
     save_snapshot: bool = true,
-    thermal_mode: ThermalMode = .auto,
     show_progress: bool = false,
     check_interrupt: bool = false,
     stop_seqs: []const []const u8 = &.{},
@@ -113,7 +84,6 @@ pub const GenStats = struct {
     decode_ms: f64 = 0.0,
     decode_gpu_ms: f64 = 0.0,
     spec_accepted: usize = 0,
-    thermal_paced: bool = false,
     peak_thermal_state: u8 = 0,
     finish_reason: []const u8 = "stop",
 };
@@ -1686,11 +1656,7 @@ pub const Session = struct {
                 std.debug.print("[airmind-serve] Prefilling {d} new tok (cached={d}, total={d}/{d})...\n", .{ new_prompt.len, start_idx, full_prompt_ids.len, self.max_ctx });
             }
             var next_pre_log: usize = 8192;
-            const base_max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
-            const mtl_tmode: metal.ThermalMode = switch (params.thermal_mode) {
-                .auto => .auto,
-                .max => .max,
-            };
+            const max_chunk = if (new_prompt.len <= 8) metal.MAX_BATCH else eng.maxPrefillChunk();
             var p_off: usize = 0;
             while (p_off < new_prompt.len) {
                 if (params.check_interrupt and isReplInterrupted()) {
@@ -1700,8 +1666,6 @@ pub const Session = struct {
                 }
                 const ts_now = metal.thermalState();
                 if (ts_now > stats.peak_thermal_state) stats.peak_thermal_state = ts_now;
-                const pre_pace = metal.computeThermalPacing(mtl_tmode, ts_now, metal.isLowPowerMode());
-                const max_chunk = if (base_max_chunk <= metal.MAX_BATCH) base_max_chunk else @min(base_max_chunk, pre_pace.prefill_chunk_cap);
                 if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);
                 const rem_all = new_prompt.len - p_off;
                 // On large prefills (>= 4096 new tok), split cleanly so a shared penultimate checkpoint lands
@@ -1712,7 +1676,6 @@ pub const Session = struct {
                 }
                 const is_last = (p_off + chunk == new_prompt.len);
                 const abs_off = start_idx + p_off;
-                const pre_gpu_before = gpu_prefill_s;
                 if (chunk == 1) {
                     const st = try eng.forwardToken(new_prompt[p_off], is_last, is_last and greedy);
                     gpu_prefill_s += st.gpu_seconds;
@@ -1791,13 +1754,6 @@ pub const Session = struct {
                         }
                     }
                 }
-                if (chunk >= 64) {
-                    const pre_sleep = pre_pace.prefillSleepMs(gpu_prefill_s - pre_gpu_before);
-                    if (pre_sleep > 0) {
-                        stats.thermal_paced = true;
-                        sleepThermalMs(pre_sleep, params.check_interrupt);
-                    }
-                }
             }
 
             const t1 = Io.Clock.awake.now(io);
@@ -1827,16 +1783,13 @@ pub const Session = struct {
             var gen_count: usize = 0;
             var stopped_by_seq = false;
             var dec_cycles: usize = 0;
-            var dec_pace = metal.computeThermalPacing(mtl_tmode, metal.thermalState(), metal.isLowPowerMode());
 
             while (gen_count < max_gen) {
-                if (params.thermal_mode != .max and (dec_cycles & 7) == 0) {
+                if ((dec_cycles & 7) == 0) {
                     const ts_d = metal.thermalState();
                     if (ts_d > stats.peak_thermal_state) stats.peak_thermal_state = ts_d;
-                    dec_pace = metal.computeThermalPacing(mtl_tmode, ts_d, metal.isLowPowerMode());
                 }
                 dec_cycles += 1;
-                const dec_gpu_before = gpu_dec_s;
                 if (params.check_interrupt and isReplInterrupted()) {
                     stats.finish_reason = "interrupted";
                     break;
@@ -2061,11 +2014,6 @@ pub const Session = struct {
                     gpu_dec_s += step.gpu_seconds;
                     try self.fed_tokens.append(self.allocator, cur_tok);
                     cur_tok = if (greedy) step.argmax_id else try samp.sampleWithHistory(self.allocator, step.logits, gen_tokens.items);
-                }
-                const dec_sleep = dec_pace.decodeSleepMs(gpu_dec_s - dec_gpu_before);
-                if (dec_sleep > 0) {
-                    stats.thermal_paced = true;
-                    sleepThermalMs(dec_sleep, params.check_interrupt);
                 }
             }
 
@@ -3719,7 +3667,6 @@ pub fn runReplWithOpts(
     var effort = initial_effort;
     var agent_mode = initial_agent_mode;
     var yolo_mode = initial_yolo;
-    var thermal_mode = base_params.thermal_mode;
     var history: std.ArrayList(ChatMessage) = .empty;
     defer {
         freeChatHistory(allocator, &history);
@@ -3919,24 +3866,24 @@ pub fn runReplWithOpts(
             if (trimmed.len == 0) break;
         } else {
             try out.writeAll("\n");
-            // Compact Pi-style status bar (git branch, context usage, thinking effort, power mode, session id)
+            // Compact Pi-style status bar (git branch, context usage, thinking effort, session id)
             const cur_pos_sb = session.currentPos();
             const ctx_pct_sb: usize = if (session.max_ctx > 0) (cur_pos_sb * 100) / session.max_ctx else 0;
             const git_br = agent.detectGitBranch(allocator, io);
             defer if (git_br) |gb| allocator.free(gb);
             if (git_br) |gb| {
-                try out.print("{s}── git:{s} · ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · power:{s} · {s} ──{s}\n", .{
+                try out.print("{s}── git:{s} · ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · {s} ──{s}\n", .{
                     th.dim, gb,
                     @as(f64, @floatFromInt(cur_pos_sb)) / 1000.0,
                     @as(f64, @floatFromInt(session.max_ctx)) / 1000.0,
-                    ctx_pct_sb, effort.label(), thermal_mode.label(), current_session_id, th.reset,
+                    ctx_pct_sb, effort.label(), current_session_id, th.reset,
                 });
             } else {
-                try out.print("{s}── ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · power:{s} · {s} ──{s}\n", .{
+                try out.print("{s}── ctx {d:.1}K/{d:.0}K ({d}%) · think:{s} · {s} ──{s}\n", .{
                     th.dim,
                     @as(f64, @floatFromInt(cur_pos_sb)) / 1000.0,
                     @as(f64, @floatFromInt(session.max_ctx)) / 1000.0,
-                    ctx_pct_sb, effort.label(), thermal_mode.label(), current_session_id, th.reset,
+                    ctx_pct_sb, effort.label(), current_session_id, th.reset,
                 });
             }
             try out.flush();
@@ -4135,16 +4082,9 @@ pub fn runReplWithOpts(
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/power")) {
-            thermal_mode = switch (thermal_mode) {
-                .auto => .max,
-                .max => .auto,
-            };
-            const ts_now = currentThermalState();
-            const lp_now = currentLowPowerMode();
-            try out.print("[power mode: {s} | chip={s}{s}]\n", .{
-                thermal_mode.label(),
-                thermalLabel(ts_now),
-                if (lp_now) ", macOS Low Power Mode ON" else "",
+            try out.print("[macOS: thermal={s}, low power={s}]\n", .{
+                thermalLabel(currentThermalState()),
+                if (currentLowPowerMode()) "on" else "off",
             });
             try out.flush();
             continue;
@@ -4330,7 +4270,7 @@ pub fn runReplWithOpts(
             }
         }
         if (std.mem.eql(u8, trimmed, "/help")) {
-            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve), /think, /power, /undo (revert last turn's edits), /resume [#|id], /fork [title], /skills, /skill <name> <task>, /compact (LLM semantic summary), /clear, /details (Ctrl-O), Tab (live mid-turn steer), /paste (Ctrl-V), @path[:start-end], /stats, /quit\n");
+            try out.writeAll("Commands: /agent (toggle tools), /yolo (auto-approve), /think, /power (show macOS status), /undo (revert last turn's edits), /resume [#|id], /fork [title], /skills, /skill <name> <task>, /compact (LLM semantic summary), /clear, /details (Ctrl-O), Tab (live mid-turn steer), /paste (Ctrl-V), @path[:start-end], /stats, /quit\n");
             try out.flush();
             continue;
         }
@@ -4642,7 +4582,6 @@ pub fn runReplWithOpts(
             var t_tc_start = Io.Clock.awake.now(io);
 
             var repl_params = base_params;
-            repl_params.thermal_mode = thermal_mode;
             repl_params.show_progress = true;
             repl_params.check_interrupt = true;
             if (effort == .low and repl_params.think_budget == 0) {
@@ -6224,8 +6163,6 @@ fn handleConnection(
         try writeJsonString(jw, cwd_str);
         try jw.writeAll(",\"default_think\":");
         try writeJsonString(jw, def_think);
-        try jw.writeAll(",\"default_power\":");
-        try writeJsonString(jw, base_params.thermal_mode.label());
         try jw.writeAll(",\"thermal\":");
         try writeJsonString(jw, thermalLabel(currentThermalState()));
         try jw.print(",\"low_power\":{s},\"streaming\":{s},\"undo_depth\":{d}}}", .{
@@ -6866,16 +6803,6 @@ fn handleAnthropicMessages(
         }
     }
     if (no_think) params.think_budget = 0;
-    // Heat-smart thinking cap under `Auto` power mode: keeps visible output streaming at 100% speed
-    // while trimming hidden `<think>` token burn when the Mac warms up!
-    if (params.thermal_mode == .auto and params.think_budget > 0) {
-        const ts_b = currentThermalState();
-        if (ts_b >= 2) {
-            params.think_budget = @min(params.think_budget, @as(usize, 192));
-        } else if (ts_b == 1) {
-            params.think_budget = @min(params.think_budget, @as(usize, 384));
-        }
-    }
 
     var stop_seqs: []const []const u8 = &.{};
     defer {
@@ -7628,11 +7555,6 @@ fn handleWebAgent(
     const max_steps: usize = @min(jsonUsize(obj, "max_steps", 20), 32);
 
     var params = base_params;
-    if (obj.get("power")) |pv| {
-        if (pv == .string) {
-            if (ThermalMode.parse(pv.string)) |tm| params.thermal_mode = tm;
-        }
-    }
     var effort: ReasoningEffort = if (default_no_think) .off else if (base_params.think_budget > 0) .low else .high;
     if (obj.get("think")) |tv| {
         if (tv == .string) {
@@ -7792,7 +7714,6 @@ fn handleWebAgent(
     var total_decode_ms: f64 = 0.0;
     var total_spec: usize = 0;
     var total_tools: usize = 0;
-    var any_thermal_paced = false;
     var peak_thermal: u8 = currentThermalState();
     var last_finish: []const u8 = "stop";
 
@@ -7989,7 +7910,6 @@ fn handleWebAgent(
         total_completion += st.completion_tokens;
         total_decode_ms += st.decode_ms;
         total_spec += st.spec_accepted;
-        if (st.thermal_paced) any_thermal_paced = true;
         if (st.peak_thermal_state > peak_thermal) peak_thermal = st.peak_thermal_state;
         last_finish = st.finish_reason;
 
@@ -8197,7 +8117,7 @@ fn handleWebAgent(
     const cur_ts = @max(peak_thermal, currentThermalState());
     const undo_depth_now = g_web_undo.depth() + @as(usize, if (web_turn_undo.entries.items.len > 0) 1 else 0);
     try w.print(
-        "event: stats\ndata: {{\"cached\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"completion_tokens\":{d},\"decode_tps\":{d:.1},\"spec_accepted\":{d},\"ctx_used\":{d},\"max_ctx\":{d},\"tools_run\":{d},\"thermal\":\"{s}\",\"thermal_paced\":{s},\"low_power\":{s},\"undo_depth\":{d}}}\n\n" ++
+        "event: stats\ndata: {{\"cached\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"completion_tokens\":{d},\"decode_tps\":{d:.1},\"spec_accepted\":{d},\"ctx_used\":{d},\"max_ctx\":{d},\"tools_run\":{d},\"thermal\":\"{s}\",\"low_power\":{s},\"undo_depth\":{d}}}\n\n" ++
             "event: done\ndata: {{\"finish_reason\":\"{s}\"}}\n\n",
         .{
             total_cached,
@@ -8210,7 +8130,6 @@ fn handleWebAgent(
             session.max_ctx,
             total_tools,
             thermalLabel(cur_ts),
-            if (any_thermal_paced) "true" else "false",
             if (currentLowPowerMode()) "true" else "false",
             undo_depth_now,
             last_finish,
@@ -8219,7 +8138,7 @@ fn handleWebAgent(
     try w.flush();
 
     std.debug.print(
-        "[airmind-ui] #{d} POST /api/agent | cached={d} prefill={d} ({d:.1} tok/s) | decode={d} ({d:.1} tok/s) | tools={d}{s}\n",
+        "[airmind-ui] #{d} POST /api/agent | cached={d} prefill={d} ({d:.1} tok/s) | decode={d} ({d:.1} tok/s) | tools={d}\n",
         .{
             req_id,
             total_cached,
@@ -8228,7 +8147,6 @@ fn handleWebAgent(
             total_completion,
             dec_tps,
             total_tools,
-            if (any_thermal_paced) " | thermal=paced" else "",
         },
     );
 }

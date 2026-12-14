@@ -486,7 +486,7 @@
 
     <div class="h-right">
       <button class="undo-pill hidden" id="undoPill" onclick="triggerUndo()" title="Revert last AI file edit turn (/undo)">↺ Undo <span id="undoCount"></span></button>
-      <span class="thermal-pill" id="thermalPill" onclick="cyclePower()" style="cursor:pointer" title="Click to toggle Power Mode (Auto / Max)"><span class="thermal-dot"></span><span id="thermalText">warm</span></span>
+      <span class="thermal-pill" id="thermalPill" title="Reported macOS thermal or power state"><span class="thermal-dot"></span><span id="thermalText">warm</span></span>
       <div class="telemetry" title="Real-time Apple Metal decode speed">
         <svg class="spark" viewBox="0 0 46 14"><path id="sparkPath" d="M1 12 L45 12"/></svg>
         <span id="tpsLabel">ready</span>
@@ -529,7 +529,6 @@
             <button class="opt-btn" onclick="cycleThink()">Think · <b class="thinkLbl">Low</b></button>
             <button class="opt-btn" onclick="toggleTools()">Tools · <b class="toolsLbl">On</b></button>
             <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write/Shell · <b class="writeLbl">Off</b></button>
-            <button class="opt-btn" onclick="cyclePower()" title="Power mode: Auto (full speed when cool, paces gently when warm/hot) or Max (always full throttle)">Power · <b class="powerLbl">Auto</b></button>
           </div>
           <button class="run-btn" id="homeRunBtn" onclick="submitFrom('home')">Run <kbd>⌘↵</kbd></button>
         </div>
@@ -581,7 +580,6 @@
             <button class="opt-btn" onclick="cycleThink()">Think · <b class="thinkLbl">Low</b></button>
             <button class="opt-btn" onclick="toggleTools()">Tools · <b class="toolsLbl">On</b></button>
             <button class="opt-btn" onclick="toggleWrite()" title="Allow write_file, edit_file, and run_shell">Write/Shell · <b class="writeLbl">Off</b></button>
-            <button class="opt-btn" onclick="cyclePower()" title="Power mode: Auto (full speed when cool, paces gently when warm/hot) or Max (always full throttle)">Power · <b class="powerLbl">Auto</b></button>
           </div>
           <button class="run-btn" id="docRunBtn" onclick="handleDocRunBtn()">Run <kbd>⌘↵</kbd></button>
         </div>
@@ -598,7 +596,6 @@ const state = {
   tools: true,
   allowWrite: false,
   writeJustEnabled: false,
-  power: localStorage.getItem('airmind_power_v1') === 'max' ? 'max' : 'auto',
   thermal: 'cool',
   lowPower: false,
   sessions: [],
@@ -649,35 +646,24 @@ function fmtK(n) {
 
 function updateOptLabels() {
   const tMap = { off: 'Off', low: 'Low', high: 'High' };
-  const pMap = { auto: 'Auto', max: 'Max' };
   document.querySelectorAll('.thinkLbl').forEach(el => el.textContent = tMap[state.think] || 'Low');
   document.querySelectorAll('.toolsLbl').forEach(el => el.textContent = state.tools ? 'On' : 'Off');
   document.querySelectorAll('.writeLbl').forEach(el => {
     el.textContent = state.allowWrite ? 'On' : 'Off';
     el.parentElement.classList.toggle('warn', state.allowWrite);
   });
-  document.querySelectorAll('.powerLbl').forEach(el => el.textContent = pMap[state.power] || 'Auto');
   const pill = $('thermalPill');
   const ptxt = $('thermalText');
   if (pill && ptxt) {
     pill.className = 'thermal-pill';
-    if (state.thermal === 'hot' || state.thermal === 'critical') {
+    if (state.thermal !== 'cool') {
       pill.classList.add('show', 'warm');
-      ptxt.textContent = state.power === 'max' ? state.thermal : `${state.thermal} · cooling`;
-    } else if (state.thermal === 'warm') {
-      pill.classList.add('show', 'warm');
-      ptxt.textContent = 'warm';
-    } else if (state.lowPower && state.power === 'auto') {
+      ptxt.textContent = state.thermal;
+    } else if (state.lowPower) {
       pill.classList.add('show', 'quiet');
       ptxt.textContent = 'low power';
     }
   }
-}
-
-function cyclePower() {
-  state.power = state.power === 'auto' ? 'max' : 'auto';
-  localStorage.setItem('airmind_power_v1', state.power);
-  updateOptLabels();
 }
 
 function cycleThink() {
@@ -1194,7 +1180,6 @@ function renderTurnEl(turn, idx) {
     foot.className = 'sheet-foot';
     const left = [
       s.decode_tps > 0 ? `${s.decode_tps.toFixed(1)} tok/s` : null,
-      s.thermal_paced ? 'cooling' : null,
       s.spec_accepted > 0 ? `+${s.spec_accepted} spec` : null,
       `cached ${fmtK(s.cached)}`,
       s.prefill_tokens > 0 ? `prefill ${fmtK(s.prefill_tokens)} @ ${Math.round(s.prefill_tps)} tok/s` : null,
@@ -1380,7 +1365,6 @@ async function submitFrom(which) {
         tools: state.tools,
         allow_write: state.allowWrite,
         write_just_enabled: sendWriteEnabled,
-        power: state.power,
       }),
     });
     if (!resp.ok) {
@@ -1547,12 +1531,6 @@ async function fetchStatus() {
     state.status = s;
     if (typeof s.undo_depth === 'number') updateUndoPill(s.undo_depth);
     if (s.default_think) state.think = s.default_think;
-    if (s.default_power === 'max') {
-      state.power = 'max';
-    } else {
-      const savedP = localStorage.getItem('airmind_power_v1');
-      state.power = savedP === 'max' ? 'max' : 'auto';
-    }
     if (s.thermal) state.thermal = s.thermal;
     if (typeof s.low_power === 'boolean') state.lowPower = s.low_power;
     updateOptLabels();

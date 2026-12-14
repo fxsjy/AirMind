@@ -204,7 +204,7 @@ Apple M4 Pro (48 GiB), Zig 0.17.1 ReleaseFast, GSQ-RCO-IQ3_XXS, DFlash2, greedy 
 <details>
 <summary>Long-context checks · 8K to 128K input tokens</summary>
 
-Single runs of the current build using the suite's repeated-text inputs, not cross-build speed comparisons. The machine started Cool before each case; for 32K and above macOS thermal state was sampled about every two seconds. Warm periods are included here, **not** in the Cool-only medians above. Auto mode remained enabled.
+Historical runs using the suite's repeated-text inputs, not cross-build speed comparisons. The machine started Cool before each case; for 32K and above macOS thermal state was sampled about every two seconds. Warm periods are included here, **not** in the Cool-only medians above. The former Auto pacing mode was enabled for these measurements.
 
 | Input tokens | Wall prefill (tok/s) | GPU prefill (tok/s) | First byte (s) | Output tokens | Decode (tok/s) | Observed state |
 | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -315,7 +315,7 @@ AirMind reads GGUF weights directly. Its Metal kernels implement Gated DeltaNet,
 
 For resident models, AirMind primes the independent GGUF weight regions on separate Metal queues during initialization. The first compute encoder waits for those reads to finish. This targets time to first output, not steady-state generation speed; it does not apply to the NVMe expert streaming path.
 
-For prefill, use a long `--prompt` and a small generation budget (e.g. `--tokens 8`). On Macs with at least 48 GiB RAM and sufficient Metal working-set headroom, resident models can process up to 2,048 tokens per chunk. Auto mode caps warm runs at 1,024 and hot runs at 512. Smaller machines and streamed models retain their previous maximum chunk sizes. `chat` does not include the interactive session's thermal sleep time.
+For prefill, use a long `--prompt` and a small generation budget (e.g. `--tokens 8`). On Macs with at least 48 GiB RAM and sufficient Metal working-set headroom, resident models can process up to 2,048 tokens per chunk. Smaller machines and streamed models use smaller chunks. macOS manages thermal throttling. AirMind reports system status (`/power` in the REPL) without adding sleeps, reducing chunk sizes or shortening thinking budgets based on temperature.
 
 During resident-model prefill, the grouped MoE Gate+Up and Down kernels choose an 8–64 row matrix tile in steps of eight for each expert's work. This limits padding to seven rows without dropping routed tokens. Gate+Up looks up the original token for each expert slot and reads a single FP16 input row per token, reusing the HC output when available. Only the resulting expert activations are stored in expert order. `--profile` reports full and partial 64-row tiles, peak per-layer expert load and rows routed to experts with at least 128 rows in one layer. Benchmark both code and repetitive text: the mix of tile sizes depends on how the router distributes tokens across experts.
 

@@ -915,7 +915,7 @@ pub fn main(init: std.process.Init) !u8 {
             const greedy = (temp <= 0.0);
             const t0 = Io.Clock.awake.now(io);
 
-            // Hardware simdgroup_matrix batched prefill, capped by memory and thermal state.
+            // Prefill chunks respect the allocated Metal workspace.
             // For ultra-short prompts (<= 8 tokens), use FP32 M<=4 forwardBatch.
             var first_next_id: u32 = 0;
             var last_logits: []const f32 = &.{};
@@ -1338,7 +1338,6 @@ pub fn main(init: std.process.Init) !u8 {
         var turbo_mode = !is_serve or is_ui;
         var agent_mode = !is_serve;
         var yolo_mode = false;
-        var thermal_mode: airmind.server.ThermalMode = .auto;
         var resume_latest = false;
         var resume_id: ?[]const u8 = null;
         var headless_prompt: ?[]const u8 = null;
@@ -1429,7 +1428,7 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, a, "--no-turbo")) {
                 turbo_mode = false;
             } else if (std.mem.eql(u8, a, "--max-power")) {
-                thermal_mode = .max;
+                // Legacy flag: macOS manages power and thermals.
             } else if (std.mem.eql(u8, a, "--agent")) {
                 agent_mode = true;
             } else if (std.mem.eql(u8, a, "--no-agent")) {
@@ -1628,7 +1627,6 @@ pub fn main(init: std.process.Init) !u8 {
             .seed = seed,
             .mtp_k = mtp_k,
             .use_spec = use_spec,
-            .thermal_mode = thermal_mode,
         };
 
         // Model fingerprint (shard paths + sizes) for disk-persisted startup prefix cache
@@ -1734,7 +1732,6 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --temp <f>        Sampling temperature (auto: 0.45 on IQ2, 0.60 on IQ4 in repl/serve)
         \\  --cache-mb <MiB>  Override GPU Expert LRU cache budget (auto-enabled for 4-bit models > RAM)
         \\  --turbo/--no-turbo Zero-Amputation soft-threshold 4-bit mode (default: on in repl/agent)
-        \\  --max-power       Disable adaptive thermal pacing (default: auto paces gently only when warm/hot)
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
     , .{AIRMIND_VERSION});

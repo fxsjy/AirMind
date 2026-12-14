@@ -3605,6 +3605,67 @@ fn semanticCompactHistory(
     };
 }
 
+/// Replay the most recent user/assistant exchanges to the terminal after `--continue` or `/resume`
+/// so the user immediately sees where the conversation left off (stripping hidden `<think>` and raw tool walls).
+fn printResumedTranscript(out: *Io.Writer, history: []const ChatMessage, th: agent.Theme) !void {
+    const start_idx: usize = if (history.len > 0 and std.mem.eql(u8, history[0].role, "system")) 1 else 0;
+    if (history.len <= start_idx) return;
+
+    // Collect indices of user/assistant messages (skipping raw `tool` payloads; tool names show as compact badges!)
+    var vis_count: usize = 0;
+    for (history[start_idx..]) |m| {
+        if (std.mem.eql(u8, m.role, "user") or std.mem.eql(u8, m.role, "assistant")) vis_count += 1;
+    }
+    if (vis_count == 0) return;
+
+    const max_show: usize = 8;
+    const skip_first: usize = if (vis_count > max_show) vis_count - max_show else 0;
+    if (skip_first > 0) {
+        try out.print("{s}── Resumed History (showing last {d} of {d} turns) ──{s}\n", .{ th.dim, max_show, vis_count, th.reset });
+    } else {
+        try out.print("{s}── Resumed History ({d} messages) ──{s}\n", .{ th.dim, vis_count, th.reset });
+    }
+
+    var seen: usize = 0;
+    for (history[start_idx..]) |m| {
+        if (!std.mem.eql(u8, m.role, "user") and !std.mem.eql(u8, m.role, "assistant")) continue;
+        seen += 1;
+        if (seen <= skip_first) continue;
+
+        if (std.mem.eql(u8, m.role, "user")) {
+            const has_att = std.mem.indexOf(u8, m.content, "\n\n<attached_file ");
+            const body_raw = if (has_att) |ai| m.content[0..ai] else m.content;
+            const body = std.mem.trim(u8, body_raw, " \t\r\n");
+            const cap = validUtf8PrefixLen(body[0..@min(body.len, 400)]);
+            try out.print("{s}You>{s} {s}{s}{s}\n", .{
+                th.purple_b, th.reset,
+                body[0..cap],
+                if (cap < body.len) " ..." else "",
+                if (has_att != null) " \x1b[2m[+attached file]\x1b[0m" else "",
+            });
+        } else {
+            const split = splitThinkReply(m.content, std.mem.indexOf(u8, m.content, "</think>") != null);
+            const body = std.mem.trim(u8, split.visible, " \t\r\n");
+            if (body.len > 0) {
+                const cap = validUtf8PrefixLen(body[0..@min(body.len, 600)]);
+                try out.print("{s}Agent>{s} {s}{s}\n", .{
+                    th.cyan_b, th.reset,
+                    body[0..cap],
+                    if (cap < body.len) " ..." else "",
+                });
+            }
+            if (m.tool_calls.len > 0) {
+                try out.print("  {s}[tools:", .{th.dim});
+                for (m.tool_calls, 0..) |tc, ti| {
+                    try out.print("{s} {s}", .{ if (ti > 0) "," else "", tc.name });
+                }
+                try out.print("]{s}\n", .{th.reset});
+            }
+        }
+    }
+    try out.print("{s}────────────────────────────────────{s}\n", .{ th.dim, th.reset });
+}
+
 pub fn runRepl(
     allocator: Allocator,
     io: Io,
@@ -3725,6 +3786,7 @@ pub fn runReplWithOpts(
     defer if (current_session_title) |t| allocator.free(t);
 
     // Optional `--continue` / `--resume [id]` startup session restoration
+    var resumed_on_startup = false;
     if (opts.resume_latest or opts.resume_id != null) {
         const saved = listSessionsForDir(allocator, io, session_dir) catch &.{};
         defer {
@@ -3751,6 +3813,7 @@ pub fn runReplWithOpts(
                 if (lm.created_ts > 0) current_session_created = lm.created_ts;
                 synced_hist_len = 0;
                 need_close_assistant = false;
+                resumed_on_startup = true;
                 try ui_out.print("{s}[resumed]{s} session {s}{s}{s} ({d} msgs) — \"{s}\"\n", .{
                     th.cyan_b, th.reset, th.teal, lm.id, th.reset, lm.msg_count, lm.title,
                 });
@@ -3783,6 +3846,9 @@ pub fn runReplWithOpts(
         });
         if (loaded_docs_str.len > 0) {
             try out.print("{s}Instructions:{s} {s}{s}{s}\n", .{ th.dim, th.reset, th.teal, loaded_docs_str, th.reset });
+        }
+        if (resumed_on_startup) {
+            try printResumedTranscript(out, history.items, th);
         }
         try out.flush();
     }
@@ -4129,6 +4195,7 @@ pub fn runReplWithOpts(
                 try out.print("{s}[resumed]{s} session {s}{s}{s} ({d} msgs) — \"{s}\"\n", .{
                     th.cyan_b, th.reset, th.teal, lm.id, th.reset, lm.msg_count, lm.title,
                 });
+                try printResumedTranscript(out, history.items, th);
             } else {
                 try out.print("{s}[resume]{s} Session '{s}' not found. Run `/resume` to list.\n", .{ th.red_b, th.reset, arg });
             }

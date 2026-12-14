@@ -276,11 +276,11 @@ pub const DFlash2Drafter = struct {
     buf_kv_k: *c.MtlBuf, // [n_layers][window][n_head_kv * head_dim] FP16 (5 MiB)
     buf_kv_v: *c.MtlBuf, // [n_layers][window][n_head_kv * head_dim] FP16 (5 MiB)
     buf_kv_pos: *c.MtlBuf, // [window] i32 (8 KiB)
-    buf_tap_staging: *c.MtlBuf, // [DFLASH_STAGING_CAP][n_taps * n_embd] F32 (20 MiB)
-    buf_fused_ctx: *c.MtlBuf, // [64][n_embd] F32 (512 KiB)
-    buf_fused_norm: *c.MtlBuf, // [64][n_embd] F32 (512 KiB)
-    buf_ctx_k: *c.MtlBuf, // [64][n_head_kv * head_dim] F32 (64 KiB)
-    buf_ctx_v: *c.MtlBuf, // [64][n_head_kv * head_dim] F32 (64 KiB)
+    buf_tap_staging: *c.MtlBuf, // [staging_cap][n_taps * n_embd] F32
+    buf_fused_ctx: *c.MtlBuf, // [DFLASH_INGEST_CHUNK][n_embd] F32
+    buf_fused_norm: *c.MtlBuf, // [DFLASH_INGEST_CHUNK][n_embd] F32
+    buf_ctx_k: *c.MtlBuf, // [DFLASH_INGEST_CHUNK][n_head_kv * head_dim] F32
+    buf_ctx_v: *c.MtlBuf, // [DFLASH_INGEST_CHUNK][n_head_kv * head_dim] F32
 
     // Block forward scratch (B = 8)
     buf_x_trans: *c.MtlBuf, // [max_cols * 2] half4 (6144 * 16B = 96 KiB)
@@ -686,6 +686,31 @@ pub const DFlash2Drafter = struct {
     /// Project `M` staged target tap rows `[0..M-1]` (at positions `start_pos..start_pos+M-1`)
     /// through `fc -> enc.output_norm -> 5 x (wk + k_norm + RoPE, wv)` and store into FP16 KV ring!
     pub fn encodeIngestTaps(self: *DFlash2Drafter, raw_enc: *anyopaque, M: usize, start_pos: usize) void {
+        self.encodeIngest(raw_enc, M, start_pos, null);
+    }
+
+    // Non-owning target scratch, valid only after the last prefill layer.
+    pub const ProjectedTaps = struct {
+        ctx: *c.MtlBuf,
+        norm: *c.MtlBuf,
+        keys: *c.MtlBuf,
+        values: *c.MtlBuf,
+    };
+
+    pub fn canIngestProjected(self: *const DFlash2Drafter, rows: usize) bool {
+        // Keep the small tail on its original M4/M8 or scalar path.
+        const tail = rows % DFLASH_INGEST_CHUNK;
+        return rows >= 512 and rows <= self.window and rows <= self.staging_cap and (tail == 0 or tail >= 16);
+    }
+
+    pub fn encodeIngest(self: *DFlash2Drafter, raw_enc: *anyopaque, M: usize, start_pos: usize, prepared: ?ProjectedTaps) void {
+        std.debug.assert(prepared == null or self.canIngestProjected(M));
+        const scratch = prepared orelse ProjectedTaps{
+            .ctx = self.buf_fused_ctx,
+            .norm = self.buf_fused_norm,
+            .keys = self.buf_ctx_k,
+            .values = self.buf_ctx_v,
+        };
         if (M == 0) return;
         const enc: *c.MtlEnc = @ptrCast(raw_enc);
         const feat_dim: usize = self.n_taps * self.n_embd;
@@ -696,51 +721,53 @@ pub const DFlash2Drafter = struct {
         var off_m: usize = 0;
         while (off_m < M) {
             // A single dispatch must not wrap onto a slot another row still writes.
-            const chunk: usize = @min(DFLASH_INGEST_CHUNK, self.window, M - off_m);
+            const chunk: usize = if (prepared != null) M else @min(DFLASH_INGEST_CHUNK, self.window, M - off_m);
             const chunk_u: u32 = @intCast(chunk);
             const tap_byte_off: u64 = @intCast(off_m * feat_dim * 4);
 
             // 1. fc.weight: [chunk, 10240] -> [chunk, 2048]
             //    - chunk >= 16 (prefill): hardware simdgroup_matrix (`p_q8_sgm`)
             //    - chunk <= 8  (decode):  vectorized half4 X_T (`p_q8_m4` / `p_q8_m8`)
-            if (chunk >= 16 and (feat_dim & 31) == 0) {
-                const sp = DFlashSgmParams{
-                    .cols = @intCast(feat_dim),
-                    .rows = @intCast(self.n_embd),
-                    .row_bytes = fc_row_bytes,
-                    .M = chunk_u,
-                    .extra0 = 0,
-                    .extra1 = 0,
-                };
-                const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, self.buf_fused_ctx, self.buf_fused_ctx, self.w_buf };
-                const offs = [_]u64{ self.off_fc, tap_byte_off, 0, 0, 0 };
-                c.mtl_enc_run(enc, self.p_q8_sgm, &bufs, &offs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(self.n_embd)) + 63) / 64, 1, 128, 1, 1);
-            } else if (chunk <= 8) {
-                self.encodeTranspose(enc, self.buf_tap_staging, tap_byte_off, @intCast(feat_dim), chunk_u);
-                self.encodeQ8FromTrans(enc, self.off_fc, self.buf_fused_ctx, @intCast(feat_dim), @intCast(self.n_embd), fc_row_bytes, chunk_u);
-            } else {
-                const mp = DFlashMatParams{
-                    .cols = @intCast(feat_dim),
-                    .rows = @intCast(self.n_embd),
-                    .row_bytes = fc_row_bytes,
-                    .M = chunk_u,
-                };
-                const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, self.buf_fused_ctx };
-                const offs = [_]u64{ self.off_fc, tap_byte_off, 0 };
-                c.mtl_enc_run(enc, self.p_q8_matmul, &bufs, &offs, 3, &mp, @sizeOf(DFlashMatParams), (@as(u32, @intCast(self.n_embd)) + 3) / 4, 1, 1, 64, 1, 1);
+            if (prepared == null) {
+                if (chunk >= 16 and (feat_dim & 31) == 0) {
+                    const sp = DFlashSgmParams{
+                        .cols = @intCast(feat_dim),
+                        .rows = @intCast(self.n_embd),
+                        .row_bytes = fc_row_bytes,
+                        .M = chunk_u,
+                        .extra0 = 0,
+                        .extra1 = 0,
+                    };
+                    const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, scratch.ctx, scratch.ctx, self.w_buf };
+                    const offs = [_]u64{ self.off_fc, tap_byte_off, 0, 0, 0 };
+                    c.mtl_enc_run(enc, self.p_q8_sgm, &bufs, &offs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(self.n_embd)) + 63) / 64, 1, 128, 1, 1);
+                } else if (chunk <= 8) {
+                    self.encodeTranspose(enc, self.buf_tap_staging, tap_byte_off, @intCast(feat_dim), chunk_u);
+                    self.encodeQ8FromTrans(enc, self.off_fc, scratch.ctx, @intCast(feat_dim), @intCast(self.n_embd), fc_row_bytes, chunk_u);
+                } else {
+                    const mp = DFlashMatParams{
+                        .cols = @intCast(feat_dim),
+                        .rows = @intCast(self.n_embd),
+                        .row_bytes = fc_row_bytes,
+                        .M = chunk_u,
+                    };
+                    const bufs = [_]*c.MtlBuf{ self.w_buf, self.buf_tap_staging, scratch.ctx };
+                    const offs = [_]u64{ self.off_fc, tap_byte_off, 0 };
+                    c.mtl_enc_run(enc, self.p_q8_matmul, &bufs, &offs, 3, &mp, @sizeOf(DFlashMatParams), (@as(u32, @intCast(self.n_embd)) + 3) / 4, 1, 1, 64, 1, 1);
+                }
             }
 
             // 2. enc.output_norm: RMSNorm([chunk, 2048])
             {
                 const np = DFlashNormParams{ .dim = @intCast(self.n_embd), .eps = self.rms_eps };
-                const bufs = [_]*c.MtlBuf{ self.buf_fused_ctx, self.w_buf, self.buf_fused_norm };
+                const bufs = [_]*c.MtlBuf{ scratch.ctx, self.w_buf, scratch.norm };
                 const offs = [_]u64{ 0, self.off_enc_norm, 0 };
                 c.mtl_enc_run(enc, self.p_rmsnorm, &bufs, &offs, 3, &np, @sizeOf(DFlashNormParams), chunk_u, 1, 1, 256, 1, 1);
             }
 
             // 3. Per draft layer: wk -> k_norm + RoPE, wv -> FP16 ring store (share ONE transpose across all 5 layers!)
             if (chunk <= 8) {
-                self.encodeTranspose(enc, self.buf_fused_norm, 0, @intCast(self.n_embd), chunk_u);
+                self.encodeTranspose(enc, scratch.norm, 0, @intCast(self.n_embd), chunk_u);
             }
             for (0..self.n_layers) |dl| {
                 const ly = self.layers[dl];
@@ -753,23 +780,23 @@ pub const DFlash2Drafter = struct {
                         .extra0 = 0,
                         .extra1 = 0,
                     };
-                    const kbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_k, self.buf_ctx_k, self.w_buf };
+                    const kbufs = [_]*c.MtlBuf{ self.w_buf, scratch.norm, scratch.keys, scratch.keys, self.w_buf };
                     const koffs = [_]u64{ ly.attn_k, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, self.p_q8_sgm, &kbufs, &koffs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(kv_dim)) + 63) / 64, 1, 128, 1, 1);
 
-                    const vbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_v, self.buf_ctx_v, self.w_buf };
+                    const vbufs = [_]*c.MtlBuf{ self.w_buf, scratch.norm, scratch.values, scratch.values, self.w_buf };
                     const voffs = [_]u64{ ly.attn_v, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, self.p_q8_sgm, &vbufs, &voffs, 5, &sp, @sizeOf(DFlashSgmParams), (chunk_u + 31) / 32, (@as(u32, @intCast(kv_dim)) + 63) / 64, 1, 128, 1, 1);
                 } else if (chunk <= 8) {
-                    self.encodeQ8FromTrans(enc, ly.attn_k, self.buf_ctx_k, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
-                    self.encodeQ8FromTrans(enc, ly.attn_v, self.buf_ctx_v, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
+                    self.encodeQ8FromTrans(enc, ly.attn_k, scratch.keys, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
+                    self.encodeQ8FromTrans(enc, ly.attn_v, scratch.values, @intCast(self.n_embd), @intCast(kv_dim), embd_row_bytes, chunk_u);
                 } else {
                     const mp = DFlashMatParams{ .cols = @intCast(self.n_embd), .rows = @intCast(kv_dim), .row_bytes = embd_row_bytes, .M = chunk_u };
-                    const kbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_k };
+                    const kbufs = [_]*c.MtlBuf{ self.w_buf, scratch.norm, scratch.keys };
                     const koffs = [_]u64{ ly.attn_k, 0, 0 };
                     c.mtl_enc_run(enc, self.p_q8_matmul, &kbufs, &koffs, 3, &mp, @sizeOf(DFlashMatParams), (@as(u32, @intCast(kv_dim)) + 3) / 4, 1, 1, 64, 1, 1);
 
-                    const vbufs = [_]*c.MtlBuf{ self.w_buf, self.buf_fused_norm, self.buf_ctx_v };
+                    const vbufs = [_]*c.MtlBuf{ self.w_buf, scratch.norm, scratch.values };
                     const voffs = [_]u64{ ly.attn_v, 0, 0 };
                     c.mtl_enc_run(enc, self.p_q8_matmul, &vbufs, &voffs, 3, &mp, @sizeOf(DFlashMatParams), (@as(u32, @intCast(kv_dim)) + 3) / 4, 1, 1, 64, 1, 1);
                 }
@@ -782,7 +809,7 @@ pub const DFlash2Drafter = struct {
                         .eps = self.rms_eps,
                         .theta = self.rope_theta,
                     };
-                    const rbufs = [_]*c.MtlBuf{ self.buf_ctx_k, self.w_buf };
+                    const rbufs = [_]*c.MtlBuf{ scratch.keys, self.w_buf };
                     const roffs = [_]u64{ 0, ly.attn_k_norm };
                     c.mtl_enc_run(enc, self.p_head_norm_rope, &rbufs, &roffs, 2, &rp, @sizeOf(DFlashHeadNormRopeParams), @intCast(self.n_head_kv), chunk_u, 1, 64, 1, 1);
                 }
@@ -796,7 +823,7 @@ pub const DFlash2Drafter = struct {
                         .n_head_kv = @intCast(self.n_head_kv),
                         .head_dim = @intCast(self.head_dim),
                     };
-                    const sbufs = [_]*c.MtlBuf{ self.buf_ctx_k, self.buf_ctx_v, self.buf_kv_k, self.buf_kv_v, self.buf_kv_pos };
+                    const sbufs = [_]*c.MtlBuf{ scratch.keys, scratch.values, self.buf_kv_k, self.buf_kv_v, self.buf_kv_pos };
                     const soffs = [_]u64{ 0, 0, 0, 0, 0 };
                     c.mtl_enc_run(enc, self.p_kv_store, &sbufs, &soffs, 5, &sp, @sizeOf(DFlashKvStoreParams), (@as(u32, @intCast(kv_dim)) + 255) / 256, chunk_u, 1, 256, 1, 1);
                 }
@@ -1147,6 +1174,19 @@ pub const DFlash2Drafter = struct {
         return gpu_s;
     }
 };
+
+test "DFlash2 projected prefill fits the ring and preserves short tail dispatches" {
+    var draft: DFlash2Drafter = undefined;
+    draft.window = 2048;
+    draft.staging_cap = 2048;
+    for ([_]usize{ 0, 8, 256, 511, 513, 520, 527, 2049 }) |n| try std.testing.expect(!draft.canIngestProjected(n));
+    for ([_]usize{ 512, 528, 545, 1024, 1536, 2048 }) |n| try std.testing.expect(draft.canIngestProjected(n));
+    draft.window = 512;
+    try std.testing.expect(!draft.canIngestProjected(1024));
+    draft.window = 2048;
+    draft.staging_cap = 512;
+    try std.testing.expect(!draft.canIngestProjected(1024));
+}
 
 test "DFlash2 RMSNorm broadcasts one scale to all SIMD groups and transposed rows" {
     const source = @embedFile("qwen4.metal");

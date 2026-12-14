@@ -182,6 +182,7 @@ const QuantTablesC = extern struct {
 
 const MatVecParams = extern struct { cols: u32, rows: u32, row_bytes: u32, ggml_type: u32 };
 const HcNormParams = extern struct { n_embd: u32, eps: f32 };
+const HcPrefillNormParams = extern struct { n_embd: u32, eps: f32, scales_only: u32 };
 const HcDownParams = extern struct { hc_dim: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, has_inject: u32 };
 const HcUpParams = extern struct { n_embd: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32 };
 const PleParams = extern struct { n_embd: u32, hc_dim: u32, kern: u32, dil: u32, hist_len: u32, eps: f32 };
@@ -340,7 +341,7 @@ const BatchMatParams = extern struct { cols: u32, rows: u32, row_bytes: u32, ggm
 const BatchHcDownParams = extern struct { hc_dim: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, has_inject: u32, M: u32, up_type: u32 };
 const BatchHcUpParams = extern struct { n_embd: u32, hc_lr: u32, hc_mult: u32, row_bytes: u32, ggml_type: u32, M: u32 };
 const BatchPleConvParams = extern struct { hc_dim: u32, kern: u32, dil: u32, hist_len: u32, M: u32, update_res: u32 };
-const BatchGdnConvParams = extern struct { conv_dim: u32, qkvz_stride: u32, kern: u32, M: u32, write_out: u32 };
+const BatchGdnConvParams = extern struct { conv_dim: u32, qkvz_stride: u32, kern: u32, M: u32, write_out: u32, qk_channels: u32 = 0, eps: f32 = 0 };
 const BatchL2Params = extern struct { head_dim: u32, conv_dim: u32, eps: f32 };
 const GdnGateParams = extern struct { heads: u32, conv_dim: u32, qkvz_stride: u32, eps: f32, to_half: u32 };
 const BatchGdnRecParams = extern struct { S: u32, H_k: u32, H_v: u32, key_dim: u32, conv_dim: u32, qkvz_stride: u32, M: u32, write_out: u32, eps: f32 };
@@ -2136,14 +2137,9 @@ pub const MetalEngine = struct {
                 }
                 {
                     const e = c.mtl_enc_begin(self.ctx);
-                    const gcp = BatchGdnConvParams{ .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .kern = @intCast(cfg.ssm_conv_kernel), .M = M_u, .write_out = 1 };
                     const cbufs = [_]*c.MtlBuf{ self.buf_gdn_qkvz, self.buf_f32, self.buf_gdn_conv_hist[src_bank], self.buf_gdn_conv_hist[dst_bank], self.buf_gdn_conv_out };
                     const coffs = [_]u64{ 0, lg.gdn_conv1d, conv_hist_off, conv_hist_off, 0 };
-                    c.mtl_enc_run(e, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, (M_u + 15) / 16, 1, 256, 1, 1);
-                    const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = conv_dim, .eps = cfg.rms_eps };
-                    const l2b = [_]*c.MtlBuf{self.buf_gdn_conv_out};
-                    const l2o = [_]u64{0};
-                    c.mtl_enc_run(e, self.p_gdn_l2norm_qk_b, &l2b, &l2o, 1, &l2p, @sizeOf(BatchL2Params), @intCast(2 * cfg.ssm_n_k_heads), M_u, 1, 128, 1, 1);
+                    self.encodePrefillConv(e, &cbufs, &coffs, conv_dim, qkvz_stride, M_u);
                     const grp = BatchGdnRecParams{ .S = @intCast(cfg.ssm_state_size), .H_k = @intCast(cfg.ssm_n_k_heads), .H_v = @intCast(cfg.ssm_n_v_heads), .key_dim = key_dim, .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .M = M_u, .write_out = 1, .eps = cfg.rms_eps };
                     const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, self.buf_gdn_ssm_state[src_bank], self.buf_gdn_ssm_state[dst_bank], self.buf_gdn_attn_out };
                     const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
@@ -3349,16 +3345,9 @@ pub const MetalEngine = struct {
             self.encodeSgmGemmOpt(enc, lg.gdn_qkv_gate, self.buf_cur, 0, self.buf_gdn_qkvz, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
             self.encodeSgmGemmOpt(enc, lg.gdn_beta_alpha, self.buf_cur, 0, self.buf_gdn_ba, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
 
-            const gcp = BatchGdnConvParams{ .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .kern = @intCast(cfg.ssm_conv_kernel), .M = M_u, .write_out = 1 };
             const cbufs = [_]*c.MtlBuf{ self.buf_gdn_qkvz, self.buf_f32, conv_src, conv_dst, self.buf_gdn_conv_out };
             const coffs = [_]u64{ 0, lg.gdn_conv1d, conv_hist_off, conv_hist_off, 0 };
-            c.mtl_enc_run(enc, self.p_gdn_conv_silu_b, &cbufs, &coffs, 5, &gcp, @sizeOf(BatchGdnConvParams), (conv_dim + 255) / 256, (M_u + 15) / 16, 1, 256, 1, 1);
-
-            const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = conv_dim, .eps = cfg.rms_eps };
-            const l2b = [_]*c.MtlBuf{self.buf_gdn_conv_out};
-            const l2o = [_]u64{0};
-            c.mtl_enc_run(enc, self.p_gdn_l2norm_qk_b, &l2b, &l2o, 1, &l2p, @sizeOf(BatchL2Params), @intCast(2 * cfg.ssm_n_k_heads), M_u, 1, 128, 1, 1);
-
+            self.encodePrefillConv(enc, &cbufs, &coffs, conv_dim, qkvz_stride, M_u);
             const grp = BatchGdnRecParams{ .S = @intCast(cfg.ssm_state_size), .H_k = @intCast(cfg.ssm_n_k_heads), .H_v = @intCast(cfg.ssm_n_v_heads), .key_dim = key_dim, .conv_dim = conv_dim, .qkvz_stride = qkvz_stride, .M = M_u, .write_out = 1, .eps = cfg.rms_eps };
             const rbufs = [_]*c.MtlBuf{ self.buf_gdn_conv_out, self.buf_gdn_qkvz, self.buf_gdn_ba, self.buf_f32, self.buf_f32, self.buf_f32, ssm_src, ssm_dst, self.buf_gdn_attn_out };
             const roffs = [_]u64{ 0, 0, 0, lg.gdn_ssm_a, lg.gdn_dt_bias, lg.gdn_ssm_norm, ssm_state_off, ssm_state_off, 0 };
@@ -3671,7 +3660,7 @@ pub const MetalEngine = struct {
 
         if (ingest_dflash) {
             if (self.dflash2) |*df| {
-                df.encodeIngestTaps(@ptrCast(enc), M, base_pos);
+                self.encodeDraftPrefill(enc, df, M, base_pos);
             }
         }
         gpu_s += c.mtl_enc_commit_and_wait(enc);
@@ -3682,12 +3671,72 @@ pub const MetalEngine = struct {
         return .{ .argmax_id = if (compute_last_logits) argmax_ptr.* else 0, .gpu_seconds = gpu_s };
     }
 
+    fn encodeDraftPrefill(self: *MetalEngine, enc: *c.MtlEnc, df: *dflash2_mod.DFlash2Drafter, m: usize, pos: usize) void {
+        const cols = df.n_taps * df.n_embd;
+        const rows = df.n_embd;
+        // Projection scratch holds >= 8 * n_embd floats per token. Its half
+        // input is dead by the time the draft layers need K scratch.
+        if (!df.canIngestProjected(m) or rows != self.cfg.n_embd or cols % 32 != 0 or
+            cols > 16 * rows or df.n_head_kv * df.head_dim > rows or cols * rows * 2 > self.buf_w_f16_bytes)
+        {
+            df.encodeIngestTaps(@ptrCast(enc), m, pos);
+            return;
+        }
+        const fc = GpuTensor{
+            .buf = @ptrCast(df.w_buf),
+            .offset = df.off_fc,
+            .ggml_type = .q8_0,
+            .cols = @intCast(cols),
+            .rows = @intCast(rows),
+            .row_bytes = @intCast(cols / 32 * 34),
+            .exp_bytes = 0,
+        };
+        const w = self.encodeHalfWeights(enc, fc);
+        const cp = F32ToF16Params{ .count4 = @intCast(m * cols / 4) };
+        const cb = [_]*c.MtlBuf{ @ptrCast(df.buf_tap_staging), self.buf_gdn_qkvz };
+        const off = [_]u64{ 0, 0, 0, 0 };
+        c.mtl_enc_run(enc, self.p_f32_to_f16, &cb, &off, 2, &cp, @sizeOf(F32ToF16Params), (cp.count4 + 255) / 256, 1, 1, 256, 1, 1);
+        const sp = SgmGemmParams{ .cols = fc.cols, .rows = fc.rows, .row_bytes = fc.row_bytes, .M = @intCast(m), .extra0 = 0, .extra1 = 0 };
+        const gb = [_]*c.MtlBuf{ w.buf, self.buf_gdn_qkvz, self.buf_moe_sh_down, self.buf_moe_sh_down };
+        const pipe = self.getSpecPipe(PipeKind.gemm_f16_sgm, 0, 0);
+        c.mtl_enc_run(enc, pipe, &gb, &off, 4, &sp, @sizeOf(SgmGemmParams), (sp.M + 63) / 64, (sp.rows + 63) / 64, 1, 128, 1, 1);
+        df.encodeIngest(@ptrCast(enc), m, pos, .{
+            .ctx = @ptrCast(self.buf_moe_sh_down),
+            .norm = @ptrCast(self.buf_xn_hc),
+            .keys = @ptrCast(self.buf_gdn_qkvz),
+            .values = @ptrCast(self.buf_gdn_conv_out),
+        });
+    }
+
     // The projection will read the cached half input iff the full GEMM path
     // fits. Short batches and streaming models still need the FP32 output.
     fn usesHalfInput(self: *const MetalEngine, w: GpuTensor, M: u32) bool {
         if (M < 128 or (w.cols & 31) != 0) return false;
         if (@as(usize, M) * w.cols * 2 > self.buf_x_f16_bytes) return false;
         return w.ggml_type == .f16 or w.ggml_type == .q8_0 or @as(usize, w.rows) * w.cols * 2 <= self.buf_w_f16_bytes;
+    }
+
+    fn encodePrefillConv(self: *MetalEngine, enc: *c.MtlEnc, bufs: *const [5]*c.MtlBuf, offs: *const [5]u64, dim: u32, stride: u32, m: u32) void {
+        const cfg = &self.cfg;
+        const fused = m >= 128 and cfg.ssm_conv_kernel == 4 and cfg.ssm_state_size == 128;
+        const threads: u32 = if (fused) 128 else 256;
+        const heads: u32 = @intCast(2 * cfg.ssm_n_k_heads);
+        const params = BatchGdnConvParams{
+            .conv_dim = dim,
+            .qkvz_stride = stride,
+            .kern = @intCast(cfg.ssm_conv_kernel),
+            .M = m,
+            .write_out = 1,
+            .qk_channels = if (fused) heads * 128 else 0,
+            .eps = cfg.rms_eps,
+        };
+        c.mtl_enc_run(enc, self.p_gdn_conv_silu_b, bufs, offs, 5, &params, @sizeOf(BatchGdnConvParams), (dim + threads - 1) / threads, (m + 15) / 16, 1, threads, 1, 1);
+        if (!fused) {
+            const l2p = BatchL2Params{ .head_dim = @intCast(cfg.ssm_state_size), .conv_dim = dim, .eps = cfg.rms_eps };
+            const l2b = [_]*c.MtlBuf{bufs[4]};
+            const l2o = [_]u64{offs[4]};
+            c.mtl_enc_run(enc, self.p_gdn_l2norm_qk_b, &l2b, &l2o, 1, &l2p, @sizeOf(BatchL2Params), heads, m, 1, 128, 1, 1);
+        }
     }
 
     fn encodeGdnRecurrence(enc: *c.MtlEnc, pipe: *c.MtlPipe, bufs: *const [9]*c.MtlBuf, offsets: *const [9]u64, params: BatchGdnRecParams) void {
@@ -3818,26 +3867,24 @@ pub const MetalEngine = struct {
         const up_w_bytes: usize = @as(usize, up_w.rows) * @as(usize, up_w.cols) * 2;
         const hc_x_need: usize = @as(usize, M) * @as(usize, n_embd * hc_mult) * 2;
         if (M >= 128 and down_w_bytes <= self.buf_w_f16_bytes and up_w_bytes <= self.buf_w_f16_bytes and hc_x_need <= self.buf_x_f16_bytes and (down_w.cols & 31) == 0 and (up_w.cols & 31) == 0) {
-            // Fast FP32-exact fused HC Mix: single-pass res_hc read -> FP32 xn_hc + FP16 buf_x_f16 (zero k_f32_to_f16!)
-            // 1. Single-pass res_hc -> FP32 buf_xn_hc (exact!) + FP16 buf_x_f16 (ready for hc_down!)
-            const np = HcNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps };
+            // The MPP pair can reconstruct normalized FP32 activations from
+            // residuals and per-stream scales. The fallback needs full rows.
+            const paired = self.p_hc_down_mpp != null and self.p_hc_up_sum4_mpp != null and
+                down_w.cols == 8192 and down_w.rows == 260 and up_w.cols == 256 and up_w.rows == 8192;
+            const np = HcPrefillNormParams{ .n_embd = n_embd, .eps = self.cfg.rms_eps, .scales_only = @intFromBool(paired) };
             const nbufs = [_]*c.MtlBuf{ self.buf_res_hc, self.buf_f32, self.buf_xn_hc, self.buf_x_f16 };
             const noffs = [_]u64{ residual_offset, norm_off, 0, 0 };
-            c.mtl_enc_run(enc, self.p_hc_norm_f16_prefill, &nbufs, &noffs, 4, &np, @sizeOf(HcNormParams), hc_mult, M, 1, 256, 1, 1);
+            c.mtl_enc_run(enc, self.p_hc_norm_f16_prefill, &nbufs, &noffs, 4, &np, @sizeOf(HcPrefillNormParams), hc_mult, M, 1, 256, 1, 1);
 
-            // These kernels share a half low-rank buffer. Select them together:
-            // the generic path below stores float and converts before Up.
-            if (self.p_hc_down_mpp != null and self.p_hc_up_sum4_mpp != null and
-                down_w.cols == 8192 and down_w.rows == 260 and up_w.cols == 256 and up_w.rows == 8192)
-            {
+            if (paired) {
                 const down = self.encodeHalfWeights(enc, down_w);
                 const db = [_]*c.MtlBuf{ down.buf, self.buf_x_f16, self.buf_hc_lo, self.buf_hc_inject };
                 const doff = [_]u64{ down.offset, 0, 0, 0 };
                 c.mtl_enc_run(enc, self.p_hc_down_mpp.?, &db, &doff, 4, &M, @sizeOf(u32), (M + 63) / 64, 17, 1, 64, 1, 1);
                 const up = self.encodeHalfWeights(enc, up_w);
-                const ub = [_]*c.MtlBuf{ up.buf, self.buf_hc_lo, self.buf_cur, self.buf_xn_hc, self.buf_x_f16 };
-                const uoff = [_]u64{ up.offset, 0, 0, 0, 0 };
-                c.mtl_enc_run(enc, self.p_hc_up_sum4_mpp.?, &ub, &uoff, 5, &M, @sizeOf(u32), (M + 31) / 32, n_embd / 32, 1, 64, 1, 1);
+                const ub = [_]*c.MtlBuf{ up.buf, self.buf_hc_lo, self.buf_cur, self.buf_xn_hc, self.buf_x_f16, self.buf_res_hc, self.buf_f32 };
+                const uoff = [_]u64{ up.offset, 0, 0, 0, 0, residual_offset, norm_off };
+                c.mtl_enc_run(enc, self.p_hc_up_sum4_mpp.?, &ub, &uoff, 7, &M, @sizeOf(u32), (M + 31) / 32, n_embd / 32, 1, 64, 1, 1);
                 return true;
             }
 
@@ -5504,7 +5551,7 @@ test "MPP HC Up matches separate weighted output and sum including a partial til
     defer c.mtl_pipe_free(sum);
     const m: u32 = 129;
     const count = m * 2048;
-    const sizes = [_]usize{ 8192 * 256 * 2, m * 256 * 2, count * 4, count * 16, count * 2, count * 16, count * 4, count * 2 };
+    const sizes = [_]usize{ 8192 * 256 * 2, m * 256 * 2, count * 4, count * 16, count * 2, count * 16, count * 4, count * 2, count * 16 + 256, 8192 * 4 + 128, m * 16, count * 8, count * 8 };
     var bufs: [sizes.len]*c.MtlBuf = undefined;
     var allocated: usize = 0;
     defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
@@ -5517,18 +5564,33 @@ test "MPP HC Up matches separate weighted output and sum including a partial til
         const data: [*]f16 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[i])));
         for (0..sizes[i] / 2) |j| data[j] = @floatCast((@as(f32, @floatFromInt(j % 137)) - 68) / 257);
     }
-    const xn: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[3])));
-    for (0..count * 4) |j| xn[j] = (@as(f32, @floatFromInt(j % 243)) - 121) / 87;
+    const norm = try makePipe(ctx, "k_hc_norm_f16_prefill");
+    defer c.mtl_pipe_free(norm);
+    const weights: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[9])));
+    for (0..8192) |j| weights[j + 32] = @as(f32, @floatFromInt(10 + j % 79)) / 53;
+    const xn: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[8])));
+    for (0..count * 4) |j| xn[j + 64] = (@as(f32, @floatFromInt(j % 243)) - 121) / 87;
     const gp = SgmGemmParams{ .cols = 256, .rows = 8192, .row_bytes = 512, .M = m, .extra0 = 0, .extra1 = 0 };
     const sp = HcMeanParams{ .n_embd = 2048, .M = m };
     const gb = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[5], bufs[3] };
     const sb = [_]*c.MtlBuf{ bufs[5], bufs[6], bufs[7] };
     const off: [5]u64 = @splat(0);
     const enc = c.mtl_enc_begin(ctx);
+    for (0..2) |i| {
+        const np = HcPrefillNormParams{ .n_embd = 2048, .eps = 1e-6, .scales_only = @intCast(i) };
+        const nb = [_]*c.MtlBuf{ bufs[8], bufs[9], bufs[if (i == 0) 3 else 10], bufs[11 + i] };
+        const no = [_]u64{ 256, 128, 0, 0 };
+        c.mtl_enc_run(enc, norm, &nb, &no, 4, &np, @sizeOf(HcPrefillNormParams), 4, m, 1, 256, 1, 1);
+    }
     c.mtl_enc_run(enc, gemm, &gb, &off, 4, &gp, @sizeOf(SgmGemmParams), (m + 63) / 64, 128, 1, 128, 1, 1);
     c.mtl_enc_run(enc, sum, &sb, &off, 3, &sp, @sizeOf(HcMeanParams), 8, m, 1, 256, 1, 1);
-    c.mtl_enc_run(enc, fused, &bufs, &off, 5, &m, @sizeOf(u32), (m + 31) / 32, 64, 1, 64, 1, 1);
+    const ub = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[2], bufs[10], bufs[4], bufs[8], bufs[9] };
+    const uoff = [_]u64{ 0, 0, 0, 0, 0, 256, 128 };
+    c.mtl_enc_run(enc, fused, &ub, &uoff, 7, &m, @sizeOf(u32), (m + 31) / 32, 64, 1, 64, 1, 1);
     _ = c.mtl_enc_commit_and_wait(enc);
+    const full: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[11]));
+    const compact: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[12]));
+    try std.testing.expectEqualSlices(u8, full[0..sizes[11]], compact[0..sizes[12]]);
     for ([_]usize{ 2, 4 }, 6..) |actual, expected| {
         const ref: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[expected]));
         const got: [*]const u8 = @ptrCast(c.mtl_buf_contents(bufs[actual]));
@@ -5845,6 +5907,46 @@ test "Metal GDN four-tap convolution carries history across the 16-token boundar
             try std.testing.expectApproxEqAbs(sum / (1 + @exp(-sum)), data[4][i], 0.00001);
         }
         for (0..3 * dim) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(n * dim + i)), data[3][i]);
+    }
+}
+
+test "Metal GDN prefill convolution matches standalone QK normalization and history" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const conv = try makePipe(ctx, "k_gdn_conv_silu_batch");
+    defer c.mtl_pipe_free(conv);
+    const norm = try makePipe(ctx, "k_gdn_l2norm_qk_batch");
+    defer c.mtl_pipe_free(norm);
+    const dim = 512;
+    const stride = 768;
+    const m = 145;
+    const sizes = [_]usize{ m * stride, dim * 4, dim * 3, dim * 3, m * dim, dim * 3, m * dim };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var data: [sizes.len][*]f32 = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |len, i| {
+        bufs[i] = try allocZeroed(ctx, len * 4);
+        allocated += 1;
+        data[i] = @ptrCast(@alignCast(c.mtl_buf_contents(bufs[i])));
+        if (i < 3) {
+            for (0..len) |j| data[i][j] = (@as(f32, @floatFromInt((j * 73 + j / 71) % 311)) - 155) / 173;
+        }
+    }
+    const offsets: [5]u64 = @splat(0);
+    const enc = c.mtl_enc_begin(ctx);
+    var params = BatchGdnConvParams{ .conv_dim = dim, .qkvz_stride = stride, .kern = 4, .M = m, .write_out = 1, .eps = 1e-6 };
+    c.mtl_enc_run(enc, conv, &bufs, &offsets, 5, &params, @sizeOf(BatchGdnConvParams), dim / 256, (m + 15) / 16, 1, 256, 1, 1);
+    const l2 = BatchL2Params{ .head_dim = 128, .conv_dim = dim, .eps = params.eps };
+    const l2bufs = [_]*c.MtlBuf{bufs[4]};
+    c.mtl_enc_run(enc, norm, &l2bufs, &offsets, 1, &l2, @sizeOf(BatchL2Params), 2, m, 1, 128, 1, 1);
+    params.qk_channels = 256;
+    const fused = [_]*c.MtlBuf{ bufs[0], bufs[1], bufs[2], bufs[5], bufs[6] };
+    c.mtl_enc_run(enc, conv, &fused, &offsets, 5, &params, @sizeOf(BatchGdnConvParams), dim / 128, (m + 15) / 16, 1, 128, 1, 1);
+    _ = c.mtl_enc_commit_and_wait(enc);
+    for (3..5) |i| {
+        try std.testing.expect(!std.mem.allEqual(f32, data[i][0..sizes[i]], 0));
+        try std.testing.expectEqualSlices(f32, data[i][0..sizes[i]], data[i + 2][0..sizes[i]]);
     }
 }
 

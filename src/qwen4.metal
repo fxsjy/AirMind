@@ -3546,6 +3546,8 @@ struct BatchGdnConvParams {
     uint kern;
     uint M;
     uint write_out; // 1 = normal, 0 = rollback replay only
+    uint qk_channels; // nonzero: 128 threads per complete Q/K head
+    float eps;
 };
 
 // Double-buffered GDN causal conv1d parallelized across BOTH channels & 16-token M-blocks (reads hist_in, writes hist_out!)
@@ -3559,6 +3561,7 @@ kernel void k_gdn_conv_silu_batch(
     uint2 gid                       [[thread_position_in_grid]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
+    threadgroup float sums[16][4];
     uint c = gid.x;
     if (c >= p.conv_dim) return;
     uint hf = p.kern - 1; // 3
@@ -3573,14 +3576,39 @@ kernel void k_gdn_conv_silu_batch(
         float h1 = m0 ? qkvz_all[(m0 - 2) * p.qkvz_stride + c] : hist_in[p.conv_dim + c];
         float h2 = m0 ? qkvz_all[(m0 - 1) * p.qkvz_stride + c] : hist_in[2 * p.conv_dim + c];
         float4 w = *(device const packed_float4 *)(conv_w + c * 4);
+        // Prefill can normalize each Q/K head before writing it to memory.
+        // The host aligns the Q/K boundary to a whole threadgroup.
+        bool normalize = c < p.qk_channels;
+        uint tid = c % 128;
+        float values[16];
         for (uint m = m0; m < m1; ++m) {
             float x = qkvz_all[m * p.qkvz_stride + c];
             float sum = w.w * x;
             sum = fma(w.x, h0, sum);
             sum = fma(w.y, h1, sum);
             sum = fma(w.z, h2, sum);
-            conv_out[m * p.conv_dim + c] = silu_f(sum);
+            float v = silu_f(sum);
+            if (normalize) {
+                values[m - m0] = v;
+                float ss = simd_sum(v * v);
+                if (tid % 32 == 0) sums[m - m0][tid / 32] = ss;
+            } else {
+                conv_out[m * p.conv_dim + c] = v;
+            }
             h0 = h1; h1 = h2; h2 = x;
+        }
+        if (normalize) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < m1 - m0) {
+                // Preserve the standalone L2 kernel's FP32 rounding order.
+                volatile float a = sums[tid][0] + sums[tid][1];
+                volatile float b = a + sums[tid][2];
+                volatile float d = b + sums[tid][3];
+                sums[tid][0] = rsqrt(d + p.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < m1 - m0; ++i)
+                conv_out[(m0 + i) * p.conv_dim + c] = values[i] * sums[i][0];
         }
         if (m1 == p.M) {
             hist_out[c] = h0;
@@ -7305,13 +7333,8 @@ kernel void k_moe_down_grouped(
     }
 }
 
-// ============================================================================
-// 11b. ZERO-WASTE `BM=8, BN=64` HARDWARE `simdgroup_matrix` MoE KERNELS!
-// Why BM=8 instead of BM=16: at M=110, 98% of experts have cnt <= 8 tokens!
-// With BM=8, ALL 4 SGs (sg_n = 0, 16, 32, 48) do 100% real work (0% idle SGs!),
-// need ONLY 2-4 accumulators/SG and 4.5 KiB shmem -> 2x higher M4 occupancy!
-// Plus FUSED Gate+Up+SiLU loads sX[8][32] ONCE and eliminates buf_moe_up_act!
-// ============================================================================
+// Grouped MoE: four SIMD groups each own 16 weight columns across all
+// token rows. Reuse each dequantized weight fragment over up to 64 rows.
 struct MoeSgmParams {
     uint cols;
     uint rows;
@@ -7319,9 +7342,7 @@ struct MoeSgmParams {
     uint exp_bytes;
 };
 
-// One 64-column tile: Gate and Up occupy 32 columns each; Down uses all 64.
-// Four SIMD groups split both axes when there are enough pairs of 8-row
-// blocks. Otherwise split only columns so no group computes extra rows.
+// Gate and Up occupy 32 columns each; Down uses all 64.
 struct MoeTile {
     uint rows, offset, column, width, subblocks;
 };
@@ -7330,17 +7351,15 @@ inline void moe_tile(threadgroup float *s_buf, device const uchar *w_row, device
                      constant QuantTables &tbl, uint weight_type, bool row_valid,
                      MoeTile tile, uint tid, uint sgitg,
                      device const uint *packed, device half *act, device float *down) {
-    constexpr bool SplitRows = Rows >= 32 && Rows % 16 == 0;
-    constexpr uint Blocks = SplitRows ? Rows / 16 : Rows / 8;
-    constexpr uint Cols = SplitRows ? 4 : 2;
-    constexpr uint PassRows = Rows <= 32 ? Rows : (SplitRows ? Rows / 2 : 32);
+    constexpr uint Blocks = Rows / 8;
+    constexpr uint Cols = 2;
+    constexpr uint PassRows = Rows <= 32 ? Rows : 32;
     constexpr uint OutCols = Gate ? 32 : 64;
     threadgroup half *sW = (threadgroup half *)s_buf;
     threadgroup half *sX = (threadgroup half *)(s_buf + 1152);
     uint row_local = tid >> 1;
     uint half16 = tid & 1;
-    uint sg_m = SplitRows ? (sgitg >> 1) * Blocks * 8 : 0;
-    uint sg_w = SplitRows ? (sgitg & 1) * 32 : sgitg * 16;
+    uint sg_w = sgitg * 16;
     simdgroup_float8x8 acc[Blocks][Cols];
 
     for (uint i = 0; i < Blocks; ++i)
@@ -7370,7 +7389,7 @@ inline void moe_tile(threadgroup float *s_buf, device const uchar *w_row, device
         for (uint kk = 0; kk < 32; kk += 8) {
             simdgroup_half8x8 mA[Blocks], mB[Cols];
             for (uint i = 0; i < Blocks; ++i)
-                simdgroup_load(mA[i], sX + (sg_m + i * 8) * 36 + kk, 36);
+                simdgroup_load(mA[i], sX + (i * 8) * 36 + kk, 36);
             for (uint j = 0; j < Cols; ++j)
                 simdgroup_load(mB[j], sW + (sg_w + j * 8) * 36 + kk, 36, ulong2(0, 0), true);
             for (uint i = 0; i < Blocks; ++i)
@@ -7385,7 +7404,7 @@ inline void moe_tile(threadgroup float *s_buf, device const uchar *w_row, device
         uint dst = Gate ? (sg_w & 31) + (sg_w >> 5) * 1024 : sg_w;
         #pragma unroll
         for (uint i = 0; i < Blocks; ++i) {
-            uint row = sg_m + i * 8;
+            uint row = i * 8;
             if (row >= base && row < base + PassRows) {
                 for (uint j = 0; j < Cols; ++j)
                     simdgroup_store(acc[i][j], s_buf + (row - base) * OutCols + dst + j * 8, OutCols);
@@ -7422,7 +7441,7 @@ inline void dispatch_moe_tile(threadgroup float *scratch, device const uchar *w,
     }
 }
 
-// Load-Balanced Flat-Tile Vectorized 2x2 SGM Expert-Grouped Gate+Up+SiLU!
+// Load-Balanced Flat-Tile Vectorized SGM Expert-Grouped Gate+Up+SiLU!
 // - Reads flat 64-token work tiles emitted by `k_moe_group_experts` at `exp_off[256..]` (eliminates hot-expert tail imbalance!)
 // - Vectorized half4 stores into padded `sW[64][36]` (0..31=Gate, 32..63=Up) + `sX[64][36]` (9 KiB -> 0 scalar swizzle!)
 // Grid: ((n_ff + 31) / 32, max_tiles, 1), TG: (128, 1, 1)
@@ -7471,7 +7490,7 @@ kernel void k_moe_gate_up_sgm(
                             tile, tid, sgitg, packed, moe_act_f16, nullptr);
 }
 
-// Load-Balanced Flat-Tile Vectorized 2x2 SGM Expert-Grouped Down projection!
+// Load-Balanced Flat-Tile Vectorized SGM Expert-Grouped Down projection!
 // Grid: ((n_embd + 63) / 64, max_tiles, 1), TG: (128, 1, 1)
 kernel void k_moe_gemm_sgm(
     device const uchar *W       [[buffer(0)]], // [256][rows][cols]
@@ -7640,14 +7659,16 @@ struct HcMeanParams {
     uint M;
 };
 
-// Single-pass Batched HC Norm: reads res_hc ONCE into float4 regs, emits BOTH FP32 xn_hc (exact!) AND FP16 x_f16 (zero k_f32_to_f16!)
+// Emit half activations for Down and either RMS scales (MPP Up) or full FP32 rows.
 // Grid: (4, M, 1), TG: (256, 1, 1)
+struct HcPrefillNormParams { uint n_embd; float eps; uint scales_only; };
+
 kernel void k_hc_norm_f16_prefill(
     device const float *res_hc [[buffer(0)]], // [M][4 * n_embd]
     device const float *w_norm [[buffer(1)]], // [4 * n_embd]
-    device float *xn_hc        [[buffer(2)]], // [M][4 * n_embd] FP32 (exact!)
+    device float *xn_hc        [[buffer(2)]], // [M][4] scales or full FP32 rows
     device half *xn_hc_f16     [[buffer(3)]], // [M][4 * n_embd] FP16 (ready for hc_down!)
-    constant HcNormParams &p   [[buffer(4)]],
+    constant HcPrefillNormParams &p   [[buffer(4)]],
     uint2 tgid                 [[threadgroup_position_in_grid]],
     uint tid                   [[thread_index_in_threadgroup]],
     uint lane                  [[thread_index_in_simdgroup]],
@@ -7662,7 +7683,6 @@ kernel void k_hc_norm_f16_prefill(
     if (p.n_embd == 2048) {
         device const float4 *r4 = (device const float4 *)(res_hc + off);
         device const float4 *w4 = (device const float4 *)(w_norm + woff);
-        device float4 *dst32 = (device float4 *)(xn_hc + off);
         device half4  *dst16 = (device half4  *)(xn_hc_f16 + off);
         float4 v0 = r4[tid];
         float4 v1 = r4[tid + 256];
@@ -7679,8 +7699,13 @@ kernel void k_hc_norm_f16_prefill(
         float scale = smem[0];
         float4 y0 = v0 * scale * w4[tid];
         float4 y1 = v1 * scale * w4[tid + 256];
-        dst32[tid]       = y0;
-        dst32[tid + 256] = y1;
+        if (p.scales_only) {
+            if (tid == 0) xn_hc[m * 4 + s] = scale;
+        } else {
+            device float4 *dst32 = (device float4 *)(xn_hc + off);
+            dst32[tid] = y0;
+            dst32[tid + 256] = y1;
+        }
         dst16[tid]       = half4(y0);
         dst16[tid + 256] = half4(y1);
         return;

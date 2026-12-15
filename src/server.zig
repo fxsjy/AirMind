@@ -1121,7 +1121,7 @@ pub const Session = struct {
     /// temporary RAM, hand the GPU FIFO ticket to waiting concurrent sessions, and restore
     /// bit-exactly when our next slice arrives!
     /// Returns `connected = false` if the client SSE socket disconnected while waiting.
-    fn yieldGpuSlice(self: *Session, io: Io, gpu_lock: *GpuLock, ping_writer: ?*Io.Writer) YieldResult {
+    fn yieldGpuSlice(self: *Session, io: Io, gpu_lock: *GpuLock, ping_writer: ?*Io.Writer, checkpoint: *metal.MetalEngine.SliceSnapshot) YieldResult {
         if (builtin.os.tag != .macos or !self.use_gpu) return .{};
         const eng = &(self.gpu_eng orelse return .{});
         // Skip temporary snapshot allocation in NVMe streaming mode or huge contexts on <=18 GiB Macs
@@ -1129,9 +1129,8 @@ pub const Session = struct {
         if (detectHostRamGib() < 24 and self.fed_tokens.items.len > 8192) return .{};
 
         const t_save0 = Io.Clock.awake.now(io);
-        var eng_snap = eng.saveSnapshot(self.allocator) catch return .{};
-        defer eng_snap.deinit(self.allocator);
-        var df_snap = eng.saveDFlash2Snapshot(self.allocator) catch null;
+        const eng_snap = checkpoint.save(eng, self.allocator) catch return .{};
+        var df_snap = eng.saveDFlash2Snapshot(self.allocator) catch return .{};
         defer if (df_snap) |*ds| ds.deinit(self.allocator);
         const saved_fed = self.allocator.dupe(u32, self.fed_tokens.items) catch return .{};
         defer self.allocator.free(saved_fed);
@@ -1152,7 +1151,7 @@ pub const Session = struct {
         }
 
         const t_rest0 = Io.Clock.awake.now(io);
-        eng.restoreSnapshot(&eng_snap);
+        eng.restoreSnapshot(eng_snap);
         if (df_snap) |*ds| eng.restoreDFlash2Snapshot(ds);
         eng.embed_override = saved_embed;
         self.fed_tokens.clearRetainingCapacity();
@@ -1771,6 +1770,10 @@ pub const Session = struct {
             var yielded_dec_ns: u64 = 0;
             var dec_slice_t0 = t_dec0;
             var dec_slice_target_ms: f64 = 250.0;
+            // A suspended request must retain its own history while another
+            // request runs on the same Session. Allocate only on contention.
+            var checkpoint: metal.MetalEngine.SliceSnapshot = .{};
+            defer checkpoint.deinit(self.allocator);
             var cur_tok: u32 = if (greedy) first_next_id else try samp.sampleWithHistory(self.allocator, last_logits, gen_tokens.items);
             var gen_count: usize = 0;
             var stopped_by_seq = false;
@@ -1835,13 +1838,12 @@ pub const Session = struct {
                 // Cooperative Quantum Time-Slicing across concurrent sessions (`serve` / `ui`):
                 // At this exact boundary, `cur_tok` is already emitted and NOT yet fed, while `eng`
                 // and `dflash2` hold the exact state of `self.fed_tokens`. When another session is
-                // waiting (`gl.hasWaiters()`), checkpoint & yield ~250ms round-robin so both tabs
-                // stream simultaneously at full DFlash2 speed with <3% swap overhead!
+                // waiting, yield in FIFO order and adapt the next slice to measured copy time.
                 if (params.gpu_lock) |gl| {
                     if (gl.hasWaiters()) {
                         const slice_el_ms = @as(f64, @floatFromInt(dec_slice_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
                         if (slice_el_ms >= dec_slice_target_ms) {
-                            const yr = self.yieldGpuSlice(io, gl, params.prefill_ping_writer);
+                            const yr = self.yieldGpuSlice(io, gl, params.prefill_ping_writer, &checkpoint);
                             yielded_dec_ns += yr.waited_ns;
                             if (!yr.connected) {
                                 stats.finish_reason = "disconnected";
@@ -1850,6 +1852,8 @@ pub const Session = struct {
                             dec_slice_target_ms = std.math.clamp(yr.swap_ms * 15.0, 250.0, 1200.0);
                             dec_slice_t0 = Io.Clock.awake.now(io);
                         }
+                    } else if (checkpoint.state != null) {
+                        checkpoint.deinit(self.allocator);
                     }
                 }
 

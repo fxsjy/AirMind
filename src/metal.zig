@@ -1506,18 +1506,17 @@ pub const MetalEngine = struct {
         return self.prefill_cap;
     }
 
-    /// Lightweight CPU RAM snapshot of GPU QSA KV + GDN/PLE recurrent state at `pos` tokens.
-    /// Allows instant (~2 ms) multi-conversation prefix caching (e.g. `fx` main agent + safety reviewer
-    /// never wipe each other's 4,500-token KV/GDN cache!).
+    /// CPU checkpoint of committed QSA KV and recurrent state. Layer stride
+    /// is tok_history.len, equal to pos except for a reusable slice checkpoint.
     pub const StateSnapshot = struct {
         pos: usize,
-        tok_history: []u32,
+        tok_history: []u32, // only [0..pos] is initialized
         ple_conv_hist: []u8,
         gdn_conv_hist: []u8,
         gdn_ssm_state: []u8,
-        kv_k: []u8, // compact Q8_0: [n_qsa_layers][pos][kv_row_bytes]
+        kv_k: []u8, // Q8_0: [n_qsa_layers][capacity][kv_row_bytes]
         kv_v: []u8,
-        idx_k_raw: []u8 = &.{},    // [n_qsa_layers][pos][idx_head_dim * 2] f16
+        idx_k_raw: []u8 = &.{},    // [n_qsa_layers][capacity][idx_head_dim * 2] f16
         idx_k_pooled: []u8 = &.{}, // [n_qsa_layers][n_complete][idx_head_dim * 2] f16
         mtp_kv_k: []u8 = &.{}, // optional blk.40 MTP Q8_0 KV: [pos][kv_row_bytes]
         mtp_kv_v: []u8 = &.{},
@@ -1540,6 +1539,8 @@ pub const MetalEngine = struct {
         const DISK_MAGIC = "AMSN0004"; // Q8_0 KV + QSA Indexer keys + optional blk.40 MTP KV/H snapshot format
 
         pub fn writeToFile(self: *const StateSnapshot, io: std.Io, path: []const u8, fingerprint: u64) !void {
+            // Never serialize unused rows from a time-slice buffer.
+            if (self.tok_history.len != self.pos) return error.NonCompactSnapshot;
             var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
             defer file.close(io);
             var hdr: [8 + 10 * 8]u8 = undefined;
@@ -1668,8 +1669,38 @@ pub const MetalEngine = struct {
     };
 
     pub fn saveSnapshot(self: *const MetalEngine, allocator: Allocator) !StateSnapshot {
+        var snap = try self.allocSnapshot(allocator, self.pos);
+        self.refreshSnapshot(&snap);
+        return snap;
+    }
+
+    /// One decode request owns this buffer across yields, never the shared Session.
+    /// Disk and LRU snapshots remain tightly packed and are never refreshed.
+    pub const SliceSnapshot = struct {
+        state: ?StateSnapshot = null,
+
+        pub fn deinit(self: *SliceSnapshot, allocator: Allocator) void {
+            if (self.state) |*snap| snap.deinit(allocator);
+            self.state = null;
+        }
+
+        pub fn save(self: *SliceSnapshot, eng: *const MetalEngine, allocator: Allocator) !*const StateSnapshot {
+            if (self.state) |*snap| {
+                if (eng.pos < snap.pos or eng.pos > snap.tok_history.len) self.deinit(allocator);
+            }
+            if (self.state == null) {
+                // Bound spare capacity even when a client requests a very long generation.
+                const capacity = @min(eng.max_ctx, eng.pos + 1024);
+                self.state = eng.allocSnapshot(allocator, capacity) catch try eng.allocSnapshot(allocator, eng.pos);
+            }
+            const snap = &self.state.?;
+            eng.refreshSnapshot(snap);
+            return snap;
+        }
+    };
+
+    fn allocSnapshot(self: *const MetalEngine, allocator: Allocator, pos: usize) !StateSnapshot {
         const cfg = &self.cfg;
-        const pos = self.pos;
         const hc_dim = cfg.hc_mult * cfg.n_embd;
         const key_dim = cfg.ssm_state_size * cfg.ssm_n_k_heads;
         const val_dim = cfg.ssm_state_size * cfg.ssm_n_v_heads;
@@ -1683,7 +1714,7 @@ pub const MetalEngine = struct {
         const kv_layer_active_bytes = pos * kv_row_bytes;
         const kv_total_bytes = cfg.n_qsa_layers * kv_layer_active_bytes;
 
-        const tok_hist = try allocator.dupe(u32, self.tok_history[0..pos]);
+        const tok_hist = try allocator.alloc(u32, pos);
         errdefer allocator.free(tok_hist);
         const ple_buf = try allocator.alloc(u8, ple_bytes);
         errdefer allocator.free(ple_buf);
@@ -1715,44 +1746,8 @@ pub const MetalEngine = struct {
         const idx_k_pooled: []u8 = if (idx_pool_layer_bytes > 0) try allocator.alloc(u8, cfg.n_qsa_layers * idx_pool_layer_bytes) else &.{};
         errdefer if (idx_k_pooled.len > 0) allocator.free(idx_k_pooled);
 
-        const b = self.bank;
-        @memcpy(ple_buf, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_ple_conv_hist[b])))[0..ple_bytes]);
-        @memcpy(gdn_conv, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_conv_hist[b])))[0..gdn_conv_bytes]);
-        @memcpy(gdn_ssm, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_ssm_state[b])))[0..gdn_ssm_bytes]);
-
-        if (kv_layer_active_bytes > 0) {
-            const src_k: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_k));
-            const src_v: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_v));
-            const layer_stride = self.max_ctx * kv_row_bytes;
-            for (0..cfg.n_qsa_layers) |ql| {
-                @memcpy(kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_k[ql * layer_stride ..][0..kv_layer_active_bytes]);
-                @memcpy(kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_v[ql * layer_stride ..][0..kv_layer_active_bytes]);
-            }
-            if (idx_raw_layer_bytes > 0) {
-                const src_ir: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw));
-                const ir_stride = self.max_ctx * idx_row_bytes;
-                for (0..cfg.n_qsa_layers) |ql| {
-                    @memcpy(idx_k_raw[ql * idx_raw_layer_bytes ..][0..idx_raw_layer_bytes], src_ir[ql * ir_stride ..][0..idx_raw_layer_bytes]);
-                }
-            }
-            if (idx_pool_layer_bytes > 0) {
-                const src_ip: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled));
-                const ip_stride = self.idx_max_blocks * idx_row_bytes;
-                for (0..cfg.n_qsa_layers) |ql| {
-                    @memcpy(idx_k_pooled[ql * idx_pool_layer_bytes ..][0..idx_pool_layer_bytes], src_ip[ql * ip_stride ..][0..idx_pool_layer_bytes]);
-                }
-            }
-            if (mtp_kv_bytes > 0) {
-                @memcpy(mtp_kv_k, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..mtp_kv_bytes]);
-                @memcpy(mtp_kv_v, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..mtp_kv_bytes]);
-            }
-        }
-        if (mtp_h_bytes > 0) {
-            @memcpy(mtp_h, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_h)))[0..mtp_h_bytes]);
-        }
-
         return .{
-            .pos = pos,
+            .pos = 0,
             .tok_history = tok_hist,
             .ple_conv_hist = ple_buf,
             .gdn_conv_hist = gdn_conv,
@@ -1765,6 +1760,50 @@ pub const MetalEngine = struct {
             .mtp_kv_v = mtp_kv_v,
             .mtp_h = mtp_h,
         };
+    }
+
+    // Only committed rows are immutable. A partial index block is first copied
+    // when the final token of that block has been committed.
+    fn copyLayerRows(dst: [*]u8, dst_stride: usize, src: [*]const u8, src_stride: usize, layers: usize, first: usize, end: usize, row_bytes: usize) void {
+        if (end <= first) return;
+        const bytes = (end - first) * row_bytes;
+        for (0..layers) |layer| {
+            const to = (layer * dst_stride + first) * row_bytes;
+            const from = (layer * src_stride + first) * row_bytes;
+            @memcpy(dst[to..][0..bytes], src[from..][0..bytes]);
+        }
+    }
+
+    fn refreshSnapshot(self: *const MetalEngine, snap: *StateSnapshot) void {
+        const cfg = &self.cfg;
+        const pos = self.pos;
+        const cap = snap.tok_history.len;
+        const first = snap.pos;
+        std.debug.assert(first <= pos and pos <= cap);
+        std.debug.assert(std.mem.eql(u32, snap.tok_history[0..first], self.tok_history[0..first]));
+        @memcpy(snap.tok_history[first..pos], self.tok_history[first..pos]);
+        const b = self.bank;
+        // Recurrent and MTP state can change in place, so always refresh it.
+        @memcpy(snap.ple_conv_hist, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_ple_conv_hist[b])))[0..snap.ple_conv_hist.len]);
+        @memcpy(snap.gdn_conv_hist, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_conv_hist[b])))[0..snap.gdn_conv_hist.len]);
+        @memcpy(snap.gdn_ssm_state, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_ssm_state[b])))[0..snap.gdn_ssm_state.len]);
+        const layers = cfg.n_qsa_layers;
+        const kv_bytes = kvTokenBytes(cfg);
+        copyLayerRows(snap.kv_k.ptr, cap, @ptrCast(c.mtl_buf_contents(self.buf_kv_k)), self.max_ctx, layers, first, pos, kv_bytes);
+        copyLayerRows(snap.kv_v.ptr, cap, @ptrCast(c.mtl_buf_contents(self.buf_kv_v)), self.max_ctx, layers, first, pos, kv_bytes);
+        if (self.has_qsa_indexer) {
+            const pool = cfg.idx_kpool;
+            const bytes = cfg.idx_head_dim * 2;
+            copyLayerRows(snap.idx_k_raw.ptr, cap, @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw)), self.max_ctx, layers, first, pos, bytes);
+            copyLayerRows(snap.idx_k_pooled.ptr, cap / pool, @ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled)), self.idx_max_blocks, layers, first / pool, pos / pool, bytes);
+        }
+        if (self.mtp != null) {
+            const bytes = pos * kv_bytes;
+            @memcpy(snap.mtp_kv_k[0..bytes], @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..bytes]);
+            @memcpy(snap.mtp_kv_v[0..bytes], @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..bytes]);
+            @memcpy(snap.mtp_h, @as([*]const u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_h)))[0..snap.mtp_h.len]);
+        }
+        snap.pos = pos;
     }
 
     pub fn restoreSnapshot(self: *MetalEngine, snap: *const StateSnapshot) void {
@@ -1782,36 +1821,23 @@ pub const MetalEngine = struct {
         @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_gdn_ssm_state[0])))[0..snap.gdn_ssm_state.len], snap.gdn_ssm_state);
 
         if (kv_layer_active_bytes > 0) {
-            const dst_k: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_k));
-            const dst_v: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_v));
-            const layer_stride = self.max_ctx * kv_row_bytes;
-            for (0..cfg.n_qsa_layers) |ql| {
-                @memcpy(dst_k[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
-                @memcpy(dst_v[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
-            }
+            // A slice checkpoint has spare rows per layer, unlike disk snapshots.
+            const cap = snap.tok_history.len;
+            const layers = cfg.n_qsa_layers;
+            std.debug.assert(snap.kv_k.len == layers * cap * kv_row_bytes and snap.kv_v.len == snap.kv_k.len);
+            copyLayerRows(@ptrCast(c.mtl_buf_contents(self.buf_kv_k)), self.max_ctx, snap.kv_k.ptr, cap, layers, 0, pos, kv_row_bytes);
+            copyLayerRows(@ptrCast(c.mtl_buf_contents(self.buf_kv_v)), self.max_ctx, snap.kv_v.ptr, cap, layers, 0, pos, kv_row_bytes);
             if (self.has_qsa_indexer) {
-                const idx_row_bytes: usize = cfg.idx_head_dim * 2;
-                const idx_raw_layer_bytes: usize = pos * idx_row_bytes;
-                if (snap.idx_k_raw.len == cfg.n_qsa_layers * idx_raw_layer_bytes and idx_raw_layer_bytes > 0) {
-                    const dst_ir: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw));
-                    const ir_stride = self.max_ctx * idx_row_bytes;
-                    for (0..cfg.n_qsa_layers) |ql| {
-                        @memcpy(dst_ir[ql * ir_stride ..][0..idx_raw_layer_bytes], snap.idx_k_raw[ql * idx_raw_layer_bytes ..][0..idx_raw_layer_bytes]);
-                    }
-                }
-                const idx_n_complete: usize = pos / cfg.idx_kpool;
-                const idx_pool_layer_bytes: usize = idx_n_complete * idx_row_bytes;
-                if (snap.idx_k_pooled.len == cfg.n_qsa_layers * idx_pool_layer_bytes and idx_pool_layer_bytes > 0) {
-                    const dst_ip: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled));
-                    const ip_stride = self.idx_max_blocks * idx_row_bytes;
-                    for (0..cfg.n_qsa_layers) |ql| {
-                        @memcpy(dst_ip[ql * ip_stride ..][0..idx_pool_layer_bytes], snap.idx_k_pooled[ql * idx_pool_layer_bytes ..][0..idx_pool_layer_bytes]);
-                    }
-                }
+                const bytes = cfg.idx_head_dim * 2;
+                const pool = cfg.idx_kpool;
+                if (snap.idx_k_raw.len == layers * cap * bytes)
+                    copyLayerRows(@ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw)), self.max_ctx, snap.idx_k_raw.ptr, cap, layers, 0, pos, bytes);
+                if (snap.idx_k_pooled.len == layers * (cap / pool) * bytes)
+                    copyLayerRows(@ptrCast(c.mtl_buf_contents(self.buf_idx_k_pooled)), self.idx_max_blocks, snap.idx_k_pooled.ptr, cap / pool, layers, 0, pos / pool, bytes);
             }
-            if (self.mtp != null and snap.mtp_kv_k.len == kv_layer_active_bytes) {
-                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..kv_layer_active_bytes], snap.mtp_kv_k);
-                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..kv_layer_active_bytes], snap.mtp_kv_v);
+            if (self.mtp != null and snap.mtp_kv_k.len == cap * kv_row_bytes) {
+                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_k)))[0..kv_layer_active_bytes], snap.mtp_kv_k[0..kv_layer_active_bytes]);
+                @memcpy(@as([*]u8, @ptrCast(c.mtl_buf_contents(self.buf_mtp_kv_v)))[0..kv_layer_active_bytes], snap.mtp_kv_v[0..kv_layer_active_bytes]);
             }
         }
         if (self.mtp != null and snap.mtp_h.len > 0) {
@@ -5417,6 +5443,79 @@ test "DFlash2 numeric shortcut excludes prompts and leaves on nonnumeric tokens"
     try std.testing.expectEqual(3, MetalEngine.draftWidth(true, false, 3.0));
     try std.testing.expectEqual(3, MetalEngine.draftWidth(false, false, 2.0));
     try std.testing.expectEqual(2, MetalEngine.draftWidth(false, true, 2.0));
+}
+
+test "time-slice snapshots append committed rows and restore across another request" {
+    const ctx = c.mtl_init(MSL_SOURCE.ptr, MSL_SOURCE.len) orelse return error.SkipZigTest;
+    defer c.mtl_deinit(ctx);
+    const alloc = std.testing.allocator;
+    const limit = 1040;
+    var tokens: [limit]u32 = undefined;
+    var eng: MetalEngine = undefined;
+    eng.max_ctx = limit;
+    eng.tok_history = &tokens;
+    eng.mtp = null;
+    eng.dflash2 = null;
+    eng.has_qsa_indexer = true;
+    eng.idx_max_blocks = limit / 4;
+    eng.cfg.n_embd = 4;
+    eng.cfg.hc_mult = 4;
+    eng.cfg.ple_layer = null;
+    eng.cfg.n_recr_layers = 1;
+    eng.cfg.ssm_state_size = 4;
+    eng.cfg.ssm_n_k_heads = 1;
+    eng.cfg.ssm_n_v_heads = 2;
+    eng.cfg.ssm_conv_kernel = 4;
+    eng.cfg.n_qsa_layers = 2;
+    eng.cfg.n_head_kv = 1;
+    eng.cfg.head_dim = 32;
+    eng.cfg.idx_head_dim = 8;
+    eng.cfg.idx_kpool = 4;
+    const sizes = [_]usize{ 64, 192, 128, limit * 2 * 34, limit * 2 * 34, limit * 2 * 16, limit / 4 * 2 * 16 };
+    var bufs: [sizes.len]*c.MtlBuf = undefined;
+    var data: [sizes.len][]u8 = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |buf| c.mtl_buf_free(buf);
+    for (sizes, 0..) |size, i| {
+        bufs[i] = try allocZeroed(ctx, size);
+        allocated += 1;
+        data[i] = @as([*]u8, @ptrCast(c.mtl_buf_contents(bufs[i])))[0..size];
+    }
+    eng.buf_ple_conv_hist = @splat(bufs[0]);
+    eng.buf_gdn_conv_hist = @splat(bufs[1]);
+    eng.buf_gdn_ssm_state = @splat(bufs[2]);
+    eng.buf_kv_k = bufs[3];
+    eng.buf_kv_v = bufs[4];
+    eng.buf_idx_k_raw = bufs[5];
+    eng.buf_idx_k_pooled = bufs[6];
+    var checkpoint: MetalEngine.SliceSnapshot = .{};
+    defer checkpoint.deinit(alloc);
+    var first_ptr: [*]u8 = undefined;
+    for ([_]usize{ 3, 4, 9, 1030 }, 0..) |pos, step| {
+        eng.bank = 1;
+        eng.pos = pos;
+        for (tokens[0..pos], 0..) |*v, i| v.* = @intCast(i + 7);
+        for (data, 0..) |bytes, i| {
+            for (bytes, 0..) |*v, j| v.* = @truncate(i * 41 + j * 13 + if (i < 3) step else 0);
+        }
+        var exact = try eng.saveSnapshot(alloc);
+        defer exact.deinit(alloc);
+        const saved = try checkpoint.save(&eng, alloc);
+        if (step == 0) first_ptr = saved.kv_k.ptr;
+        if (step < 3) try std.testing.expect(first_ptr == saved.kv_k.ptr);
+        // Simulate another request overwriting every shared buffer.
+        @memset(&tokens, 0);
+        for (data) |bytes| @memset(bytes, 0);
+        eng.restoreSnapshot(saved);
+        var restored = try eng.saveSnapshot(alloc);
+        defer restored.deinit(alloc);
+        try std.testing.expectEqual(pos, restored.pos);
+        try std.testing.expectEqualSlices(u32, exact.tok_history, restored.tok_history);
+        inline for (.{ "ple_conv_hist", "gdn_conv_hist", "gdn_ssm_state", "kv_k", "kv_v", "idx_k_raw", "idx_k_pooled" }) |field| {
+            try std.testing.expectEqualSlices(u8, @field(exact, field), @field(restored, field));
+        }
+        if (pos < limit) try std.testing.expectEqual(0, data[3][pos * 34]);
+    }
 }
 
 test "Metal weight priming drains on first compute and on early teardown" {

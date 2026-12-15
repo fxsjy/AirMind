@@ -1015,6 +1015,13 @@ pub const Session = struct {
         return best_idx;
     }
 
+    // A short continuation must not replace its shared checkpoint with a
+    // branch-specific snapshot. Even an identical request cannot reuse an
+    // exact-length slot: one prompt token must remain to compute logits.
+    fn shouldSavePromptSnapshot(cached: usize, added: usize, saved_penultimate: bool) bool {
+        return !saved_penultimate and cached + added >= 512 and (cached == 0 or added >= 1024);
+    }
+
     /// Save current GPU state (`self.fed_tokens`) into the multi-slot LRU snapshot pool:
     /// - If an existing slot is a prefix of `self.fed_tokens` (same agent advancing Turn N -> N+1),
     ///   replaces that exact slot in-place so 1 agent never consumes >1 slot!
@@ -1647,10 +1654,8 @@ pub const Session = struct {
             var dflash_al_ema: f32 = 4.5;
             const show_pre_prog = params.show_progress and new_prompt.len > 64;
             const log_serve_pre = self.enable_snapshots and new_prompt.len >= 4096;
-            // For ANY multi-turn growth >= 1024 tok (no gap between 1024 and 4096!), save a shared
-            // penultimate checkpoint strictly 512 tokens before the end (ahead of any 140-450 tok
-            // trailing spinner/reminder/fork suffix). Smaller <1024 tok turns never clobber >=4K slots!
-            const save_penultimate_snap = self.enable_snapshots and new_prompt.len >= 1024;
+            // Leave a shared checkpoint before the last 512 tokens.
+            const save_penultimate_snap = self.enable_snapshots and params.save_snapshot and new_prompt.len >= 1024;
             var saved_penultimate = false;
             if (log_serve_pre) {
                 std.debug.print("[airmind-serve] Prefilling {d} new tok (cached={d}, total={d}/{d})...\n", .{ new_prompt.len, start_idx, full_prompt_ids.len, self.max_ctx });
@@ -1668,8 +1673,6 @@ pub const Session = struct {
                 if (ts_now > stats.peak_thermal_state) stats.peak_thermal_state = ts_now;
                 if (show_pre_prog) printProgressBar("Reading context", p_off, new_prompt.len, t0, io);
                 const rem_all = new_prompt.len - p_off;
-                // On large prefills (>= 4096 new tok), split cleanly so a shared penultimate checkpoint lands
-                // ~512 tokens before the end (strictly ahead of any trailing 140-400 tok spinner/fork suffix!).
                 var chunk = @min(max_chunk, rem_all);
                 if (save_penultimate_snap and !saved_penultimate and rem_all > 512 and rem_all - chunk < 512) {
                     chunk = rem_all - 512;
@@ -1721,10 +1724,6 @@ pub const Session = struct {
                 }
                 try self.fed_tokens.appendSlice(self.allocator, new_prompt[p_off .. p_off + chunk]);
                 p_off += chunk;
-                // On any large multi-chunk prefill (>= 4096 new tok), checkpoint right BEFORE the final
-                // <= 1024-tok tail chunk (strictly before any divergent 140-tok spinner/summary suffix!).
-                // That way even if a forked helper/spinner arrives first and prefills 32K of shared files,
-                // the real agent arriving next hits ~99% of the shared KV/GDN cache in 40ms!
                 if (save_penultimate_snap and !saved_penultimate and !is_last and (new_prompt.len - p_off) == 512) {
                     self.saveCurrentToSnapPool();
                     saved_penultimate = true;
@@ -1763,14 +1762,7 @@ pub const Session = struct {
             stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
-            // Checkpoint the pre-decode state into the multi-slot LRU snapshot pool so each
-            // concurrent agent (Main + Explore subagents) keeps its own warm KV/GDN checkpoint!
-            // Skip overwriting slots for one-off background/summary requests (`params.save_snapshot == false`),
-            // keep the penultimate shared checkpoint when a large prefill already saved it above,
-            // and never overwrite a huge (>= 4K) slot just to advance by < 1024 tok (protects 68K-76K slots
-            // from being clobbered by ~675-tok progress-spinner suffixes!).
-            const worth_updating_slot = (start_idx < 4096) or (new_prompt.len >= 1024);
-            if (self.enable_snapshots and params.save_snapshot and !saved_penultimate and worth_updating_slot and self.fed_tokens.items.len >= 512) {
+            if (self.enable_snapshots and params.save_snapshot and shouldSavePromptSnapshot(start_idx, new_prompt.len, saved_penultimate)) {
                 self.saveCurrentToSnapPool();
             }
 
@@ -1874,7 +1866,8 @@ pub const Session = struct {
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 const dflash_ok_now = use_dflash and max_d >= 2 and (!in_think_budget or (gen_count + 4 < params.think_budget));
                 if (dflash_ok_now) {
-                    const draft = try eng.draftAdaptive(cur_tok, draft_buf[1 .. 1 + max_d], gen_count, dflash_al_ema, greedy);
+                    const limit = if (in_think_budget) @min(max_d, params.think_budget - gen_count - 1) else max_d;
+                    const draft = try eng.draftAdaptive(cur_tok, draft_buf[1 .. 1 + limit], gen_count, dflash_al_ema, greedy);
                     n_draft = draft.count;
                     gpu_dec_s += draft.gpu_seconds;
                     used_dflash = true;
@@ -1947,11 +1940,8 @@ pub const Session = struct {
                         gen_tokens.shrinkRetainingCapacity(orig_gen_len);
                     }
 
-                    if (use_dflash) {
-                        eng.commitDFlash2Taps(1 + n_match, pre_pos);
-                    }
                     if (used_dflash) {
-                        dflash_al_ema = dflash_al_ema * 0.75 + @as(f32, @floatFromInt(1 + n_match)) * 0.25;
+                        dflash_al_ema = metal.MetalEngine.updateDraftEma(dflash_al_ema, n_draft, n_match);
                     } else if (used_ngram and use_mtp) {
                         gpu_dec_s += eng.mtpFeedKvBatch(draft_buf[0 .. 1 + n_match], pre_pos);
                     } else {
@@ -2000,6 +1990,8 @@ pub const Session = struct {
                     }
 
                     const n_keep = 1 + emitted_accepted;
+                    // Stop sequences and EOS can truncate a verified prefix.
+                    if (use_dflash) eng.commitDFlash2Taps(n_keep, pre_pos);
                     if (n_keep == M) {
                         eng.commitBatch(M);
                         try self.fed_tokens.appendSlice(self.allocator, draft_buf[0..M]);
@@ -8510,4 +8502,13 @@ test "parseQwen4ToolCalls tolerates dropped <function prefix like <tool_call>=Ba
     try std.testing.expectEqualStrings("Bash", parsed.tool_calls[0].name);
     try std.testing.expect(std.mem.indexOf(u8, parsed.tool_calls[0].arguments_json, "grep -n") != null);
     try std.testing.expectEqualStrings("Checking main.zig:", std.mem.trim(u8, parsed.visible_text, " \t\r\n"));
+}
+
+test "short sibling prompts preserve the shared checkpoint below 4K" {
+    try std.testing.expect(!Session.shouldSavePromptSnapshot(1516, 512, false));
+    try std.testing.expect(!Session.shouldSavePromptSnapshot(1516, 511, false));
+    try std.testing.expect(!Session.shouldSavePromptSnapshot(0, 2028, true));
+    try std.testing.expect(!Session.shouldSavePromptSnapshot(0, 511, false));
+    try std.testing.expect(Session.shouldSavePromptSnapshot(0, 512, false));
+    try std.testing.expect(Session.shouldSavePromptSnapshot(1516, 1024, false));
 }

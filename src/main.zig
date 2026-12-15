@@ -1157,7 +1157,7 @@ pub fn main(init: std.process.Init) !u8 {
                     const n_consumed = 1 + n_match;
                     if (used_dflash) {
                         eng.commitDFlash2Taps(n_consumed, pre_pos);
-                        dflash_al_ema = dflash_al_ema * 0.75 + @as(f32, @floatFromInt(n_consumed)) * 0.25;
+                        dflash_al_ema = airmind.metal.MetalEngine.updateDraftEma(dflash_al_ema, n_draft, n_match);
                     } else if (used_ngram and eng.mtp != null) {
                         const dt_f = eng.mtpFeedKvBatch(draft_buf[0..n_consumed], pre_pos);
                         gpu_draft_s += dt_f;

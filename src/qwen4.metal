@@ -4746,7 +4746,10 @@ kernel void k_qsa_attn_gate_flash(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (h < p.n_head) {
-            bool full_causal = (tile_len == 16 && p0 + 16 <= p.base_pos + m0 && m_cnt == 4);
+            // An interior tile is causal even for a partial query group. Inactive
+            // queries are zero-filled and never stored. Keep the same softmax
+            // reduction order when a prefix-cache hit changes the tail width.
+            bool full_causal = (tile_len == 16 && p0 + 16 <= p.base_pos + m0);
             if (full_causal) {
                 // Fast branchless interior tile: tile-level online softmax (1 rescale per 16 keys instead of 16!) + 1-cycle exp2!
                 float sc[4][16];

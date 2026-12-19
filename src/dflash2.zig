@@ -308,6 +308,7 @@ pub const DFlash2Drafter = struct {
     write_cursor: usize = 0,
     pending_tap_m: usize = 0,
     pending_tap_pos: usize = 0,
+    mask_emb_cache: ?[]f32 = null,
 
     pub fn init(allocator: Allocator, io: Io, raw_ctx: *anyopaque, gguf_path: []const u8, target_n_vocab: usize, staging_cap: usize) !DFlash2Drafter {
         const ctx: *c.MtlCtx = @ptrCast(raw_ctx);
@@ -583,6 +584,8 @@ pub const DFlash2Drafter = struct {
         c.mtl_buf_free(self.buf_top16_ids);
         c.mtl_buf_free(self.buf_top16_vals);
         c.mtl_buf_free(self.w_buf);
+        if (self.mask_emb_cache) |m| self.allocator.free(m);
+        self.mask_emb_cache = null;
         self.model.deinit(self.io);
     }
 
@@ -901,8 +904,51 @@ pub const DFlash2Drafter = struct {
         // Output: 7 drafted token IDs (out_tokens.len == 7)
         out_tokens: []u32,
     ) !f64 {
+        return self.draftBlockWithEnc(
+            null,
+            id_last,
+            draft_pos_base,
+            tok_embd_type,
+            tok_embd_bytes,
+            tok_embd_row_bytes,
+            raw_lm_buf,
+            lm_off,
+            lm_type,
+            lm_row_bytes,
+            lm_n_vocab,
+            raw_shortlist_buf,
+            n_shortlist,
+            raw_tables_buf,
+            out_tokens,
+        );
+    }
+
+    pub fn draftBlockWithEnc(
+        self: *DFlash2Drafter,
+        pre_enc: ?*anyopaque,
+        id_last: u32,
+        draft_pos_base: usize,
+        // Target embedding table for anchor + MASK lookup
+        tok_embd_type: gguf.GgmlType,
+        tok_embd_bytes: []const u8,
+        tok_embd_row_bytes: usize,
+        // Target LM Head & optional frequency shortlist
+        raw_lm_buf: *anyopaque,
+        lm_off: u64,
+        lm_type: u32,
+        lm_row_bytes: u32,
+        lm_n_vocab: u32,
+        raw_shortlist_buf: ?*anyopaque,
+        n_shortlist: u32,
+        raw_tables_buf: *anyopaque,
+        // Output: 7 drafted token IDs (out_tokens.len == 7)
+        out_tokens: []u32,
+    ) !f64 {
         const n_pred: usize = @min(out_tokens.len, self.block_size - 1); // 1..7
-        if (n_pred == 0) return 0.0;
+        if (n_pred == 0) {
+            if (pre_enc) |pe| return c.mtl_enc_commit_and_wait(@ptrCast(@alignCast(pe)));
+            return 0.0;
+        }
         // Because Qwen4-35B-A3B-Dflash2 attention AND convolutions are strictly causal,
         // running only `B_active = 1 + n_pred` tokens is 100% mathematically identical to `B = 8`
         // for positions 1..n_pred while cutting draft compute & register pressure in half!
@@ -910,16 +956,21 @@ pub const DFlash2Drafter = struct {
         const B_u: u32 = @intCast(B);
         const n_pred_u: u32 = @intCast(n_pred);
 
-        // 0. CPU lookup of anchor + n_pred MASK token embeddings into buf_x[0..B-1]
+        // 0. CPU lookup of anchor + cached MASK token embeddings into buf_x[0..B-1]
         {
             const x_ptr: [*]f32 = @ptrCast(@alignCast(c.mtl_buf_contents(self.buf_x)));
             const a_start = @as(usize, id_last) * tok_embd_row_bytes;
             quant.dequantizeRow(tok_embd_type, tok_embd_bytes[a_start .. a_start + tok_embd_row_bytes], x_ptr[0..self.n_embd]);
 
-            const m_start = @as(usize, self.mask_token_id) * tok_embd_row_bytes;
-            quant.dequantizeRow(tok_embd_type, tok_embd_bytes[m_start .. m_start + tok_embd_row_bytes], x_ptr[self.n_embd .. 2 * self.n_embd]);
-            for (2..B) |bi| {
-                @memcpy(x_ptr[bi * self.n_embd ..][0..self.n_embd], x_ptr[self.n_embd .. 2 * self.n_embd]);
+            if (self.mask_emb_cache == null) {
+                const mc = try self.allocator.alloc(f32, self.n_embd);
+                const m_start = @as(usize, self.mask_token_id) * tok_embd_row_bytes;
+                quant.dequantizeRow(tok_embd_type, tok_embd_bytes[m_start .. m_start + tok_embd_row_bytes], mc);
+                self.mask_emb_cache = mc;
+            }
+            const mask_row = self.mask_emb_cache.?;
+            for (1..B) |bi| {
+                @memcpy(x_ptr[bi * self.n_embd ..][0..self.n_embd], mask_row);
             }
         }
 
@@ -934,7 +985,7 @@ pub const DFlash2Drafter = struct {
             self.lm_pipe_use_short = use_short;
         }
 
-        const enc = c.mtl_enc_begin(self.ctx);
+        const enc: *c.MtlEnc = if (pre_enc) |pe| @ptrCast(@alignCast(pe)) else c.mtl_enc_begin(self.ctx);
 
         self.encodePendingTaps(@ptrCast(enc));
 
